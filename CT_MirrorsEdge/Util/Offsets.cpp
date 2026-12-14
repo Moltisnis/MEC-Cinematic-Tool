@@ -39,7 +39,12 @@ namespace
     { "OFFSET_DOFFIX",              0x35C72EE },
     // Not from the original tools: the static pointer MEC-TC (Mirror's Edge Catalyst
     // Time Changer) reads the time of day through, [[[p] + 0x8] + 0x28] + 0x30. No signature yet.
+    // Since 2026-11-22 only util::ServerTimeOfDayClock's fallback: it is a link in the game's static
+    // NetworkedMessageUpdater (0x14255C2F0), not the clock's holder.
     { "OFFSET_TIMEOFDAY",           0x255C2F8 },
+    // Not from the original tools: the game's TimeOfDayClockUpdater of each realm (0 client, 1 server),
+    // its + 0x28 the clock it updates (util::ServerTimeOfDayClock). No signature yet.
+    { "OFFSET_TODCLOCKUPDATERS",    0x2598AC0 },
     // Pointer to the mesh streaming manager
     { "OFFSET_MESHSTREAMING",       0x2563410 },
     // Not from the original tools: the city's zone streamer

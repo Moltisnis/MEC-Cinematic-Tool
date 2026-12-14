@@ -1,4 +1,5 @@
 #include "CameraManager.h"
+#include "TimelineWindow.h"
 #include "../Main.h"
 #include "../Util/Util.h"
 #include "../Util/GameState.h"
@@ -10,21 +11,27 @@
 #include "../Visuals/Weather.h"
 #include "../Visuals/WetLook.h"
 #include "../Visuals/DryShapes.h"
+#include "../Visuals/ReflectionCaptures.h"
 #include "CameraCollision.h"
 #include "DogenDoor.h"
 #include "FaithOutfit.h"
 #include "FaithSize.h"
 #include "PoseEditor.h"
+#include "PoseView.h"
+#include "PoseZones.h"
 #include "GroundLevel.h"
 #include "CullingOff.h"
 #include "Bodycam.h"
 #include "Timelapse.h"
 #include "../Visuals/FrameShot.h"
+#include "../Util/QuickStart.h"
+#include "../Util/PlaythroughLog.h"
 #include <Windows.h>
 #include <algorithm>
 #include <cmath>
 #include <cctype>
 #include <cfloat>
+#include <climits>
 #include <cstring>
 #include <unordered_set>
 
@@ -63,6 +70,41 @@ namespace
   const float SpeedHeightMin = 0.25f;      // and at most this slow near her, this fast high up
   const float SpeedHeightMax = 25.f;
   const int MaxPathPoints = 4096;          // the track's path on screen
+  // The track's drawn path in the overlay's draw list (CameraManager::DrawTrackPath, 2026-11-30): ImGui's 16-bit
+  // indices hold 65,535 vertices a list, and its check of that ends the game. What each thing costs is counted as it
+  // would be drawn (below), with the line at its thinnest worked out. When all of it fits under PathVertexLimit, or
+  // else under PathVertexAllFits (a track of Holds, many wall marks, heavy other overlays), each thing has its whole
+  // need and the line the rest, thinned to fit: nothing is cut, no note (the handle squares and the preview's camera,
+  // at most 978, still fit under 63,000). Otherwise the path stops at PathVertexCut, or lower so that the longest note
+  // it could need that frame (saying what isn't drawn) still fits under 63,000; room is then kept for its keyframe dots
+  // first, then its arch handles; then its red wall marks and keyframe outlines have theirs, and the line the rest (an
+  // eighth of it at least: a quarter of what the wall marks leave), thinned to fit (0.4). Its handle squares, note,
+  // preview and hint are drawn only under 63,000, where the FOLLOW tab's markers stop (their tail after that is under
+  // 1,300; the crosshair is drawn before them).
+  const int PathVertexLimit = 56000;
+  const int PathVertexAllFits = 61900;
+  const int PathVertexCut = 60500;
+  // What each costs there (measured with ImGui 1.61, anti-aliased; the reviews, 2026-11-30)
+  const int PathDotVertices = 52;          // a keyframe dot: its shadow and the dot
+  const int PathDigitVertices = 8;         // and each digit of its number, with its shadow
+  const int PathRingVertices = 68;         // the picked keyframe's ring
+  const int PathArchVertices = 48;         // an arch handle: the line down, the dot there, two diamonds
+  const int PathFlatArchVertices = 16;     // a flat one's (not raised, dipped or bulged): its two diamonds (0.4.1)
+  const int PathSegmentVertices = 16;      // a stretch of the line, with its shadow
+  const int PathWallVertices = 16;         // a red wall mark
+  const int PathOutlineVertices = 118;     // a keyframe's outline
+  const int PathLitOutlineVertices = 150;  // the picked or hovered one's (thicker, with its look line)
+  const int PathHandleLineVertices = 32;   // the picked keyframe's two handle lines (16 a side)
+  const int PathHandleSquareVertices = 16; // and their squares (8 a side)
+  const int PathSlackVertices = 64;       // (kept with the dots' room when not all of it fits)
+  // The dots and arch handles drawn (the first so many) the frame before, when the list was too full for all of them:
+  // the cursor takes only those; AllDrawn: all. Kept with that frame's number and keyframe count (another frame's or
+  // track's isn't used).
+  const int AllDrawn = 0x7FFFFFFF;
+  int g_PathDotsDrawn = AllDrawn;
+  int g_PathArchesDrawn = AllDrawn;
+  int g_PathCutFrame = -1;
+  int g_PathCutKeys = -1;
   // A playing track kept out of walls (see GuardTrackPlace): a jump of more
   // than GuardJump in a frame is a cut or a seek (put there at once); held off
   // the track by a wall for GuardHoldSeconds while the track's own way is
@@ -165,6 +207,11 @@ namespace
   const int MotionBlurScaleOffset  = 0x78;  // float, game default 0.5
   const int MotionBlurMaxOffset    = 0x80;  // float, game default 0.1
   const int MotionBlurEnableOffset = 0x145; // bool
+  // The Timeline's Looks row at its time (Looks.h), as the camera hook hands it on, and what it holds of the
+  // render settings' motion blur
+  looks::Mix g_LookMix;
+  looks::Layer g_LookBlur;
+  __int64 g_LookBlurBlock = 0;   // the render settings its holds are in
   const int CullScreenAreaScaleOffset = 0x10; // float, game value 5 (Frostbite's default is 1)
   const int ShadowmapViewDistanceOffset = 0x64; // float, game value 200 m: sun shadows only reach this far from the camera
   const int ShadowmapTransitionBlendOffset = 0x6C;   // float, game 0.03: fade between the shadow cascades
@@ -184,7 +231,7 @@ namespace
   const int ZoneFocusRecordsOffset  = 0x08;  // focus list -> records
   const int ZoneFocusCountOffset    = 0x48;  // focus list -> record count, uint32
   const unsigned int ZoneFocusRemoved = 1;   // record flag, the record goes after the next update
-  const unsigned int MaxZoneFoci    = 256;   // the game has a handful, more means the list isn't valid
+  const unsigned int MaxZoneFoci    = 512;   // the tools' own and the game's handful, more means the list isn't valid
   const int FocusCamera = 0;
   const int FocusAhead = 1;
   const int FocusRingFirst = 2;           // corners of a 200 m grid around the camera, out to the stream distance
@@ -196,7 +243,10 @@ namespace
   const int FocusWeatherFirst = FocusDistrictFirst + MaxDistrictFoci;
   const int MaxWeatherFoci = 2;           // the game's rain zones (VISUALS > Weather, see weather::ZonePoints)
   const int FocusShard = FocusWeatherFirst + MaxWeatherFoci; // the real Shard's zone (GAME > Districts), its streamer only
-  const int MaxStreamingFoci = FocusShard + 1; // the tools' own
+  const int FocusPoseFirst = FocusShard + 1; // GAME > Pose window's spawns' zones (PoseZones.h), each its streamer only
+  const int MaxPoseFoci = pose_zones::MaxZones;
+  const int MaxStreamingFoci = FocusPoseFirst + MaxPoseFoci; // the tools' own
+  static_assert(MaxStreamingFoci + 64 <= (int)MaxZoneFoci, "the focus list's check leaves no room for the game's own foci");
   const int MaxFocusStreamers = 4;        // a district's focus is only for these streamers
   // How important a focus is: which go in first, and which go first when
   // there's no room. What the camera looks at comes before what's behind it.
@@ -3291,6 +3341,111 @@ namespace
     return found;
   }
 
+  // GAME > Pose window's zones (PoseZones.h): what's asked (any thread, under g_PoseZoneLock), what the camera's update
+  // found for each (its state). Each a zone's bundle name in a layer's streamer, found in that streamer's data by name
+  // as the Shard's is (ReadShardZoneIndex): the props' streamer CentralCityProps_ZS, the buildings' CentralCityBuildings_ZS.
+  struct PoseZoneAsk
+  {
+    int Key;                // 0: free
+    char Zone[16];
+    int Layer;
+    int State;              // pose_zones::State, the camera's update's
+  };
+  PoseZoneAsk g_PoseZones[MaxPoseFoci]{};
+  SRWLOCK g_PoseZoneLock = SRWLOCK_INIT;
+  // (the key each pose focus was published for, and the key whose focus its streamer's list has now: pose_zones::FocusIn;
+  // whether the tools' foci are paused for Faith: pose_zones::StreamingPaused)
+  std::atomic<int> g_PoseFocusKey[MaxPoseFoci]{};
+  std::atomic<int> g_PoseFocusPresent[MaxPoseFoci]{};
+  std::atomic<bool> g_PoseStreamingPaused{ false };
+  const char PoseZonePropsPath[] = "CentralCityProps_ZS";
+
+  // Each pose focus's last look (camera hook only): the index its zone was found at, tried first; one not found is looked
+  // for again once a second, or when its ask or the layers change
+  struct PoseZoneLook
+  {
+    char Zone[16];
+    int Layer;
+    int Index;
+    bool Missing;
+    unsigned int Generation;   // g_DistrictGeneration then
+    ULONGLONG At;
+  };
+  PoseZoneLook g_PoseZoneLooks[MaxPoseFoci]{};
+  const ULONGLONG PoseZoneLookMs = 1000;
+
+  // A zone's index in a streamer's data by its bundle name (first: the index tried first), if the streamer's path has
+  // pathPart; -1 if not (or it can't be read). No C++ objects (__try).
+  int ReadZoneIndexByName(__int64 data, char const* pathPart, char const* name, int first)
+  {
+    __try
+    {
+      const char* pPath = data >= 0x10000 ? *(const char**)(data + 0x68) : nullptr;
+      if (!pPath || !strstr(pPath, pathPart))
+        return -1;
+      __int64 pNames = *(__int64*)(data + ZoneBundleNamesOffset);
+      if (pNames < 0x10000)
+        return -1;
+      int count = *(int*)(pNames - 4);
+      if (first >= 0 && first < count && first < 4096)
+      {
+        const char* pName = *(const char**)(pNames + (__int64)first * 8);
+        if (pName && strcmp(pName, name) == 0)
+          return first;
+      }
+      for (int k = 0; k < count && k < 4096; ++k)
+      {
+        const char* pName = *(const char**)(pNames + (__int64)k * 8);
+        if (pName && strcmp(pName, name) == 0)
+          return k;
+      }
+      return -1;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return -1;
+    }
+  }
+
+  // A pose zone: a point inside it and its streamer (camera hook); state: Zone_In when the streamer has it loaded,
+  // Zone_Asked when not yet, Zone_NotFound when no streamer seen has a zone of that name
+  bool PoseZonePoint(PoseZoneAsk const& ask, PoseZoneLook& look, ULONGLONG now, float* point, __int64& streamer, int& state)
+  {
+    char const* path = ask.Layer == pose_zones::Layer_Buildings ? ShardStreamerPath : PoseZonePropsPath;
+    state = pose_zones::Zone_NotFound;
+    bool found = false;
+    AcquireSRWLockShared(&g_DistrictLock);
+    unsigned int generation = g_DistrictGeneration;
+    if (look.Missing && look.Generation == generation && look.Layer == ask.Layer && !strcmp(look.Zone, ask.Zone) &&
+        now - look.At < PoseZoneLookMs)
+    {
+      ReleaseSRWLockShared(&g_DistrictLock);
+      return false;
+    }
+    for (DistrictLayer const& layer : g_DistrictLayers)
+    {
+      int zone = ReadZoneIndexByName(layer.Data, path, ask.Zone, look.Index);
+      if (zone < 0 || zone >= (int)layer.Zones.size())
+        continue;
+      look.Index = zone;
+      DistrictZone const& inside = layer.Zones[zone];
+      point[0] = inside.X;
+      point[1] = inside.Y;
+      point[2] = inside.Z;
+      streamer = layer.Streamer;
+      state = inside.Loaded ? pose_zones::Zone_In : pose_zones::Zone_Asked;
+      found = true;
+      break;
+    }
+    ReleaseSRWLockShared(&g_DistrictLock);
+    look.Missing = !found;
+    memcpy(look.Zone, ask.Zone, sizeof(look.Zone));
+    look.Layer = ask.Layer;
+    look.Generation = generation;
+    look.At = now;
+    return found;
+  }
+
   // The Always districts' foci: for each district and layer, the fewest of
   // its zones that with the zones next to them cover all of it (the one that
   // covers the most of what's left, then again). Camera hook.
@@ -4082,7 +4237,7 @@ namespace
               if (!present[i])
                 continue;
               bool ownFocus = i == FocusCamera || i == FocusAhead;
-              bool kept = i >= FocusWeatherFirst; // the weather's foci and FocusShard
+              bool kept = i >= FocusWeatherFirst; // the weather's foci, FocusShard and the Pose window's
               if ((ownFocus ? 2 : (kept ? 1 : 0)) != round || (ownFocus && !mayGo[i]) || (kept && !urgent))
                 continue;
               takeAway(i);
@@ -4570,7 +4725,9 @@ void CameraManager::HotkeyUpdate()
   if (pInput->WentDown(Action::ToggleCamera))
     ToggleCamera();
 
-  if (pInput->WentDown(Action::ToggleFreezeTime))
+  // (the freeze key waits while it's Delete and the Timeline window takes Delete)
+  int freezeKey = pInput->GetKeyboardBinding(Action::ToggleFreezeTime);
+  if (pInput->WentDown(Action::ToggleFreezeTime) && !((freezeKey & 0xFF) == VK_DELETE && timeline::HoldsDeleteKey()))
     ToggleTimeFreeze();
 
   if (pInput->WentDown(Action::ToggleHUD))
@@ -4588,7 +4745,10 @@ void CameraManager::HotkeyUpdate()
   if (pInput->WentDown(Action::Track_CreateNode))
     m_TrackPlayer.CreateNode(m_Camera);
 
-  if (pInput->WentDown(Action::Track_DeleteNode))
+  // (the Timeline window holding the track's keys: picks there, or just after its own Delete, Undo or Redo; the
+  // track's delete, undo and redo keys wait, so they don't act on what the user didn't mean)
+  bool timelineHolds = timeline::HoldsTrackKeys();
+  if (pInput->WentDown(Action::Track_DeleteNode) && !timelineHolds)
     m_TrackPlayer.DeleteNode();
 
   if (pInput->WentDown(Action::Track_Play))
@@ -4599,9 +4759,9 @@ void CameraManager::HotkeyUpdate()
 
   // The undo key is Backspace alone, so it goes down with Shift and
   // Backspace (redo) too, and redoing wins then
-  if (pInput->WentDown(Action::Track_Redo))
+  if (!timelineHolds && pInput->WentDown(Action::Track_Redo))
     m_TrackPlayer.Redo();
-  else if (pInput->WentDown(Action::Track_Undo))
+  else if (!timelineHolds && pInput->WentDown(Action::Track_Undo))
     m_TrackPlayer.Undo();
 
   // Bookmarks: the go key is the digit alone, so it goes down with Shift and
@@ -4709,9 +4869,9 @@ namespace
         g_LapseHold.FieldOfView = pose[7];
       }
     }
-    int TrackKeyframes() override { return m_Track.GetNodeCount(); }
-    double TrackLength() override { return m_Track.GetTrackLength(); }
-    std::string TrackName() override { return m_Track.GetTrackName(); }
+    int TrackKeyframes() override { return m_Track.LapseKeyframes(); }
+    double TrackLength() override { return m_Track.LapseLength(); }
+    std::string TrackName() override { return m_Track.LapseName(); }
     bool TrackTimeOfDay(double time, float& clock) override { return m_Track.TimeOfDayAt(time, clock); }
     void TrackHold(double time) override
     {
@@ -4719,7 +4879,7 @@ namespace
         m_Track.TogglePause();
       m_Track.Seek(time);
     }
-    bool TrackHeld(double time) override { return m_Track.IsPaused() && fabs(m_Track.GetPlaybackTime() - time) < 1e-6; }
+    bool TrackHeld(double time) override { return m_Track.IsPaused() && fabs(m_Track.LapseTime() - time) < 1e-6; }
     bool TrackPlaying() override { return m_Track.IsPlaying(); }
     bool TrackSetsTime() override { return m_Track.IsTimeOfDayLocked(); }
     void TrackRelease() override { m_Track.Stop(); }
@@ -4751,6 +4911,9 @@ namespace
 
 void CameraManager::OnCameraUpdate(__int64 pRenderView)
 {
+  // [Debug] QuickStart (testing only): before the main view's test, so it runs from the start (see QuickStart.h;
+  // nothing while it's off, at most every 30 ms while on)
+  quick_start::ClientUpdate();
   // The hook runs for every render view, only the main one is overridden
   __int64 pGameRenderer = ReadPointer(m_ppGameRenderer);
   if (!pGameRenderer || pRenderView != *(__int64*)(pGameRenderer + RenderViewOffset))
@@ -4817,6 +4980,8 @@ void CameraManager::OnCameraUpdate(__int64 pRenderView)
   UpdateShardSmoke(shardLoaded == 1);
   util::hooks::UpdateLandmarkTriggers(m_UnbrokenLandmarks, shardUpClose && (!s_fanCodeKnown || s_fansNotFound),
     m_KrugerBlinds);
+  // The Pose window's switch-ons of story-off places' camera triggers, on this thread as the landmarks' above
+  util::hooks::UpdateCharacterSetEnables();
   perf::Lap(LapShard);
   // The lair's blinds open if ticked. The Shard station's gates and windows
   // stay as the game has them: their tick is gone (2026-10-27), so this only
@@ -4874,6 +5039,10 @@ void CameraManager::OnCameraUpdate(__int64 pRenderView)
 
   std::lock_guard<std::mutex> lock(m_Mutex);
   perf::Lap(LapLock);
+
+  // CAMERA > Camera tracks: the autosave's check, and a file picked by Save as saved (TrackFiles.cpp: every 30 s
+  // when the tracks changed; the files are written on a thread of their own)
+  m_TrackPlayer.AutosaveTick();
 
   // The view's field of view and aspect, for the FOLLOW tab's markers
   float fovY = *(float*)(pRenderView + RenderViewFovOffset);
@@ -4943,6 +5112,7 @@ void CameraManager::OnCameraUpdate(__int64 pRenderView)
   {
     XMFLOAT4X4A player;
     bool hasPlayer = GetPlayerTransform(player) && !(player._41 == 0 && player._42 == 0 && player._43 == 0);
+    if (playlog::On()) playlog::GameFrame(hasPlayer ? &player._11 : nullptr, GetPlayerSoldier(), m_CameraEnabled, m_Replay.IsBusy());
     m_Replay.Update(GetPlayerSoldier(), m_CameraEnabled && m_TrackPlayer.IsPlaying(), m_TrackPlayer.IsPaused(),
       m_PlaybackFps > 0 ? 1.0 / m_PlaybackFps : 0.0, m_CameraEnabled && m_ThirdPersonApplied, hasPlayer ? &player._11 : nullptr);
     perf::Lap(LapReplay);
@@ -4955,8 +5125,38 @@ void CameraManager::OnCameraUpdate(__int64 pRenderView)
   // faith_size::Update(GetPlayerSoldier(), m_Replay.IsBusy(), m_CameraEnabled ? 0 : pRenderView);
   // GAME > Pose: the held poses handed to the game's pose override, after the replay's update (they step aside
   // while a replay records or plays: PoseEditor.cpp)
+  // (the camera track's time while it plays; else, with the camera on, the Timeline window's playhead while that
+  // window is open (menu shown or not) and its track holds two keyframes or more: posed characters on the track's
+  // clock show that time, and the Pose window says whose time it is; with the camera off, none, as before; 2026-11-30)
+  double poseTrackTime = -1.0;
+  bool poseTrackPreview = false;
+  int poseTrackKept = pose_editor::KeptNot;
+  if (m_CameraEnabled && m_TrackPlayer.IsPlaying())
+  {
+    poseTrackTime = m_TrackPlayer.GetSequenceTime();
+    // (the Timeline window's playhead follows a track playing, menu shown or not: where it stops, they stay. A shot
+    // sequence it doesn't follow (its time counts its shots): where it stops they stay too, the playhead put there
+    // when the track shown has that time (its first shot), else kept at it until the playhead is moved; 2a.1)
+    if (!m_TrackPlayer.IsSequencePlaying())
+      timeline::FollowTrackTime(poseTrackTime);
+    else
+      timeline::SequencePlays(poseTrackTime, m_TrackPlayer.GetPlaybackTime(), m_TrackPlayer.GetSelectedTrackIndex());
+  }
+  else if (m_CameraEnabled)
+  {
+    poseTrackTime = timeline::PoseTrackTime(m_TrackPlayer.GetSelectedTrackIndex(), m_TrackPlayer.GetTimelineLength(),
+      poseTrackKept);
+    poseTrackPreview = poseTrackTime >= 0.0;
+  }
   pose_editor::Update(GetPlayerSoldier(), m_Replay.IsBusy(), IsTimeFrozen(), IsTimeFrozen() ? 0.f : GameSpeedNow() *
-    m_GameTimeScale, m_CameraEnabled && m_TrackPlayer.IsPlaying() ? m_TrackPlayer.GetSequenceTime() : -1.0);
+    m_GameTimeScale, poseTrackTime, poseTrackPreview, poseTrackKept, m_CameraEnabled && m_TrackPlayer.IsPaused());
+  // The Timeline's Looks row at the same time (none with the camera off): VISUALS writes it at its updates, the motion
+  // blur below (ApplyMotionBlur)
+  m_TrackPlayer.LookMixAt(poseTrackTime, g_LookMix);
+  g_mainHandle->GetVisualsManager()->SetTimelineLook(g_LookMix);
+  // Its lights too (off with no time: the camera off, or no track playing and the window closed), sent by the light
+  // manager's update after this hook
+  m_TrackPlayer.DriveLights(poseTrackTime);
   // GAME > First person > First camera view > Bodycam: the tools' own bodycam on Faith's body (after the pose
   // override, so it sees a posed body); in her first-person view with the free camera off, the main view and field
   // of view are its (Bodycam.cpp). Before the green screen, weather and wet surfaces take the view.
@@ -4983,6 +5183,12 @@ void CameraManager::OnCameraUpdate(__int64 pRenderView)
     ApplyMotionBlur();
     // The game's own camera, final for the frame, for the green screen
     greenplane::SetView(pRenderView);
+    // and for GAME > Detail > Reflections (ReflectionCaptures.cpp): a cut of the main view has its new place's
+    // reflections captured faster
+    {
+      XMFLOAT4X4 const* pViewTransform = (XMFLOAT4X4 const*)(pRenderView + RenderViewTransform1);
+      reflection_captures::FrameUpdate(pViewTransform->_41, pViewTransform->_42, pViewTransform->_43);
+    }
     perf::Lap(LapBlur);
     // and for the weather (the rain kept at it)
     weather::Update(pRenderView);
@@ -5057,9 +5263,20 @@ void CameraManager::OnCameraUpdate(__int64 pRenderView)
   ProcessOrbitRequests();
   // A playing track's game speed, from this frame's place on it
   ApplyGameSpeed();
+  // GAME > Pose > See through its eyes (PoseView.cpp): while it's ticked, the view is a posed character's eyes as drawn
+  // this frame, over whatever moved the camera above: the transform, and the near plane when the face must be clipped
+  // more than the game does; and the free camera's Position / Rotation are held where they were (in what it follows,
+  // while it follows something: it goes along) while no track plays and it doesn't orbit, so moves made meanwhile
+  // show nowhere (nothing to give back when it stops). Auto-focus then goes by the eyes' distance to the focus.
+  if (pose_view::Apply(pRenderView, m_Camera, m_TrackPlayer.IsPlaying(), m_ThirdPersonApplied, m_SmoothAnimations,
+      m_AttachValid ? &m_AttachNow : nullptr) && m_FocusOk)
+    m_FocusDistance = XMVectorGetX(XMVector3Length(XMLoadFloat3(&m_FocusPoint) - XMVectorSet(m_Camera.Transform._41,
+      m_Camera.Transform._42, m_Camera.Transform._43, 0.f)));
   WriteToGameCamera(pRenderView);
   // The free camera, written for the frame, for the green screen
   greenplane::SetView(pRenderView);
+  // and for GAME > Detail > Reflections (with the camera off, the branch above gives it the game's view)
+  reflection_captures::FrameUpdate(m_Camera.Transform._41, m_Camera.Transform._42, m_Camera.Transform._43);
   perf::Lap(LapCamera);
   // and for the weather (the rain kept at it)
   weather::Update(pRenderView);
@@ -5336,6 +5553,44 @@ void CameraManager::PublishStreamingFocus(double dt)
     }
   }
 
+  // GAME > Pose window's spawns' zones (PoseZones.h): each kept loaded in its own streamer, camera on or off, like the
+  // real Shard's; none asked: nothing here
+  {
+    PoseZoneAsk asks[MaxPoseFoci];
+    AcquireSRWLockShared(&g_PoseZoneLock);
+    memcpy(asks, g_PoseZones, sizeof(asks));
+    ReleaseSRWLockShared(&g_PoseZoneLock);
+    int states[MaxPoseFoci];
+    bool any = false;
+    ULONGLONG now = GetTickCount64();
+    for (int k = 0; k < MaxPoseFoci; ++k)
+    {
+      states[k] = pose_zones::Zone_NotWanted;
+      if (!asks[k].Key)
+        continue;
+      any = true;
+      float point[3];
+      __int64 streamer = 0;
+      if (PoseZonePoint(asks[k], g_PoseZoneLooks[k], now, point, streamer, states[k]))
+      {
+        int i = FocusPoseFirst + k;
+        memcpy(results[i].Position, point, sizeof(point));
+        focusStreamers[i][0] = streamer;
+        wanted[i] = true;
+      }
+    }
+    for (int k = 0; k < MaxPoseFoci; ++k)
+      g_PoseFocusKey[k] = wanted[FocusPoseFirst + k] ? asks[k].Key : 0;
+    if (any)
+    {
+      AcquireSRWLockExclusive(&g_PoseZoneLock);
+      for (int k = 0; k < MaxPoseFoci; ++k)
+        if (g_PoseZones[k].Key && g_PoseZones[k].Key == asks[k].Key)
+          g_PoseZones[k].State = states[k];
+      ReleaseSRWLockExclusive(&g_PoseZoneLock);
+    }
+  }
+
   // The order foci go in (and, backwards, go out when there's no room): the
   // camera, ahead of it, the Always districts, what's in view (or within
   // InViewNear) nearest first, then the track's points and what's behind the
@@ -5431,6 +5686,7 @@ void CameraManager::OnZoneStreamerUpdate(__int64 pZoneStreamer)
   // Faith dead or not spawned yet: nothing of the tools' own (see
   // StreamingPausedForFaith)
   bool paused = StreamingPausedForFaith();
+  g_PoseStreamingPaused = paused;   // (the Pose window's character sets pause with them: pose_zones::StreamingPaused)
   // The Shard's real tower kept out unless the view is out of the city's area
   // and in the area around the Shard (see ShardZoneName, ShardArea): the free
   // camera, or with it off the game's own focus (next to Faith). Not known
@@ -5504,6 +5760,14 @@ void CameraManager::OnZoneStreamerUpdate(__int64 pZoneStreamer)
         mine |= s_streamers[FocusShard][s] == pZoneStreamer;
       wanted[FocusShard] &= mine;
     }
+    // And the Pose window's zones (each its own streamer's)
+    for (int i = FocusPoseFirst; i < FocusPoseFirst + MaxPoseFoci; ++i)
+    {
+      bool mine = false;
+      for (int s = 0; s < MaxFocusStreamers; ++s)
+        mine |= s_streamers[i][s] == pZoneStreamer;
+      wanted[i] &= mine;
+    }
     if (paused)
     {
       for (int i = 0; i < MaxStreamingFoci; ++i)
@@ -5549,6 +5813,13 @@ void CameraManager::OnZoneStreamerUpdate(__int64 pZoneStreamer)
     int i = FocusDistrictFirst + k;
     if (g_FocusStreamers[i][0] == pZoneStreamer)
       g_DistrictFocusPresent[k] = present[i];
+  }
+  // (and the Pose window's zones, by the key each was published for: pose_zones::FocusIn)
+  for (int k = 0; k < MaxPoseFoci; ++k)
+  {
+    int i = FocusPoseFirst + k;
+    if (g_FocusStreamers[i][0] == pZoneStreamer)
+      g_PoseFocusPresent[k] = present[i] ? g_PoseFocusKey[k].load() : 0;
   }
   ReleaseSRWLockShared(&g_FocusLock);
 
@@ -6431,19 +6702,24 @@ void CameraManager::DrawOverlay(bool menuOpen)
   // An editing aid: not while the track plays (the menu can be in a recording).
   // With the preview on (Preview the track on its path) the menu closed too,
   // to watch it from anywhere; nothing on it can be clicked then.
-  bool pathShown = m_CameraEnabled && !playing && ((menuOpen && m_ShowTrackPath) || m_PathPreview);
+  // (the Timeline window's playhead while it previews, the menu open: the path is shown, its pink camera there;
+  // 2026-11-30)
+  double timelineAt = -1.0;
+  m_TimelinePreview = menuOpen && timeline::PreviewDrawn(timelineAt) && timelineAt >= 0.0 ? timelineAt : -1.0;
+  bool pathShown = m_CameraEnabled && !playing && ((menuOpen && m_ShowTrackPath) || m_PathPreview ||
+    m_TimelinePreview >= 0.0);
   // A drag on the path ends with it, and its right-click menu closes (with
   // the menu too: no clicks reach it then)
   if (!pathShown || !menuOpen)
     EndPathDrag();
-  DrawTrackPathMenu(pathShown && menuOpen);
   // GAME > First person > Bodycam's REC overlay and vignette (only while it writes the view: never with this camera)
   bodycam::DrawOverlay();
-  if (!m_CameraEnabled)
-    return;
-  DrawComposition(playing);
+  if (m_CameraEnabled)
+    DrawComposition(playing);
   if (pathShown)
     DrawTrackPath();
+  // (after the path: ImGui closes a menu opened there that isn't begun in the same frame)
+  DrawTrackPathMenu(pathShown && menuOpen);
 }
 
 bool CameraManager::WantsOverlay()
@@ -6547,8 +6823,15 @@ void CameraManager::DrawTrackPath()
 {
   static XMFLOAT3 points[MaxPathPoints];   // render thread, under m_Mutex
   static bool breaks[MaxPathPoints];
+  static bool keyPoint[MaxPathPoints];      // (a keyframe's own point on the path)
   static ImVec2 keyScreen[MaxPathPoints];
   static bool keyShown[MaxPathPoints], roundFocus[MaxPathPoints];
+  static ImVec2 pointScreen[MaxPathPoints]; // (the path's points where they'd be drawn, and in front)
+  static bool pointFront[MaxPathPoints];
+  static bool linePoint[MaxPathPoints];     // (at an end of a stretch that would be drawn: the line's points; 0.4)
+  static bool outlineShows[MaxPathPoints];  // (its outline has a part in front of the camera to draw; 0.4)
+  static bool outlineLitShows[MaxPathPoints]; // (and lit, with its look line; 0.4.1)
+  static bool archRaised[MaxPathPoints];    // (an arch handle raised, dipped or bulged: its line down drawn; 0.4.1)
   static XMFLOAT3 keyPlace[MaxPathPoints];
   static XMFLOAT4 keyRotation[MaxPathPoints];
   static float keyFov[MaxPathPoints];
@@ -6679,7 +6962,7 @@ void CameraManager::DrawTrackPath()
     m_PathDragHeldY = afterY;
   }
 
-  int count = m_TrackPlayer.GetPathPoints(points, breaks, MaxPathPoints, PathPointsPerSegment, focus, baseYaw);
+  int count = m_TrackPlayer.GetPathPoints(points, breaks, MaxPathPoints, PathPointsPerSegment, focus, baseYaw, keyPoint);
   if (count < 1)
     return;
   ImDrawList* pDrawList = ImGui::GetOverlayDrawList();
@@ -6690,37 +6973,7 @@ void CameraManager::DrawTrackPath()
   const ImU32 white = IM_COL32(255, 255, 255, 255);
   const ImU32 handleColour = IM_COL32(110, 200, 255, 240);
   const ImU32 archColour = IM_COL32(150, 240, 110, 245);
-
-  // The path: a line between each two points in front of the camera
-  bool hasLast = false;
-  ImVec2 last;
-  for (int i = 0; i < count; ++i)
-  {
-    float x, y;
-    bool onScreen = false;
-    bool front = ProjectPoint(points[i], x, y, onScreen);
-    ImVec2 at(x, y);
-    if (front && hasLast && !breaks[i])
-    {
-      pDrawList->AddLine(last, at, shadow, 4.f);
-      pDrawList->AddLine(last, at, colour, 2.f);
-    }
-    hasLast = front;
-    last = at;
-  }
-
-  // Where it goes through something solid (see StepTrackWallCheck)
-  const ImU32 wallColour = IM_COL32(255, 60, 50, 255);
-  for (WallStretch const& stretch : m_WallStretches)
-  {
-    float ax, ay, bx, by;
-    bool aOn = false, bOn = false;
-    if (ProjectPoint(stretch.A, ax, ay, aOn) && ProjectPoint(stretch.B, bx, by, bOn))
-    {
-      pDrawList->AddLine(ImVec2(ax, ay), ImVec2(bx, by), shadow, 7.f);
-      pDrawList->AddLine(ImVec2(ax, ay), ImVec2(bx, by), wallColour, 4.f);
-    }
-  }
+  ImVec2 display = io.DisplaySize;
 
   // Its keyframes (where each is and looks), and the curve handles of the
   // one picked (clicked on)
@@ -6729,7 +6982,9 @@ void CameraManager::DrawTrackPath()
   for (int i = 0; i < keyframes; ++i)
   {
     float x = 0.f, y = 0.f;
-    keyShown[i] = ProjectToScreen(keyPlace[i], x, y);
+    bool onScreen = false;
+    bool front = ProjectPoint(keyPlace[i], x, y, onScreen);
+    keyShown[i] = front && onScreen;
     keyScreen[i] = ImVec2(x, y);
   }
   int picked = m_TrackPlayer.GetPickedKeyframe();
@@ -6762,8 +7017,342 @@ void CameraManager::DrawTrackPath()
     arches = i + 1;
   }
 
+  // The room in the overlay's list (see PathVertexLimit), by what each thing costs there, counted as it would be drawn
+  // (the handle lines shown, the outlines that can show, the wall marks in front, the line at its thinnest; 0.4). When
+  // all of it fits, each has its whole need and the line the rest, thinned to fit. When it doesn't: the dots on screen
+  // first, then the arch handles (with the picked keyframe's handle lines, drawn just before them), at most three
+  // quarters of it; then the red wall marks (half of what's left at most) and the keyframe outlines (three quarters of
+  // what's left then), and the line the rest, thinned to fit. Each loop stops before a thing that wouldn't fit; the note
+  // says what wasn't drawn.
+  int startVertices = pDrawList->VtxBuffer.Size;
+  auto dotCost = [&](int i)
+  {
+    int digits = 1;
+    for (int n = i + 1; n >= 10; n /= 10)
+      ++digits;
+    return PathDotVertices + PathDigitVertices * digits + (i == picked ? PathRingVertices : 0);
+  };
+  long long dotsRoom = 0;
+  bool anyDots = false;
+  for (int i = 0; i < keyframes; ++i)
+    if (keyShown[i])
+    {
+      dotsRoom += dotCost(i);
+      anyDots = true;
+    }
+  bool pickedShown = picked >= 0 && picked < keyframes && keyShown[picked];
+  long long archesRoom = 0;
+  for (int side = 0; side < 2; ++side)
+    archesRoom += handleShown[side] && pickedShown ? PathHandleLineVertices / 2 : 0;
+  bool anyArches = false;
+  for (int i = 0; i < arches; ++i)
+    if (archShown[i])
+    {
+      // (its line down and dot only when raised, dipped or bulged and its plain middle is in front: as drawn)
+      float px, py;
+      bool onScreen = false;
+      archRaised[i] = XMVectorGetX(XMVector3Length(XMLoadFloat3(&archPlace[i]) - XMLoadFloat3(&archPlain[i]))) > 0.01f &&
+        ProjectPoint(archPlain[i], px, py, onScreen);
+      archesRoom += archRaised[i] ? PathArchVertices : PathFlatArchVertices;
+      anyArches = true;
+    }
+  // The outlines that can show something: DrawKeyframeView draws the parts at least half a metre in front of the camera
+  // (an outline whose place is behind it may still show its far side) and nothing with the camera nearer than twice its
+  // size. Its farthest points: the apex, the corners, the triangle's top; a lit one's look line too (6 times as far).
+  // Only those with one of them 0.5 m or more in front are counted and drawn (0.4.2: a lone up triangle nearer than
+  // that isn't; one counted may still draw only its triangle, or nothing). The picked one, and one under the cursor or
+  // held, are lit: their extra counted.
+  bool outlines = m_ShowKeyframeViews && m_TrackPlayer.IsRotationLocked();
+  long long outlinesNeed = 0;
+  if (outlines)
+  {
+    XMMATRIX camera = XMLoadFloat4x4(&m_Camera.Transform);
+    auto depthOf = [&](XMVECTOR point) { return -XMVectorGetX(XMVector3Dot(point - camera.r[3], camera.r[2])); };
+    float size = m_KeyframeViewSize;
+    int showing = 0;
+    for (int i = 0; i < keyframes; ++i)
+    {
+      outlineShows[i] = outlineLitShows[i] = false;   // (0.4.2: both, also when it's skipped just below)
+      XMVECTOR apex = XMLoadFloat3(&keyPlace[i]);
+      if (!(size > 0.f) || XMVectorGetX(XMVector3Length(apex - camera.r[3])) < 2.f * size)
+        continue;
+      XMMATRIX view = XMMatrixRotationQuaternion(XMQuaternionNormalize(XMLoadFloat4(&keyRotation[i])));
+      XMVECTOR right = view.r[0], up = view.r[1], ahead = -view.r[2];
+      float halfHeight = tanf(XMConvertToRadians(Clamp(keyFov[i], 5.f, 170.f)) * 0.5f) * size;
+      float halfWidth = halfHeight * m_ViewAspect;
+      XMVECTOR middle = apex + ahead * size;
+      float most = (std::max)(depthOf(apex), depthOf(middle + up * (halfHeight * 1.45f)));
+      for (float sx = -1.f; sx <= 1.f; sx += 2.f)
+        for (float sy = -1.f; sy <= 1.f; sy += 2.f)
+          most = (std::max)(most, depthOf(middle + right * (halfWidth * sx) + up * (halfHeight * sy)));
+      outlineShows[i] = most >= 0.5f;
+      outlineLitShows[i] = outlineShows[i] || depthOf(apex + ahead * (size * 6.f)) >= 0.5f;
+    }
+    // (which can be lit: the picked one; the held one; else every one whose dot, drawn the frame before, is within the
+    // hover's reach of the cursor: one of them at most is lit, its extra counted once)
+    bool known = g_PathCutFrame == ImGui::GetFrameCount() - 1 && g_PathCutKeys == keyframes;
+    int drawnBefore = known ? g_PathDotsDrawn : AllDrawn;
+    float hoverReach = fontSize * 0.7f;
+    int lit = 0;
+    bool another = false;
+    for (int i = 0; i < keyframes; ++i)
+    {
+      bool candidate = false;
+      if (i == picked)
+        lit += outlineLitShows[i] ? 1 : 0;
+      else if (m_PathDragActive)
+        candidate = m_PathDragKeyframe == i && m_PathDragPart == 0;
+      else if (!io.WantCaptureMouse && keyShown[i] && i < drawnBefore)
+      {
+        float dx = keyScreen[i].x - io.MousePos.x, dy = keyScreen[i].y - io.MousePos.y;
+        candidate = dx * dx + dy * dy <= hoverReach * hoverReach;
+      }
+      if (i == picked || candidate)
+        outlineShows[i] = outlineLitShows[i];
+      another = another || (candidate && outlineLitShows[i]);
+      showing += outlineShows[i] ? 1 : 0;
+    }
+    lit += another ? 1 : 0;
+    outlinesNeed = (long long)showing * PathOutlineVertices + (long long)lit * (PathLitOutlineVertices -
+      PathOutlineVertices);
+  }
+  // (the wall marks with both ends in front: the ones drawn)
+  long long wallsNeed = 0;
+  for (WallStretch const& stretch : m_WallStretches)
+  {
+    float ax, ay, bx, by;
+    bool aOn = false, bOn = false;
+    if (ProjectPoint(stretch.A, ax, ay, aOn) && ProjectPoint(stretch.B, bx, by, bOn))
+      wallsNeed += PathWallVertices;
+  }
+  // The path's points where they'd be drawn. A point at either end of a stretch that would be drawn (both ends in
+  // front, no break, not both past one edge) is one of the line's; a point in front that isn't (off the screen beside
+  // both its neighbours) ends the line there, as one behind the camera does (0.4: the thinning takes from those only)
+  const float Edge = 3.f;   // (the line's half width: a stretch just past an edge still shows)
+  auto offTogether = [&](ImVec2 a, ImVec2 b)
+  {
+    return (a.x < -Edge && b.x < -Edge) || (a.x > display.x + Edge && b.x > display.x + Edge) ||
+      (a.y < -Edge && b.y < -Edge) || (a.y > display.y + Edge && b.y > display.y + Edge);
+  };
+  for (int i = 0; i < count; ++i)
+  {
+    float x = 0.f, y = 0.f;
+    bool onScreen = false;
+    pointFront[i] = ProjectPoint(points[i], x, y, onScreen);
+    pointScreen[i] = ImVec2(x, y);
+  }
+  auto stretchShows = [&](int i)   // (the stretch from point i - 1 to point i)
+  {
+    return i > 0 && i < count && pointFront[i] && pointFront[i - 1] && !breaks[i] &&
+      !offTogether(pointScreen[i - 1], pointScreen[i]);
+  };
+  int drawable = 0;
+  for (int i = 0; i < count; ++i)
+  {
+    linePoint[i] = pointFront[i] && (stretchShows(i) || stretchShows(i + 1));
+    drawable += stretchShows(i) ? 1 : 0;
+  }
+  bool lineCut = false, wallsCut = false;
+  int lineDrawn = 0, outlinesCutAt = -1;
+  auto fits = [pDrawList](int cost, int limit) { return pDrawList->VtxBuffer.Size + cost <= limit; };
+  // (what's drawn after the dots, the handle squares, the note, the preview and the hint, only when it fits under
+  // 63,000, where the FOLLOW tab's markers stop: the overlays drawn before the path may have filled the list)
+  auto tailFits = [pDrawList](size_t vertices) { return (size_t)pDrawList->VtxBuffer.Size + vertices <= 63000; };
+  // The line with a share of the points between taken (spread evenly) and of the keyframes' own, always the last, every
+  // point at a break and the one before it: how many stretches it draws (draw: drawn too, while they fit under limit)
+  auto lineWith = [&](double betweenShare, double keyShare, bool draw, int limit)
+  {
+    double betweenAt = 0.0, keyAt = 0.0;
+    bool hasLast = false, broken = false;
+    ImVec2 last;
+    int stretches = 0;
+    for (int i = 0; i < count; ++i)
+    {
+      if (!linePoint[i])
+      {
+        hasLast = false;   // (behind the camera, or off the screen with both neighbours: nothing drawn across it)
+        continue;
+      }
+      if (breaks[i])
+        broken = true;
+      bool atBreak = breaks[i] || (i + 1 < count && breaks[i + 1]);
+      bool take = i + 1 == count || atBreak;
+      if (!take && keyPoint[i])
+      {
+        double before = keyAt;
+        keyAt += keyShare;
+        take = keyShare >= 1.0 || std::floor(keyAt) > std::floor(before);
+      }
+      else if (!take)
+      {
+        double before = betweenAt;
+        betweenAt += betweenShare;
+        take = betweenShare >= 1.0 || std::floor(betweenAt) > std::floor(before);
+      }
+      if (!take)
+        continue;
+      ImVec2 at = pointScreen[i];
+      if (hasLast && !broken && !offTogether(last, at))
+      {
+        if (draw)
+        {
+          if (!fits(PathSegmentVertices, limit))
+          {
+            lineCut = true;
+            break;
+          }
+          pDrawList->AddLine(last, at, shadow, 4.f);
+          pDrawList->AddLine(last, at, colour, 2.f);
+        }
+        ++stretches;
+      }
+      hasLast = true;
+      broken = false;
+      last = at;
+    }
+    return stretches;
+  };
+  long long thinnest = (long long)lineWith(0.0, 0.0, false, 0) * PathSegmentVertices;
+
+  // What isn't drawn, said at the view's bottom left: the overlays drawn into the list before the path (a held pose's
+  // bones and trail, the lights' dots, the world images) named when they hold much of it
+  bool others = startVertices > PathVertexLimit / 3;
+  auto pathNote = [&](bool cutDots, int dotsFrom, bool cutArches, int archTo, int outlinesFrom, bool cutWalls,
+    bool cutLine, bool lineSome)
+  {
+    std::vector<std::string> parts;
+    char part[96];
+    if (cutDots)
+    {
+      _snprintf_s(part, sizeof(part), _TRUNCATE, "the keyframe dots from %d on", dotsFrom);
+      parts.push_back(part);
+    }
+    if (cutArches)
+    {
+      _snprintf_s(part, sizeof(part), _TRUNCATE, "the arch handles from the one to keyframe %d on", archTo);
+      parts.push_back(part);
+    }
+    if (outlinesFrom > 0)
+    {
+      _snprintf_s(part, sizeof(part), _TRUNCATE, "the keyframe outlines from %d on", outlinesFrom);
+      parts.push_back(part);
+    }
+    if (cutWalls)
+      parts.push_back("some of the red marks where it goes through something solid");
+    if (cutLine)
+      parts.push_back(lineSome ? "part of its line" : "its line");
+    std::string list;
+    for (size_t k = 0; k < parts.size(); ++k)
+      list += (k == 0 ? "" : (k + 1 == parts.size() ? " and " : ", ")) + parts[k];
+    return std::string("The overlay is too full to draw all of the track (") + (others ? "the overlays drawn before "
+      "it, a held pose's bones, the lights or the images, take much of the room" : "there's too much of it on screen "
+      "at once") + "). Not drawn: " + list + "." + (cutDots || cutArches ? " Dots and handles not drawn can't be "
+      "clicked." : "") + " Turn the camera toward less of the track" + (others ? ", or hide the other overlays" : "") +
+      ".";
+  };
+  // All of it fits (the line at its thinnest): each thing its whole need. Else the path stops at PathVertexCut, or
+  // lower so the longest note it could need this frame (every part that can be cut, with the longest numbers) fits
+  // under 63,000 after the handle squares (0.4)
+  long long demand = (long long)startVertices + dotsRoom + archesRoom + outlinesNeed + wallsNeed + thinnest;
+  bool allFits = demand <= PathVertexAllFits;
+  std::string longestNote;
+  int cutLimit = PathVertexCut;
+  if (!allFits)
+  {
+    // (the handle lines and squares too: drawn only under 63,000, not under the path's own limits)
+    longestNote = pathNote(anyDots, keyframes, anyArches, keyframes, outlinesNeed > 0 ? keyframes : 0, wallsNeed > 0,
+      drawable > 0, true);
+    cutLimit = 63000 - (int)(8 * longestNote.size() + 16) - PathHandleLineVertices - PathHandleSquareVertices;
+  }
+  int frameLimit = demand <= PathVertexLimit ? PathVertexLimit : allFits ? PathVertexAllFits :
+    (std::min)(PathVertexCut, cutLimit);
+  int archLimit, otherLimit, wallsLimit, lineLimit;
+  if (allFits)
+  {
+    archLimit = frameLimit - (int)dotsRoom;
+    otherLimit = archLimit - (int)archesRoom;
+    wallsLimit = otherLimit - (int)outlinesNeed;
+    lineLimit = wallsLimit - (int)wallsNeed;
+  }
+  else
+  {
+    long long dotsKept = dotsRoom + PathSlackVertices;
+    const long long MostKept = (long long)frameLimit * 3 / 4;
+    archLimit = frameLimit - (int)(std::min)(dotsKept, MostKept);
+    otherLimit = frameLimit - (int)(std::min)(dotsKept + archesRoom, MostKept);
+    long long room = (std::max)(0LL, (long long)otherLimit - startVertices);
+    long long wallsShare = (std::min)(wallsNeed, room / 2);
+    long long outlinesShare = (std::min)(outlinesNeed, (room - wallsShare) * 3 / 4);
+    lineLimit = startVertices + (int)(room - wallsShare - outlinesShare);
+    wallsLimit = otherLimit - (int)outlinesShare;
+  }
+
+  // The path: a line between each two points in front of the camera. When the stretches that would be drawn don't all
+  // fit, a share of the points between is taken (spread evenly), always each keyframe's own point, every point at a
+  // break and the one before it; when those alone don't fit, the keyframes' points are spread too (never the breaks'):
+  // the whole track coarser. The shares are the largest whose line fits, found by counting it (0.4: so the line never
+  // runs out part-way when its thinnest fits). A stretch with both ends past the same edge of the screen isn't drawn.
+  {
+    long long room = ((long long)lineLimit - pDrawList->VtxBuffer.Size) / PathSegmentVertices;
+    double betweenShare = 1.0, keyShare = 1.0;
+    if (lineWith(1.0, 1.0, false, 0) > room)
+    {
+      auto largest = [&](bool keys)
+      {
+        double lo = 0.0, hi = 1.0;
+        for (int step = 0; step < 12; ++step)
+        {
+          double mid = (lo + hi) * 0.5;
+          if (lineWith(keys ? 0.0 : mid, keys ? mid : 1.0, false, 0) <= room)
+            lo = mid;
+          else
+            hi = mid;
+        }
+        return lo;
+      };
+      if (lineWith(0.0, 1.0, false, 0) <= room)
+        betweenShare = largest(false);
+      else
+      {
+        betweenShare = 0.0;
+        keyShare = lineWith(0.0, 0.0, false, 0) <= room ? largest(true) : 0.0;
+      }
+    }
+    lineDrawn = lineWith(betweenShare, keyShare, true, lineLimit);
+  }
+
+  // Where it goes through something solid (see StepTrackWallCheck)
+  const ImU32 wallColour = IM_COL32(255, 60, 50, 255);
+  for (WallStretch const& stretch : m_WallStretches)
+  {
+    float ax, ay, bx, by;
+    bool aOn = false, bOn = false;
+    if (!ProjectPoint(stretch.A, ax, ay, aOn) || !ProjectPoint(stretch.B, bx, by, bOn))
+      continue;
+    if (!fits(PathWallVertices, wallsLimit))
+    {
+      wallsCut = true;
+      break;
+    }
+    pDrawList->AddLine(ImVec2(ax, ay), ImVec2(bx, by), shadow, 7.f);
+    pDrawList->AddLine(ImVec2(ax, ay), ImVec2(bx, by), wallColour, 4.f);
+  }
+
   // What the cursor is on, off the menu's windows: the nearest keyframe (an
-  // orbit keyframe's dot moves round the focus), handle or arch
+  // orbit keyframe's dot moves round the focus), handle or arch; of the dots and arch handles, only those drawn the
+  // frame before (when the list was too full for all of them, this track's then); the handles not when their squares
+  // can't be drawn
+  bool cutKnown = g_PathCutFrame == ImGui::GetFrameCount() - 1 && g_PathCutKeys == keyframes;
+  int dotsDrawn = cutKnown ? g_PathDotsDrawn : AllDrawn;
+  int archesDrawn = cutKnown ? g_PathArchesDrawn : AllDrawn;
+  // (0.4.2: and with room after them for the short note when something of the path can be cut this frame, so a cut
+  // is said while the list leaves it room; else only their own room, as nothing can be cut to be said: the check of
+  // 0.4.2, delivered with 2a.2)
+  static const char shortNote[] = "Not all of the track's path is drawn: the overlay is too full (hide the other "
+    "overlays).";
+  bool canCut = !allFits && (anyDots || anyArches || outlinesNeed > 0 || wallsNeed > 0 || drawable > 0);
+  if (!tailFits(PathHandleLineVertices + PathHandleSquareVertices + (canCut ? 8 * (sizeof(shortNote) - 1) + 16 : 0)))
+    handleShown[0] = handleShown[1] = false;
   int hoverKeyframe = -1, hoverPart = 0;
   if (!m_PathDragActive && !io.WantCaptureMouse)
   {
@@ -6780,13 +7369,13 @@ void CameraManager::DrawTrackPath()
       }
     };
     for (int i = 0; i < keyframes; ++i)
-      if (keyShown[i])
+      if (keyShown[i] && i < dotsDrawn)
         consider(keyScreen[i], i, 0);
     for (int side = 0; side < 2; ++side)
       if (handleShown[side])
         consider(handleScreen[side], picked, side + 1);
     for (int i = 0; i < arches; ++i)
-      if (archShown[i])
+      if (archShown[i] && i < archesDrawn)
         consider(archScreen[i], i, 3);
   }
 
@@ -6831,33 +7420,45 @@ void CameraManager::DrawTrackPath()
   // Where each keyframe looks, when the track sets the view (Keyframe
   // options > Rotation): its camera's outline, under the dots, the picked or
   // hovered one's brighter with a line on along where it looks
-  if (m_ShowKeyframeViews && m_TrackPlayer.IsRotationLocked())
+  if (outlines)
     for (int i = 0; i < keyframes; ++i)
     {
+      if (!outlineShows[i])
+        continue;   // (nothing of it in front of the camera to draw)
       bool lit = i == picked || (hoverKeyframe == i && hoverPart == 0) ||
         (m_PathDragActive && m_PathDragKeyframe == i && m_PathDragPart == 0);
+      if (!fits(lit ? PathLitOutlineVertices : PathOutlineVertices, otherLimit))
+      {
+        outlinesCutAt = i;   // (its place may be behind the camera: its far side would show; said)
+        break;
+      }
       DrawKeyframeView(pDrawList, keyPlace[i], keyRotation[i], keyFov[i], m_KeyframeViewSize,
         lit ? IM_COL32(255, 255, 255, 235) : IM_COL32(255, 255, 255, 125), lit ? 1.6f : 1.f, lit ? 6.f : 0.f);
     }
 
   // The picked keyframe's handles: a line out to each, under the dots
   for (int side = 0; side < 2; ++side)
-    if (handleShown[side] && keyShown[picked])
+    if (handleShown[side] && keyShown[picked] && tailFits(PathHandleLineVertices / 2))
     {
       pDrawList->AddLine(keyScreen[picked], handleScreen[side], shadow, 3.5f);
       pDrawList->AddLine(keyScreen[picked], handleScreen[side], handleColour, 1.5f);
     }
 
   // The arches' handles: diamonds, with a line down to the plain arc's
-  // middle while it's raised, dipped or bulged
+  // middle while it's raised, dipped or bulged (the first on screen that doesn't fit, and those after it, not drawn)
+  g_PathArchesDrawn = AllDrawn;
   for (int i = 0; i < arches; ++i)
   {
     if (!archShown[i])
       continue;
+    if (!fits(archRaised[i] ? PathArchVertices : PathFlatArchVertices, archLimit))
+    {
+      g_PathArchesDrawn = i;
+      break;
+    }
     float px, py;
     bool onScreen = false;
-    if (XMVectorGetX(XMVector3Length(XMLoadFloat3(&archPlace[i]) - XMLoadFloat3(&archPlain[i]))) > 0.01f &&
-        ProjectPoint(archPlain[i], px, py, onScreen))
+    if (archRaised[i] && ProjectPoint(archPlain[i], px, py, onScreen))
     {
       pDrawList->AddLine(ImVec2(px, py), archScreen[i], shadow, 3.f);
       pDrawList->AddLine(ImVec2(px, py), archScreen[i], archColour, 1.f);
@@ -6872,11 +7473,18 @@ void CameraManager::DrawTrackPath()
       archColour);
   }
 
+  // The dots (the first on screen that doesn't fit, and those after it, not drawn)
   char label[16];
+  g_PathDotsDrawn = AllDrawn;
   for (int i = 0; i < keyframes; ++i)
   {
     if (!keyShown[i])
       continue;
+    if (!fits(dotCost(i), frameLimit))
+    {
+      g_PathDotsDrawn = i;
+      break;
+    }
     float x = keyScreen[i].x, y = keyScreen[i].y;
     bool held = m_PathDragActive && m_PathDragKeyframe == i && m_PathDragPart == 0;
     float size = (held || (hoverKeyframe == i && hoverPart == 0)) ? 1.3f : 1.f;
@@ -6890,10 +7498,13 @@ void CameraManager::DrawTrackPath()
     pDrawList->AddText(at, white, label);
   }
 
+  g_PathCutFrame = ImGui::GetFrameCount();
+  g_PathCutKeys = keyframes;
+
   // The handles themselves: small squares, on top
   for (int side = 0; side < 2; ++side)
   {
-    if (!handleShown[side])
+    if (!handleShown[side] || !tailFits(PathHandleSquareVertices / 2))
       continue;
     bool held = m_PathDragActive && m_PathDragKeyframe == picked && m_PathDragPart == side + 1;
     float r = fontSize * ((held || (hoverKeyframe == picked && hoverPart == side + 1)) ? 0.26f : 0.19f);
@@ -6902,70 +7513,25 @@ void CameraManager::DrawTrackPath()
     pDrawList->AddRectFilled(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), handleColour);
   }
 
-  // The preview (Preview the track on its path): the camera as the track
-  // would have it now, on top, the real one left where it is. Its clock runs
-  // in real time at the playback speed, round and round with a second's wait
-  // at the end; a keyframe being changed in the list (TrackPlayer::
-  // TakePreviewHold) or its dot dragged here holds it at that keyframe.
-  if (m_PathPreview)
+  // Cut short: what isn't drawn and why, at the view's bottom left (wrapped, with a shadow)
+  bool dotsCut = g_PathDotsDrawn != AllDrawn, archesCut = g_PathArchesDrawn != AllDrawn;
+  if (dotsCut || archesCut || outlinesCutAt >= 0 || wallsCut || lineCut)
   {
-    auto now = std::chrono::steady_clock::now();
-    double dt = m_PreviewClockOn ? std::chrono::duration<double>(now - m_PreviewLast).count() : 0.0;
-    m_PreviewLast = now;
-    m_PreviewClockOn = true;
-    // (a frame that took long, or a gap while it wasn't drawn: a step, not a jump)
-    dt = dt < 0.0 ? 0.0 : (dt > 0.1 ? 0.1 : dt);
-    double end = m_TrackPlayer.GetTrackLength();
-    double held = 0.0;
-    std::vector<CatmullRomNode> const& keyNodes = m_TrackPlayer.GetNodes();
-    if (m_TrackPlayer.TakePreviewHold(held))
+    std::string note = pathNote(dotsCut, g_PathDotsDrawn + 1, archesCut, g_PathArchesDrawn + 2, outlinesCutAt + 1,
+      wallsCut, lineCut, lineDrawn != 0);
+    // (0.4.1) the list too full even for it (the overlays drawn before the path past the cut limit): a short one
+    if (!tailFits(8 * note.size() + 16))
+      note = shortNote;
+    if (tailFits(8 * note.size() + 16))
     {
-      m_PreviewTime = held;
-      m_PreviewWaited = 0.0;
-    }
-    else if (m_PathDragActive && m_PathDragPart == 0 && m_PathDragKeyframe >= 0 &&
-             m_PathDragKeyframe < (int)keyNodes.size())
-    {
-      m_PreviewTime = keyNodes[m_PathDragKeyframe].TimeStamp;
-      m_PreviewWaited = 0.0;
-    }
-    else if (m_PreviewTime >= end)
-    {
-      m_PreviewTime = end;
-      m_PreviewWaited += dt;
-      if (m_PreviewWaited >= 1.0)
-      {
-        m_PreviewTime = 0.0;
-        m_PreviewWaited = 0.0;
-      }
-    }
-    else
-      m_PreviewTime = (std::min)(end, (m_PreviewTime < 0.0 ? 0.0 : m_PreviewTime) + dt * m_TrackPlayer.GetPlaybackSpeed());
-
-    XMFLOAT3 previewPlace;
-    XMFLOAT4 previewRotation;
-    float previewFov;
-    float px, py;
-    if (m_TrackPlayer.PreviewAt(m_PreviewTime, focus, baseYaw, previewPlace, previewRotation, previewFov) &&
-        ProjectToScreen(previewPlace, px, py))
-    {
-      const ImU32 previewColour = IM_COL32(255, 110, 205, 255);
-      // Where it looks, when the track sets the view, with its field of view
-      // when the track sets that too (else the camera's own)
-      if (m_TrackPlayer.IsRotationLocked())
-        DrawKeyframeView(pDrawList, previewPlace, previewRotation,
-          m_TrackPlayer.IsFovLocked() ? previewFov : m_Camera.FieldOfView, m_KeyframeViewSize, previewColour, 2.f, 8.f);
-      pDrawList->AddCircleFilled(ImVec2(px, py), fontSize * 0.36f, shadow, 16);
-      pDrawList->AddCircleFilled(ImVec2(px, py), fontSize * 0.26f, previewColour, 16);
-      char time[48];
-      sprintf_s(time, "%.2f / %.2f s", m_PreviewTime, end);
-      ImVec2 at(px + fontSize * 0.6f, py + fontSize * 0.3f);
-      pDrawList->AddText(ImVec2(at.x + 1, at.y + 1), shadow, time);
-      pDrawList->AddText(at, previewColour, time);
+      ImFont* font = ImGui::GetFont();
+      float wrap = (std::max)(fontSize * 10.f, (std::min)(display.x - fontSize * 2.f, fontSize * 36.f));
+      ImVec2 size = font->CalcTextSizeA(fontSize, FLT_MAX, wrap, note.c_str());
+      ImVec2 at(fontSize, display.y - size.y - fontSize * 1.5f);
+      pDrawList->AddText(font, fontSize, ImVec2(at.x + 1, at.y + 1), shadow, note.c_str(), nullptr, wrap);
+      pDrawList->AddText(font, fontSize, at, colour, note.c_str(), nullptr, wrap);
     }
   }
-  else
-    m_PreviewClockOn = false;
 
   // What a drag there does, next to the cursor; while an orbit keyframe or
   // an arch is dragged, where it is round the focus
@@ -6997,12 +7563,102 @@ void CameraManager::DrawTrackPath()
     else
       sprintf_s(hint, "Curve handle: drag to bend the path (Shift: up and down); right-click for more");
   }
-  if (hint[0])
+  auto drawHint = [&]()
   {
-    ImVec2 at(io.MousePos.x + fontSize * 1.2f, io.MousePos.y + fontSize * 0.6f);
-    pDrawList->AddText(ImVec2(at.x + 1, at.y + 1), shadow, hint);
-    pDrawList->AddText(at, white, hint);
+    if (hint[0] && tailFits(8 * strlen(hint) + 16))
+    {
+      ImVec2 at(io.MousePos.x + fontSize * 1.2f, io.MousePos.y + fontSize * 0.6f);
+      pDrawList->AddText(ImVec2(at.x + 1, at.y + 1), shadow, hint);
+      pDrawList->AddText(at, white, hint);
+    }
+  };
+  // (0.4) the hint before the preview when they don't both fit under 63,000: what's under the cursor first (0.4.1: at
+  // the preview's real cost, worked out in its block)
+  bool hintDrawn = false;
+
+  // The preview (Preview the track on its path): the camera as the track
+  // would have it now, on top, the real one left where it is. Its clock runs
+  // in real time at the playback speed, round and round with a second's wait
+  // at the end; a keyframe being changed in the list (TrackPlayer::
+  // TakePreviewHold) or its dot dragged here holds it at that keyframe.
+  if (m_PathPreview || m_TimelinePreview >= 0.0)
+  {
+    auto now = std::chrono::steady_clock::now();
+    double dt = m_PreviewClockOn ? std::chrono::duration<double>(now - m_PreviewLast).count() : 0.0;
+    m_PreviewLast = now;
+    m_PreviewClockOn = true;
+    // (a frame that took long, or a gap while it wasn't drawn: a step, not a jump)
+    dt = dt < 0.0 ? 0.0 : (dt > 0.1 ? 0.1 : dt);
+    double end = m_TrackPlayer.GetTrackLength();
+    double held = 0.0;
+    std::vector<CatmullRomNode> const& keyNodes = m_TrackPlayer.GetNodes();
+    if (m_TimelinePreview >= 0.0)
+    {
+      // (at the Timeline window's playhead, or at the keyframe being changed in the camera's Properties)
+      m_PreviewTime = (std::min)(m_TrackPlayer.TakePreviewHold(held) ? held : m_TimelinePreview, end);
+      m_PreviewWaited = 0.0;
+    }
+    else if (m_TrackPlayer.TakePreviewHold(held))
+    {
+      m_PreviewTime = held;
+      m_PreviewWaited = 0.0;
+    }
+    else if (m_PathDragActive && m_PathDragPart == 0 && m_PathDragKeyframe >= 0 &&
+             m_PathDragKeyframe < (int)keyNodes.size())
+    {
+      m_PreviewTime = keyNodes[m_PathDragKeyframe].TimeStamp;
+      m_PreviewWaited = 0.0;
+    }
+    else if (m_PreviewTime >= end)
+    {
+      m_PreviewTime = end;
+      m_PreviewWaited += dt;
+      if (m_PreviewWaited >= 1.0)
+      {
+        m_PreviewTime = 0.0;
+        m_PreviewWaited = 0.0;
+      }
+    }
+    else
+      m_PreviewTime = (std::min)(end, (m_PreviewTime < 0.0 ? 0.0 : m_PreviewTime) + dt * m_TrackPlayer.GetPlaybackSpeed());
+
+    XMFLOAT3 previewPlace;
+    XMFLOAT4 previewRotation;
+    float previewFov;
+    float px, py;
+    // (cut, never past its end: sprintf_s ends the game on a text too long, and a typed "Seconds to the next" can
+    // make a track 1e30 s long; the review, 2026-11-30)
+    char time[96];
+    _snprintf_s(time, sizeof(time), _TRUNCATE, "%.2f / %.2f s", m_PreviewTime, end);
+    // (its real cost: a lit outline when the track sets the view, its two dots, its time text; 978 at most)
+    size_t previewCost = (m_TrackPlayer.IsRotationLocked() ? PathLitOutlineVertices : 0) + 68 + 8 * strlen(time) + 16;
+    if (hint[0] && !tailFits(previewCost + 8 * strlen(hint) + 16))
+    {
+      drawHint();
+      hintDrawn = true;
+    }
+    if (tailFits(previewCost) &&
+        m_TrackPlayer.PreviewAt(m_PreviewTime, focus, baseYaw, previewPlace, previewRotation, previewFov) &&
+        ProjectToScreen(previewPlace, px, py))
+    {
+      const ImU32 previewColour = IM_COL32(255, 110, 205, 255);
+      // Where it looks, when the track sets the view, with its field of view
+      // when the track sets that too (else the camera's own)
+      if (m_TrackPlayer.IsRotationLocked())
+        DrawKeyframeView(pDrawList, previewPlace, previewRotation,
+          m_TrackPlayer.IsFovLocked() ? previewFov : m_Camera.FieldOfView, m_KeyframeViewSize, previewColour, 2.f, 8.f);
+      pDrawList->AddCircleFilled(ImVec2(px, py), fontSize * 0.36f, shadow, 16);
+      pDrawList->AddCircleFilled(ImVec2(px, py), fontSize * 0.26f, previewColour, 16);
+      ImVec2 at(px + fontSize * 0.6f, py + fontSize * 0.3f);
+      pDrawList->AddText(ImVec2(at.x + 1, at.y + 1), shadow, time);
+      pDrawList->AddText(at, previewColour, time);
+    }
   }
+  else
+    m_PreviewClockOn = false;
+
+  if (!hintDrawn)
+    drawHint();
 }
 
 void CameraManager::DrawTrackPathMenu(bool pathShown)
@@ -7310,6 +7966,11 @@ void CameraManager::DrawMarkers(int hovered)
   unsigned long long now = GetTickCount64();
   for (int i = 0; m_NearbyMarkers && i < (int)m_Nearby.size(); ++i)
   {
+    // (the overlay's draw list holds at most 65,535 vertices, and ImGui's check of that ends the game: the markers
+    // stop short of it, with room left for the hovered one's ring and the names drawn after them; the crosshair is
+    // drawn before them; 2026-11-30)
+    if (pDrawList->VtxBuffer.Size > 63000)
+      break;
     NearbyItem const& item = m_Nearby[i];
     if (item.Gone || !NearbyItemShown(item) || i == hovered)
       continue;
@@ -7512,7 +8173,7 @@ bool CameraManager::DrawNearbyList()
   char farText[64] = "";
   if (m_NearbyFar)
     sprintf_s(farText, " and %d trains and aircraft further away", m_NearbyFar);
-  ImGui::TextDisabled("%d within %.0f m%s%s, %d listed. Click one to follow it, the camera goes next to it.", m_NearbyTotal,
+  ImGui::TextDisabled("%d within %.0f m%s%s, %d listed.\nClick one to follow it, the camera goes next to it.", m_NearbyTotal,
     m_NearbyListedRadius, m_NearbyTotal > (int)m_Nearby.size() - m_NearbyFar ? " (the nearest are listed)" : "", farText, shown);
   if (m_NearbyDropped)
     ImGui::TextDisabled("%d more were left out: too many objects, try a smaller range.", m_NearbyDropped);
@@ -8342,8 +9003,10 @@ void CameraManager::WatchInstanceLists()
     m_InstanceInUse[k] = inUse;
 
     // The game had to move a list while it was in use: logged, since that's
-    // what crashes it. (It also moves them when a level loads, while empty.)
-    if (m_InstanceBegin[k] && lists.Begin[k] != m_InstanceBegin[k] && m_InstanceCount[k] > 0)
+    // what crashes it. (It also moves them when a level loads, while empty,
+    // and frees them at an unload or quit, to room for 0: not a growth.)
+    if (m_InstanceBegin[k] && lists.Begin[k] != m_InstanceBegin[k] && m_InstanceCount[k] > 0 &&
+        lists.Capacity[k] > m_InstanceCapacity[k])
       util::log::Warning("The game outgrew its %s model instance list (%d -> %d) while using it, it can crash after this",
         k == 0 ? "positioned" : "distanced", m_InstanceCapacity[k], lists.Capacity[k]);
     m_InstanceBegin[k] = lists.Begin[k];
@@ -8769,6 +9432,80 @@ namespace
   }
 }
 
+namespace
+{
+  // The billboard videos' streamer is [[VideoStreamerRva]] (Research_Billboards_2026-10-24.md, section 7)
+  const __int64 VideoStreamerRva = 0x255B730;
+  const __int64 VideoSettingsVtableRva = 0x1B8DFF0;
+  const int VideoSettingsOffset = 0x2470;
+
+  struct VideoPool
+  {
+    const char* Name;
+    int SizeOffset, BudgetOffset, AdjustmentOffset;
+  };
+  const VideoPool VideoPools[] = {
+    { "memory", 0x24C0, 0x2588, 0x25A0 },
+    { "graphics memory", 0x24C8, 0x25A8, 0x25C0 },
+  };
+
+  // The game's budget is size + adjustment, 0 when that is negative; it never sets the adjustment, 0 is right
+  bool RepairVideoPool(__int64 size, volatile __int64& budget, volatile __int64& adjustment)
+  {
+    if (size <= 0 || size > (1LL << 36))
+      return false;
+    __int64 found = adjustment;
+    bool bad = found < 0 || found > LLONG_MAX - size;
+    if (!bad && (found != 0 || budget != 0))
+      return false;
+    if (bad)
+      adjustment = 0;
+    budget = size;
+    return true;
+  }
+
+  // The pool's numbers as they were; true when they needed the repair
+  bool RepairStreamerPool(VideoPool const& pool, __int64& size, __int64& budget, __int64& adjustment)
+  {
+    __int64 base = (__int64)g_gameHandle;
+    __try
+    {
+      __int64 pHandle = *(__int64*)(base + VideoStreamerRva);
+      __int64 pStreamer = pHandle ? *(__int64*)pHandle : 0;
+      if (!pStreamer || *(__int64*)(pStreamer + VideoSettingsOffset) != base + VideoSettingsVtableRva)
+        return false;
+      size = *(__int64*)(pStreamer + pool.SizeOffset);
+      budget = *(__int64*)(pStreamer + pool.BudgetOffset);
+      adjustment = *(__int64*)(pStreamer + pool.AdjustmentOffset);
+      return RepairVideoPool(size, *(volatile __int64*)(pStreamer + pool.BudgetOffset),
+        *(volatile __int64*)(pStreamer + pool.AdjustmentOffset));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return false;
+    }
+  }
+
+  // With a budget of 0 no billboard video plays
+  void RepairVideoPools()
+  {
+    static const bool s_known = IsKnownBuild();
+    static int s_logged = 0;
+    if (!s_known)
+      return;
+    for (VideoPool const& pool : VideoPools)
+    {
+      __int64 size = 0, budget = 0, adjustment = 0;
+      if (RepairStreamerPool(pool, size, budget, adjustment) && s_logged < 10)
+      {
+        ++s_logged;
+        util::log::Write("Billboard videos: their %s budget was %lld bytes (adjustment %llX), now %lld", pool.Name,
+          budget, adjustment, size);
+      }
+    }
+  }
+}
+
 void CameraManager::ApplyAnimationSmoothing()
 {
   if (!m_SmoothAnimations && !m_AnimationSaved)
@@ -8804,6 +9541,7 @@ void CameraManager::ApplyAnimationSmoothing()
 
 void CameraManager::ApplyBillboardDetail()
 {
+  RepairVideoPools();
   bool active = m_BillboardQuality > 0 && m_BillboardQuality < BillboardLevelCount;
   if (!active && !m_BillboardSaved)
     return;
@@ -8946,7 +9684,15 @@ void CameraManager::ApplyShadowDistance()
 void CameraManager::ApplyMotionBlur()
 {
   __int64 pWorldRenderSettings = ReadPointer(m_ppWorldRenderSettings);
-  if (!pWorldRenderSettings) return;
+  if (!pWorldRenderSettings)
+    return;   // (the looks' holds kept: given back when these settings read again)
+  if (pWorldRenderSettings != g_LookBlurBlock)
+  {
+    g_LookBlur.Forget();   // (other settings: nothing of the looks' in them)
+    g_LookBlurBlock = pWorldRenderSettings;
+  }
+  // The Timeline's looks given back first, so the override saves the game's own (see looks::Layer)
+  g_LookBlur.Restore((BYTE*)pWorldRenderSettings);
 
   BYTE& enable = *(BYTE*)(pWorldRenderSettings + MotionBlurEnableOffset);
   float& scale = *(float*)(pWorldRenderSettings + MotionBlurScaleOffset);
@@ -8972,6 +9718,9 @@ void CameraManager::ApplyMotionBlur()
     maximum = m_MotionBlurOriginalMax;
     m_MotionBlurSaved = false;
   }
+  // The Timeline's looks' motion blur over it
+  g_LookBlur.Apply((BYTE*)pWorldRenderSettings, looks::BlockRender, g_LookMix, nullptr);
+  g_LookBlur.Settle((BYTE*)pWorldRenderSettings);
 }
 
 void CameraManager::DescribeState(char* buffer, size_t size)
@@ -9002,7 +9751,10 @@ void CameraManager::DrawStatusBar()
   ImGui::TextColored(m_CameraEnabled ? on : off, m_CameraEnabled ? "Camera on" : "Camera off");
 
   separator();
-  if (m_TrackPlayer.IsPlaying())
+  if (m_TrackPlayer.IsCutsPlaying())
+    ImGui::TextColored(active, "%s the camera cuts: %s  %.1f / %.1f s", m_TrackPlayer.IsPaused() ? "Paused" : "Playing",
+      m_TrackPlayer.GetTrackName().c_str(), m_TrackPlayer.GetSequenceTime(), (double)m_TrackPlayer.GetCutsEnd());
+  else if (m_TrackPlayer.IsPlaying())
     ImGui::TextColored(active, "%s %s  %.1f / %.1f s", m_TrackPlayer.IsPaused() ? "Paused" : "Playing",
       m_TrackPlayer.GetTrackName().c_str(), m_TrackPlayer.GetPlaybackTime(), m_TrackPlayer.GetTrackLength());
   else
@@ -9270,6 +10022,10 @@ void CameraManager::DrawGameUI()
     "Sharper: at most 720 x 368, from 4 times as far.\n"
     "Much sharper: up to the full size, 1440 x 720.");
 
+  // How soon the game's reflection cubemaps are captured (ReflectionCaptures.cpp)
+  gap();
+  configChanged |= reflection_captures::DrawUI();
+
   gap();
   float farPlane = m_FarPlane;
   if (ImGui::SliderFloat("Draw distance", &farPlane, 0.f, 100000.f, farPlane > 0 ? "%.0f m" : "game default (25000 m)", 3.f))
@@ -9358,13 +10114,13 @@ void CameraManager::DrawGameUI()
       int fullNow = listFuller ? (int)m_RendererInstances : (int)m_BatchInstances;
       int fullRoom = listFuller ? (int)m_RendererRoom : (int)m_BatchRoom;
       if (m_BatchPressure >= 1 && m_StreamUnrestricted)
-        ImGui::TextColored(ImVec4(1.f, 0.35f, 0.35f, 1.f), "%s: %d of %d instances, nearly full: NOT held back (unrestricted)",
+        ImGui::TextColored(ImVec4(1.f, 0.35f, 0.35f, 1.f), "%s: %d of %d instances, nearly full:\nNOT held back (unrestricted)",
           fullName, fullNow, fullRoom);
       else if (m_BatchPressure >= 1)
-        ImGui::TextColored(ImVec4(1.f, 0.8f, 0.2f, 1.f), "%s: %d of %d instances, nearly full: the camera's extra zones are held back",
+        ImGui::TextColored(ImVec4(1.f, 0.8f, 0.2f, 1.f), "%s: %d of %d instances, nearly full:\nthe camera's extra zones are held back",
           fullName, fullNow, fullRoom);
       else
-        ImGui::TextDisabled("Renderer draw batch: %d of %d instances (the fullest, %d chunks, at most %d of %d in one batch)",
+        ImGui::TextDisabled("Renderer draw batch: %d of %d instances\n(the fullest, %d chunks, at most %d of %d in one batch)",
           (int)m_BatchInstances, (int)m_BatchRoom, (int)m_BatchChunks, (int)m_BatchMostChunks, BatchSafeChunks());
       if (m_RendererRoom > 0)
         ImGui::TextDisabled("Renderer instances: %d of %d (the fullest renderer, all its batches)",
@@ -9533,11 +10289,7 @@ void CameraManager::DrawUI()
 
   // The tab has no headers to open: each part is always shown under its name
   ImGui::SectionHeading("Camera tracks");
-  // Keyframes can be ticked Orbit keyframe while there's a focus to go round
-  m_TrackPlayer.SetOrbitFocusKnown(m_CameraEnabled && m_FocusOk);
-  // (with the preview on the path, a keyframe changed in the list is shown by it, the camera stays)
-  m_TrackPlayer.SetPreviewOnPath(m_CameraEnabled && m_PathPreview);
-  m_TrackPlayer.DrawUI(m_Camera, m_CameraEnabled);
+  m_TrackPlayer.DrawUI(m_CameraEnabled);
 
   configChanged |= ImGui::Checkbox("Show the track's path", &m_ShowTrackPath);
   if (m_ShowTrackPath)
@@ -9860,6 +10612,10 @@ void CameraManager::ReadConfig(INIReader* pReader)
   m_Replay.SetRecordDashes(pReader->GetBoolean("Replay", "RecordDashes", true));
   m_Replay.SetStartAfterLoad(pReader->GetBoolean("Replay", "StartAfterLoadingScreen", true));
   m_Replay.SetSoundTrack(pReader->GetBoolean("Replay", "SoundTrack", true));
+  // The stand-ins the game's spawners make for gone people (2026-11-29, Research_Replay_Spawners_2026-11-25.md F7): on
+  // unless this says false, no tick (the user's list of 2026-11-04); only from spawners with no lifetime limit (the
+  // hooks' ReplayAskRefusal)
+  m_Replay.SetStandIns(pReader->GetBoolean("Replay", "StandIns", true));
   // Always on, no ticks or config keys since 2026-11-04 (the user's list)
   m_Replay.SetModels(true);
   m_Replay.SetModelShapes(true);
@@ -9868,7 +10624,6 @@ void CameraManager::ReadConfig(INIReader* pReader)
   m_Replay.SetSkinnedTracks(true);
   m_Replay.SetPeople(true);
   m_Replay.SetKeepingPeople(true);
-  m_Replay.SetStandIns(true);
   m_Replay.SetKeepWorld(true);
   m_Replay.SetReloadBundles(true);
   m_Replay.SetMissionWorld(true);
@@ -9924,6 +10679,9 @@ void CameraManager::ReadConfig(INIReader* pReader)
   culling_off::SetEnabled(pReader->GetBoolean("Misc", "NoCulling", false));
   culling_off::SetViewMargin((float)pReader->GetReal("Misc", "NoCullingViewMargin", 20.0));
   culling_off::SetSmallRange((float)pReader->GetReal("Misc", "NoCullingSmallRange", 2000.0));
+  reflection_captures::SetMode((int)pReader->GetInteger("Misc", "ReflectionCaptures", reflection_captures::Mode_AfterChange));
+  util::hooks::SetReflectionCaptureFixes(pReader->GetBoolean("Misc", "ReflectionCaptureFixes", true));
+  util::hooks::SetReflectionCubes64(pReader->GetBoolean("Misc", "ReflectionCubemaps64", true));
   bodycam::ReadConfig(pReader);
   m_StreamDistance = (float)pReader->GetReal("Misc", "StreamDistance", 0.0);
   if (m_StreamDistance < 0) m_StreamDistance = 0;
@@ -10125,6 +10883,10 @@ const std::string CameraManager::GetConfig()
   config += std::string("NoCulling = ") + (culling_off::GetEnabled() ? "true" : "false") + "\n";
   config += "NoCullingViewMargin = " + std::to_string(culling_off::GetViewMargin()) + "\n";
   config += "NoCullingSmallRange = " + std::to_string(culling_off::GetSmallRange()) + "\n";
+  // GAME > Detail > Reflections: 0 the game's pace, 1 faster after a change, 2 always faster
+  config += "ReflectionCaptures = " + std::to_string(reflection_captures::GetMode()) + "\n";
+  config += std::string("ReflectionCaptureFixes = ") + (util::hooks::GetReflectionCaptureFixes() ? "true" : "false") + "\n";
+  config += std::string("ReflectionCubemaps64 = ") + (util::hooks::GetReflectionCubes64() ? "true" : "false") + "\n";
   // FirstCameraView and the bodycam's look and settings (Bodycam.cpp)
   bodycam::WriteConfig(config);
   config += "StreamDistance = " + std::to_string(m_StreamDistance) + "\n";
@@ -10144,6 +10906,7 @@ const std::string CameraManager::GetConfig()
   config += std::string("RecordDashes = ") + (m_Replay.IsRecordDashes() ? "true" : "false") + "\n";
   config += std::string("StartAfterLoadingScreen = ") + (m_Replay.IsStartAfterLoad() ? "true" : "false") + "\n";
   config += std::string("SoundTrack = ") + (m_Replay.IsSoundTrack() ? "true" : "false") + "\n";
+  config += std::string("StandIns = ") + (m_Replay.IsStandIns() ? "true" : "false") + "\n";
   config += std::string("AtGameSpeed = ") + (m_ReplayAtGameSpeed ? "true" : "false") + "\n\n";
   config += "[Follow]\n";
   config += std::string("TurnWithIt = ") + (m_AttachRotation ? "true" : "false") + "\n";
@@ -10623,8 +11386,12 @@ void CameraManager::UpdateCamera(double dt, double trackDt)
   if (trackPlaying)
   {
     CatmullRomNode resultNode = m_TrackPlayer.PlayForward(trackDt);
+    // A cut (next shot or camera cut) is placed at once, not held at a wall on the way
+    bool cut = m_TrackPlayer.TakeCut();
+    if (cut)
+      m_GuardValid = false;
     // A shot sequence's next shot follows her from where she is when it starts
-    if (m_TrackPlayer.TakeCut() && m_AttachTrackActive && m_AttachValid)
+    if (cut && m_AttachTrackActive && m_AttachValid)
       m_AttachTrackStart = m_AttachNow;
     if (m_TrackPlayer.IsShakeLocked())
       trackShake = resultNode.Shake;
@@ -10773,7 +11540,8 @@ void CameraManager::UpdateCamera(double dt, double trackDt)
   // as the camera moves to or from it. A change of the field of view made
   // since (the keys, the wheel, the slider, a track) sets the size kept.
   m_FocusDistance = m_FocusOk ? XMVectorGetX(XMVector3Length(focus - vPosition)) : 0.f;
-  if (m_DollyZoom && m_FocusOk)
+  // (not while GAME > Pose > See through its eyes is the view: this camera waits hidden; PoseView.cpp)
+  if (m_DollyZoom && m_FocusOk && !pose_view::EyesAreTheView())
   {
     float distance = m_FocusDistance > 0.1f ? m_FocusDistance : 0.1f;
     float fov = m_Camera.FieldOfView;
@@ -10853,11 +11621,12 @@ void CameraManager::UpdateInput(double dt, XMFLOAT3 const& mouseState)
   m_Camera.dX = pInput->GetActionState(Camera_Right) - pInput->GetActionState(Camera_Left);
   // With the cursor on a light's dot and Ctrl held, Ctrl + the wheel is the
   // light's radius (LightManager::HoldsCtrl): "move down" waits then when
-  // it's on Ctrl (the default, Left Ctrl)
+  // it's on Ctrl (the default, Left Ctrl), and while the Timeline takes Ctrl
   float down = pInput->GetActionState(Camera_Down);
   int downKey = pInput->GetKeyboardBinding(Camera_Down);
   auto isCtrl = [](int key) { return key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL; };
-  if (down > 0.f && (isCtrl(downKey & 0xFF) || isCtrl(downKey >> 8)) && g_mainHandle->GetLightManager()->HoldsCtrl())
+  if (down > 0.f && (isCtrl(downKey & 0xFF) || isCtrl(downKey >> 8)) &&
+    (g_mainHandle->GetLightManager()->HoldsCtrl() || timeline::HoldsCtrl()))
     down = 0.f;
   m_Camera.dY = pInput->GetActionState(Camera_Up) - down;
   m_Camera.dZ = pInput->GetActionState(Camera_Backward) - pInput->GetActionState(Camera_Forward);
@@ -12274,4 +13043,107 @@ void CameraManager::ToggleHudVisibility()
 
   BYTE& drawHud = *(BYTE*)(pUISettings + DrawHudOffset);
   drawHud = drawHud ? 0 : 1;
+}
+
+// GAME > Pose window's zones (PoseZones.h): the asks, any thread
+bool pose_zones::Want(int key, char const* zone, int layer)
+{
+  if (!key || !zone || !zone[0] || strlen(zone) >= sizeof(g_PoseZones[0].Zone))
+    return false;
+  AcquireSRWLockExclusive(&g_PoseZoneLock);
+  int at = -1;
+  for (int k = 0; k < MaxPoseFoci && at < 0; ++k)
+    if (g_PoseZones[k].Key == key)
+      at = k;
+  for (int k = 0; k < MaxPoseFoci && at < 0; ++k)
+    if (!g_PoseZones[k].Key)
+      at = k;
+  if (at >= 0)
+  {
+    bool same = g_PoseZones[at].Key == key && !strcmp(g_PoseZones[at].Zone, zone) && g_PoseZones[at].Layer == layer;
+    if (!same)
+    {
+      g_PoseZones[at].Key = key;
+      strcpy_s(g_PoseZones[at].Zone, zone);
+      g_PoseZones[at].Layer = layer;
+      g_PoseZones[at].State = Zone_Asked;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_PoseZoneLock);
+  return at >= 0;
+}
+
+void pose_zones::Release(int key)
+{
+  if (!key)
+    return;
+  AcquireSRWLockExclusive(&g_PoseZoneLock);
+  for (int k = 0; k < MaxPoseFoci; ++k)
+    if (g_PoseZones[k].Key == key)
+    {
+      g_PoseZones[k] = PoseZoneAsk{};
+      g_PoseFocusPresent[k] = 0;
+    }
+  ReleaseSRWLockExclusive(&g_PoseZoneLock);
+}
+
+int pose_zones::StateOf(int key)
+{
+  int state = Zone_NotWanted;
+  AcquireSRWLockShared(&g_PoseZoneLock);
+  for (int k = 0; k < MaxPoseFoci; ++k)
+    if (key && g_PoseZones[k].Key == key)
+      state = g_PoseZones[k].State;
+  ReleaseSRWLockShared(&g_PoseZoneLock);
+  return state;
+}
+
+bool pose_zones::FocusIn(int key)
+{
+  if (!key)
+    return false;
+  bool in = false;
+  AcquireSRWLockShared(&g_PoseZoneLock);
+  for (int k = 0; k < MaxPoseFoci; ++k)
+    if (g_PoseZones[k].Key == key)
+      in = g_PoseFocusPresent[k].load() == key;
+  ReleaseSRWLockShared(&g_PoseZoneLock);
+  return in;
+}
+
+bool pose_zones::StreamingPaused()
+{
+  return g_PoseStreamingPaused.load(std::memory_order_relaxed);
+}
+
+// The edited camera's Properties, in the Timeline's window for them
+void CameraManager::DrawTrackProperties()
+{
+  std::lock_guard<std::mutex> lock(m_Mutex);
+  // Keyframes can be ticked Orbit keyframe while there's a focus to go round
+  m_TrackPlayer.SetOrbitFocusKnown(m_CameraEnabled && m_FocusOk);
+  // (with the preview on the path, a keyframe changed in the list is shown by it, the camera stays)
+  m_TrackPlayer.SetPreviewOnPath(m_CameraEnabled && m_PathPreview);
+  m_TrackPlayer.DrawProperties(m_Camera, m_CameraEnabled);
+}
+
+// The Timeline window's replay row (see CameraManager.h): its time is the track's time / the playback speed (game time
+// / the playback speed with "Replays at this speed": then only near)
+void CameraManager::TimelineReplay(timeline::ReplayRow& row)
+{
+  std::lock_guard<std::mutex> lock(m_Mutex);
+  row = timeline::ReplayRow();
+  double length = m_Replay.RecordedSeconds();
+  if (!(length > 0.0) || (m_Replay.IsBusy() && !m_Replay.IsPlayingBack()))
+    return;   // (none, or one being recorded)
+  double speed = m_TrackPlayer.GetPlaybackSpeed() > 0.f ? m_TrackPlayer.GetPlaybackSpeed() : 1.0;
+  row.Has = true;
+  row.Along = m_Replay.IsWithTrack();
+  row.Playing = m_Replay.IsPlayingBack();
+  // (near only when the game's time isn't the track's: frozen, another speed, or the track setting it; review 1)
+  row.GameTime = m_ReplayAtGameSpeed && (m_TimeFrozen || fabsf(GameSpeedNow() - 1.f) > 1e-3f ||
+    m_TrackPlayer.IsGameSpeedLocked());
+  row.Loop = m_Replay.IsLooping();
+  row.Length = length * speed;
+  row.Now = m_Replay.PlayedSeconds() * speed;
 }

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <locale.h>
 #include <stdarg.h>
 
@@ -33,19 +34,49 @@ namespace pose_keys
       return locale;
     }
 
-    bool WriteText(FILE* f, char const* format, ...)
+    // A line's text in the "C" locale; false: it didn't fit
+    bool FormatLine(char (&text)[2048], char const* format, ...)
     {
       _locale_t locale = NumberLocale();
-      char text[2048];
       va_list args;
       va_start(args, format);
       int length = locale ? _vsnprintf_s_l(text, sizeof(text), _TRUNCATE, format, locale, args) :
         _vsnprintf_s(text, sizeof(text), _TRUNCATE, format, args);
       va_end(args);
-      if (length < 0 || std::fputs(text, f) == EOF)
-        return false;
-      return true;
+      return length >= 0;
     }
+
+    // The lines a read takes, one at a time as fgets gives them: from a file, or from lines (the Timeline's file)
+    struct LineSource
+    {
+      FILE* File = nullptr;
+      std::vector<std::string> const* Lines = nullptr;
+      size_t Next = 0;
+      // The next line into line (false: none left); tooLong: it doesn't fit in size - 1 bytes
+      bool Get(char* line, int size, bool& tooLong)
+      {
+        tooLong = false;
+        if (File)
+        {
+          if (std::fgets(line, size, File) == nullptr)
+            return false;
+          tooLong = std::strchr(line, '\n') == nullptr && !std::feof(File);
+          return true;
+        }
+        if (!Lines || Next >= Lines->size())
+          return false;
+        std::string const& text = (*Lines)[Next++];
+        tooLong = text.size() >= (size_t)size - 1;
+        size_t n = tooLong ? (size_t)size - 1 : text.size();
+        std::memcpy(line, text.data(), n);
+        line[n] = '\0';
+        return true;
+      }
+      bool Failed() const
+      {
+        return File && std::ferror(File);
+      }
+    };
 
     struct Quat
     {
@@ -235,6 +266,130 @@ namespace pose_keys
     void TurnBetween(Quat const& a, Quat const& b, double* v)
     {
       LogQuat(MulQuat(ConjQuat(a), b), v);
+    }
+
+    // Two keys a bone holds still between (within StillTurn and StillMove)
+    bool SameKeys(Key const& a, Key const& b)
+    {
+      double r[3];
+      TurnBetween(MakeQuat(a.Turn), MakeQuat(b.Turn), r);
+      if (r[0] * r[0] + r[1] * r[1] + r[2] * r[2] > StillTurn * StillTurn)
+        return false;
+      for (int c = 0; c < 3; ++c)
+        if (std::fabs((double)a.Move[c] - b.Move[c]) > StillMove)
+          return false;
+      return true;
+    }
+
+    // A loop's cycle: the bone keyed at 0 and at the loop's end (3 keys or more)
+    bool IsCycle(Channel const& channel, double loopLength)
+    {
+      size_t count = channel.Keys.size();
+      return loopLength > 0.0 && count >= 3 && std::fabs(channel.Keys[0].Time) <= TimeEpsilon &&
+        std::fabs(channel.Keys[count - 1].Time - loopLength) <= TimeEpsilon;
+    }
+
+    // Soft stops' carry past a stop: at most this share of its segment's own turn and move, and this much
+    const double MaxPastShare = 0.15, MaxPastTurn = 8.0 * 3.14159265358979323846 / 180.0, MaxPastMove = 0.03;
+
+    // Key j a stop (the bone comes to rest at it): its last key (a loop's cycle only if it rests after the wrap: its
+    // first key the same, held), or a key it rests after (a Hold, or the next keys the same). room: half the time it
+    // rests (to the rest's end, or the loop's end; 1e9 past the last key of keys not looping). False: not a stop.
+    bool StopAt(Channel const& channel, size_t j, double loopLength, double& room)
+    {
+      size_t count = channel.Keys.size();
+      double at = channel.Keys[j].Time;
+      size_t e = j;
+      if (j + 1 == count)
+      {
+        if (!IsCycle(channel, loopLength))
+        {
+          room = loopLength > 0.0 ? 0.5 * (loopLength - at) : 1e9;
+          return true;
+        }
+        if (!SameKeys(channel.Keys[0], channel.Keys[j]))
+          return false;
+        e = 0;
+        at = channel.Keys[0].Time;   // (it rests from the wrap)
+      }
+      size_t start = e;
+      bool through = true;           // it rests to its last key and on
+      while (e + 1 < count)
+      {
+        bool same = SameKeys(channel.Keys[e], channel.Keys[e + 1]);
+        if (!same && channel.Keys[e].Ease != Ease_Hold)
+        {
+          through = false;
+          break;
+        }
+        ++e;
+        if (!same)
+        {
+          through = false;           // a Hold into another key: the rest ends at it
+          break;
+        }
+      }
+      if (e == start && !through)
+        return false;
+      double end = through ? (loopLength > 0.0 ? loopLength : 1e9) : channel.Keys[e].Time;
+      room = 0.5 * (end - at);
+      return true;
+    }
+
+    // The carry into and past the stop key j + 1 from key j (Smooth only): Carry, at most 3 (it doesn't pass the key
+    // before it), its peak past the key (Carry x Settle / (e d) of the segment) under MaxPastShare, MaxPastTurn and
+    // MaxPastMove, less where it rests under 8 Settle (room: half the rest)
+    double CarryInto(Channel const& channel, size_t j, Feel const& feel, double room)
+    {
+      Key const& p = channel.Keys[j];
+      Key const& q = channel.Keys[j + 1];
+      double d = q.Time - p.Time, tau = feel.Settle;
+      if (p.Ease != Ease_Smooth || !(d > 0.0) || !(tau > 0.0) || !(room > 0.0) || !(feel.Carry > 0.f))
+        return 0.0;
+      double whole = std::exp(1.0) * d / tau;   // the carry whose peak is the whole segment
+      double carry = (std::min)((std::min)(3.0, (double)feel.Carry), MaxPastShare * whole);
+      double r[3];
+      TurnBetween(MakeQuat(p.Turn), MakeQuat(q.Turn), r);
+      double angle = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+      if (angle > 0.0)
+        carry = (std::min)(carry, MaxPastTurn / angle * whole);
+      double m[3] = { (double)q.Move[0] - p.Move[0], (double)q.Move[1] - p.Move[1], (double)q.Move[2] - p.Move[2] };
+      double moved = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+      if (feel.MoveToo && moved > 0.0)
+        carry = (std::min)(carry, MaxPastMove / moved * whole);
+      return carry * (std::min)(1.0, room / (4.0 * tau));
+    }
+
+    // Soft stops' carry past the stop key j + 1 (reached by the Smooth segment from key j), s seconds after it, laid on
+    // turn and move: turn x exp(r f), move + m f, where r and m are that segment's turn and move a second times carry
+    // (CarryInto), f = s e^(-s / Settle), eased to 0 over the second half of the room (at most 4 Settle): f' = 1 at the
+    // key, so the speed it arrives at goes on
+    void AddSettle(Channel const& channel, size_t j, double s, double room, double carry, Feel const& feel, float* turn,
+      float* move)
+    {
+      Key const& p = channel.Keys[j];
+      Key const& q = channel.Keys[j + 1];
+      double d = q.Time - p.Time, tau = feel.Settle;
+      double window = (std::min)(room, 4.0 * tau);
+      if (!(carry > 0.0) || !(d > 0.0) || !(tau > 0.0) || !(s > 0.0) || !(s < window))
+        return;
+      double x = s / window, taper = 1.0;
+      if (x > 0.5)
+      {
+        double e = (x - 0.5) / 0.5;
+        taper = 1.0 - e * e * e * (e * (e * 6.0 - 15.0) + 10.0);
+      }
+      double f = s * std::exp(-s / tau) * taper * carry / d;
+      double r[3];
+      TurnBetween(MakeQuat(p.Turn), MakeQuat(q.Turn), r);
+      for (int c = 0; c < 3; ++c)
+        r[c] *= f;
+      Quat out = MulQuat(MakeQuat(turn), ExpQuat(r));
+      NormalizeQuat(out);
+      PutQuat(out, turn);
+      if (feel.MoveToo)
+        for (int c = 0; c < 3; ++c)
+          move[c] = (float)((double)move[c] + ((double)q.Move[c] - p.Move[c]) * f);
     }
 
     // For a turn q1 x exp(h): the rate of h that turns at w (a turning rate in the turn's own frame, radians a second)
@@ -767,6 +922,25 @@ namespace pose_keys
           }
         }
       }
+      if (file.Extra.size() > (size_t)MaxFileExtra)
+      {
+        error = "there are more than 256 anim lines";
+        return false;
+      }
+      for (std::string const& line : file.Extra)
+      {
+        // (read back as written: its word first, no space at either end, one line)
+        if (line.compare(0, 4, "anim") != 0 || TextFieldHasBadChar(line) || TrimEdges(line) != line)
+        {
+          error = "an anim line is not one line starting with anim";
+          return false;
+        }
+        if (!FileLineFits(0, line.size()))
+        {
+          error = "an anim line would be 1023 characters or longer";
+          return false;
+        }
+      }
       if (clip.empty())
         clip = "-";
       if (!FileLineFits(5, clip.size()))
@@ -778,19 +952,20 @@ namespace pose_keys
       return true;
     }
 
-    bool ReadPoseFile(FILE* f, File& file, std::string& error)
+    bool ReadPoseFile(LineSource& source, File& file, std::string& error)
     {
       file = File();
       char line[1024];
       int lineNumber = 0;
       int currentBone = -1;
-      if (std::fgets(line, sizeof(line), f) == nullptr)
+      bool tooLong = false;
+      if (!source.Get(line, (int)sizeof(line), tooLong))
       {
         LineError(error, 1, "the file is empty");
         return false;
       }
       ++lineNumber;
-      if (std::strchr(line, '\n') == nullptr && !std::feof(f))
+      if (tooLong)
       {
         LineError(error, lineNumber, "the line is too long");
         return false;
@@ -804,10 +979,10 @@ namespace pose_keys
         return false;
       }
 
-      while (std::fgets(line, sizeof(line), f) != nullptr)
+      while (source.Get(line, (int)sizeof(line), tooLong))
       {
         ++lineNumber;
-        if (std::strchr(line, '\n') == nullptr && !std::feof(f))
+        if (tooLong)
         {
           LineError(error, lineNumber, "the line is too long");
           return false;
@@ -821,6 +996,15 @@ namespace pose_keys
         while (*p != '\0' && *p != ' ' && *p != '\t')
           ++p;
         char const* wordEnd = p;
+
+        if (wordEnd - wordBegin >= 4 && std::memcmp(wordBegin, "anim", 4) == 0)
+        {
+          if (file.Extra.size() >= (size_t)MaxFileExtra)
+            ++file.ExtraSkipped;   // (a later build's: the rest of the file is read)
+          else
+            file.Extra.push_back(wordBegin);
+          continue;
+        }
 
         if (WordIs(wordBegin, wordEnd, "label"))
         {
@@ -1056,7 +1240,7 @@ namespace pose_keys
           continue;
         }
       }
-      if (std::ferror(f))
+      if (source.Failed())
       {
         error = "the file could not be read";
         return false;
@@ -1496,7 +1680,9 @@ namespace pose_keys
     }
   }
 
-  bool Sample(Channel const& channel, double time, float* turn, float* move, double loopLength)
+  namespace
+  {
+  bool SampleBase(Channel const& channel, double time, float* turn, float* move, double loopLength, Feel const* feel)
   {
     size_t count = channel.Keys.size();
     if (count == 0)
@@ -1561,8 +1747,7 @@ namespace pose_keys
     // With loopLength (the keyframes loop at that length): a bone keyed at 0 and at the loop's end (3 keys or more) is
     // a cycle, so its first key's neighbour before is the one before its last (a loop earlier) and its last key's
     // after is its second (a loop later): the motion carries on through the wrap instead of stopping there.
-    bool cycle = loopLength > 0.0 && count >= 3 && std::fabs(channel.Keys[0].Time) <= TimeEpsilon &&
-      std::fabs(channel.Keys[count - 1].Time - loopLength) <= TimeEpsilon;
+    bool cycle = IsCycle(channel, loopLength);
     bool hasBefore = i > 0 || cycle;
     bool hasAfter = i + 2 < count || cycle;
     Key const* k0 = &a;
@@ -1632,6 +1817,14 @@ namespace pose_keys
       m2[c] = KeySlope(slope, hasAfter, hasAfter ? (v3[c] - v2[c]) / (t3 - t2) : 0.0, afterEase, false,
         hasAfter ? (v3[c] - v1[c]) / (t3 - t1) : 0.0);
     }
+    // Soft stops: into a stop at CarryInto's share of this segment's own speed
+    double room = 0.0, carry = 0.0;
+    if (feel && StopAt(channel, i + 1, loopLength, room))
+      carry = CarryInto(channel, i, *feel, room);
+    if (carry > 0.0)
+      for (int c = 0; c < 6; ++c)
+        if (c < 3 || feel->MoveToo)
+          m2[c] = carry * (v2[c] - v1[c]) / d;
     double endRate[3];
     RateAt(r2, m2, endRate);
     for (int c = 0; c < 3; ++c)
@@ -1643,6 +1836,43 @@ namespace pose_keys
     PutQuat(q, turn);
     for (int component = 0; component < 3; ++component)
       move[component] = (float)out[3 + component];
+    return true;
+  }
+  }
+
+  bool Sample(Channel const& channel, double time, float* turn, float* move, double loopLength)
+  {
+    return SampleBase(channel, time, turn, move, loopLength, nullptr);
+  }
+
+  bool SampleFeel(Channel const& channel, double time, float* turn, float* move, double loopLength, Feel const& feel)
+  {
+    bool on = feel.Carry > 0.f && Finite(time);
+    if (!SampleBase(channel, time, turn, move, loopLength, on ? &feel : nullptr))
+      return false;
+    size_t count = channel.Keys.size();
+    if (!on || count < 2 || time < channel.Keys[0].Time)
+      return true;
+    // The settle after a stop: from the key the bone came to rest at (back over the keys the same), or after a loop's
+    // wrap from its last key
+    size_t i = count - 1;
+    if (time < channel.Keys[count - 1].Time)
+      i = (size_t)(std::upper_bound(channel.Keys.begin(), channel.Keys.end(), time,
+        [](double value, Key const& key) { return value < key.Time; }) - channel.Keys.begin()) - 1;
+    size_t j = i;
+    while (j >= 1 && SameKeys(channel.Keys[j - 1], channel.Keys[j]))
+      --j;
+    size_t stop = j, from = j;
+    if (j == 0)
+    {
+      if (!IsCycle(channel, loopLength))
+        return true;
+      stop = count - 1;                // (the cycle's last key: at rest from the wrap)
+    }
+    double room = 0.0;
+    if (StopAt(channel, stop, loopLength, room))
+      AddSettle(channel, stop - 1, time - channel.Keys[from].Time, room, CarryInto(channel, stop - 1, feel, room), feel,
+        turn, move);
     return true;
   }
 
@@ -1784,62 +2014,61 @@ namespace pose_keys
     return false;
   }
 
-  // The file's text, into an open file (SaveFile's, both kinds of path); false if a write failed
-  static bool WriteKeysText(FILE* f, File const& file, std::string const& label, std::string const& skeleton,
-    std::string const& clip)
+  // The file's text line by line, each without its line end, into put (a file's, or lines); false if one failed
+  template <class Put>
+  static bool PutKeysLines(File const& file, std::string const& label, std::string const& skeleton,
+    std::string const& clip, Put const& put)
   {
     bool ok = true;
-    if (!WriteText(f, "%s\n", FileHeader()))
-      ok = false;
-    if (!WriteText(f, "label %s\n", label.c_str()))
-      ok = false;
-    if (!WriteText(f, "skeleton %s\n", skeleton.c_str()))
-      ok = false;
-    if (!WriteText(f, "clip %s\n", clip.c_str()))
-      ok = false;
-    if (!WriteText(f, "overclip %d\n", file.OverClip ? 1 : 0))
-      ok = false;
-    if (!WriteText(f, "length %.17g\n", file.Length))
-      ok = false;
-    if (!WriteText(f, "loop %d\n", file.Loop ? 1 : 0))
-      ok = false;
-    if (!WriteText(f, "speed %.9g\n", (double)file.Speed))
-      ok = false;
-    if (!WriteText(f, "clock %s\n", ClockName(file.Clock)))
-      ok = false;
-    if (!WriteText(f, "start %.17g\n", file.Start))
-      ok = false;
+    char text[2048];
+    auto line = [&](bool formatted)
+    {
+      if (!formatted || !put(text))
+        ok = false;
+    };
+    line(FormatLine(text, "%s", FileHeader()));
+    line(FormatLine(text, "label %s", label.c_str()));
+    line(FormatLine(text, "skeleton %s", skeleton.c_str()));
+    line(FormatLine(text, "clip %s", clip.c_str()));
+    line(FormatLine(text, "overclip %d", file.OverClip ? 1 : 0));
+    line(FormatLine(text, "length %.17g", file.Length));
+    line(FormatLine(text, "loop %d", file.Loop ? 1 : 0));
+    line(FormatLine(text, "speed %.9g", (double)file.Speed));
+    line(FormatLine(text, "clock %s", ClockName(file.Clock)));
+    line(FormatLine(text, "start %.17g", file.Start));
 
     for (size_t b = 0; b < file.Bones.size(); ++b)
     {
       FileBone const& bone = file.Bones[b];
-      if (!WriteText(f, "bone %s\n", bone.Name.c_str()))
-        ok = false;
+      line(FormatLine(text, "bone %s", bone.Name.c_str()));
       if (bone.HasBase)
-      {
-        if (!WriteText(f, "base %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", (double)bone.BaseQ[0],
+        line(FormatLine(text, "base %.9g %.9g %.9g %.9g %.9g %.9g %.9g", (double)bone.BaseQ[0],
           (double)bone.BaseQ[1], (double)bone.BaseQ[2], (double)bone.BaseQ[3], (double)bone.BaseT[0],
-          (double)bone.BaseT[1], (double)bone.BaseT[2]))
-          ok = false;
-      }
+          (double)bone.BaseT[1], (double)bone.BaseT[2]));
       if (bone.HasStatic)
-      {
-        if (!WriteText(f, "static %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n", (double)bone.StaticTurn[0],
+        line(FormatLine(text, "static %.9g %.9g %.9g %.9g %.9g %.9g %.9g", (double)bone.StaticTurn[0],
           (double)bone.StaticTurn[1], (double)bone.StaticTurn[2], (double)bone.StaticTurn[3],
-          (double)bone.StaticMove[0], (double)bone.StaticMove[1], (double)bone.StaticMove[2]))
-          ok = false;
-      }
+          (double)bone.StaticMove[0], (double)bone.StaticMove[1], (double)bone.StaticMove[2]));
       for (size_t k = 0; k < bone.Keys.size(); ++k)
       {
         Key const& key = bone.Keys[k];
-        if (!WriteText(f, "key %.17g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %s\n", key.Time,
+        line(FormatLine(text, "key %.17g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %s", key.Time,
           (double)key.Turn[0], (double)key.Turn[1], (double)key.Turn[2], (double)key.Turn[3],
-          (double)key.Move[0], (double)key.Move[1], (double)key.Move[2], EaseName(key.Ease)))
-          ok = false;
+          (double)key.Move[0], (double)key.Move[1], (double)key.Move[2], EaseName(key.Ease)));
       }
     }
+    for (std::string const& extra : file.Extra)
+      line(FormatLine(text, "%s", extra.c_str()));
 
     return ok;
+  }
+
+  // The file's text, into an open file (SaveFile's, both kinds of path); false if a write failed
+  static bool WriteKeysText(FILE* f, File const& file, std::string const& label, std::string const& skeleton,
+    std::string const& clip)
+  {
+    return PutKeysLines(file, label, skeleton, clip, [f](char const* text)
+      { return std::fputs(text, f) != EOF && std::fputs("\n", f) != EOF; });
   }
 
   bool SaveFile(char const* path, File const& file, std::string& error)
@@ -1903,7 +2132,9 @@ namespace pose_keys
       return false;
     }
     File loaded;
-    bool ok = ReadPoseFile(f, loaded, error);
+    LineSource source;
+    source.File = f;
+    bool ok = ReadPoseFile(source, loaded, error);
     std::fclose(f);
     if (!ok)
       return false;
@@ -1966,12 +2197,53 @@ namespace pose_keys
       return false;
     }
     File loaded;
-    bool ok = ReadPoseFile(f, loaded, error);
+    LineSource source;
+    source.File = f;
+    bool ok = ReadPoseFile(source, loaded, error);
     std::fclose(f);
     if (!ok)
       return false;
     file = loaded;
     error.clear();
+    return true;
+  }
+
+  bool ToLines(File const& file, std::vector<std::string>& lines, std::string& error)
+  {
+    error.clear();
+    lines.clear();
+    std::string label;
+    std::string skeleton;
+    std::string clip;
+    if (!PrepareFileForSave(file, label, skeleton, clip, error))
+      return false;
+    try
+    {
+      if (PutKeysLines(file, label, skeleton, clip, [&lines](char const* text)
+        {
+          lines.push_back(text);
+          return true;
+        }))
+        return true;
+      error = "a line of the keyframes couldn't be made";
+    }
+    catch (std::bad_alloc const&)
+    {
+      error = "there wasn't the memory for the keyframes' text";
+    }
+    lines.clear();
+    return false;
+  }
+
+  bool FromLines(std::vector<std::string> const& lines, File& file, std::string& error)
+  {
+    error.clear();
+    File loaded;
+    LineSource source;
+    source.Lines = &lines;
+    if (!ReadPoseFile(source, loaded, error))
+      return false;
+    file = std::move(loaded);
     return true;
   }
 }

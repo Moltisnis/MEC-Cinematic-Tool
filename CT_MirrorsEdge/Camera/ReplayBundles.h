@@ -20,6 +20,13 @@ namespace replay_bundles
 {
   // The game's loader code is what the tools know (its hooks are in)
   bool Available();
+  // The tools' start (util::hooks::Init, in its batch, before the camera hook
+  // goes on): its hook made there. Update makes it at its first call if Init
+  // didn't run (once either way).
+  void Init();
+  // util::hooks::Init, when its batch's end left that hook off: not Available
+  // any more (said in CT.log)
+  void HookLeftOff();
   // Game thread, every frame: what the replay does (0 nothing, 1 records, 2
   // plays), its clock (the recording's time), the option, a loading screen up
   void Update(int mode, double clock, bool enabled, bool loading);

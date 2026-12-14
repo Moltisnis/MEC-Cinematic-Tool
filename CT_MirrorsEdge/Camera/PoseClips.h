@@ -1,7 +1,11 @@
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
+
+// A game clip's data (PoseGameClips.h: the Pose window's Game animations tab)
+namespace pose_game_clips { struct Data; }
 
 // GAME > Pose > Animation clip: an animation made for Mixamo's rig (an FBX file, read with ufbx) played on a held
 // character through the pose editor. A clip is read once into each of its standard bones' world rotation per frame
@@ -63,6 +67,15 @@ namespace pose_clips
     std::string Report;                   // what was read, one line (the log and the menu)
     std::string Warning;                  // empty, or what may be wrong with it
     bool FromUnity = false;               // a Unity humanoid clip (.anim): its bones are the reference's (no bone map)
+    // One of the game's own clips (the Game animations tab: pose_game_clips, played by FitLocal / SampleLocal, not by
+    // FitTo / Sample; none of the file fields above but File, Take, Fps, Frames, Report and Warning are used). File
+    // "game:<bank short>:<anim id hex>:<name>[#n]", Take its name, Fps its controller's, Frames its EndFrame + 1 (+ 2
+    // with Cycle; 1 for a single pose)
+    bool FromGame = false;
+    std::shared_ptr<pose_game_clips::Data const> Game;
+    std::string GameBank;                 // its bank's short name
+    uint32_t GameRow = 0;                 // its row in the list (index.bin)
+    uint64_t GameBuild = 0;               // the list's BuildId
     double Length() const { return Frames > 1 ? (Frames - 1) / Fps : 0.0; }
   };
 
@@ -87,6 +100,7 @@ namespace pose_clips
     UseRest,                              // the game rest's local: a bone between two the clip turns (Neck1, a finger's 0)
     UseFollow,                            // a roll bone that follows a sibling the clip turns (ElbowRoll, KneeRoll)
     UseTwist,                             // Faith's twist bone: a share of a driven bone's turn about X (fitted rules)
+    UseLocal,                             // a game clip's own local (its turn and move by the bone's name, FitLocal)
   };
 
   struct Fit
@@ -109,13 +123,32 @@ namespace pose_clips
     float RestHipsY = 0.f;                // the game rest Hips' height (model frame)
     float RestHipsQ[4] = { 0.f, 0.f, 0.f, 1.f };  // the game rest Hips' rotation (model frame)
     std::string Report;
+    // A game clip's (pose_game_clips::FitLocal; FitTo sets Local false and the channels -1). RestHipsQ is then the
+    // root's key-0 turn (its local, identity if it has none), RestHipsY 0, TargetHips the held root when the clip has a
+    // channel of its own for it (else -1)
+    bool Local = false;
+    short TurnChannel[MaxBones];          // per game bone: its turn in the clip's Turns, or -1
+    short MoveChannel[MaxBones];          // per game bone: its move in the clip's Moves, or -1
+    short ParentTurn = -1, ParentMove = -1;  // the root's parent's (AITrajectory's on people): its placement
+    int ClipTurns = 0;                    // the clip's turned bones
+    int Unmatched = 0;                    // of those, the ones of bones the skeleton hasn't (by name)
+    bool FaceDriven = false;              // a face bone has a channel in the clip
+    bool FaceMoves = false;               // a face bone has a moving channel in the clip
+    // The clip's face is another than the body's (its eyes sit elsewhere). Per face bone, RestLocalT is then what takes a
+    // place on the clip's face to the body's, RestLocalQ the body's turn under the clip's
+    bool FaceOther = false;
+    bool FaceKnown = false;               // the clip's face is one of the rest poses' (its still bones play too)
+    short Eye[2] = { -1, -1 };            // the held eye bones: left, right
+    short Lid[4] = { -1, -1, -1, -1 };    // the held lids: the left eye's upper and lower, the right's
   };
 
   // The clip on a game skeleton (its SkeletonAsset, bones, names and parents, as pose_skeletons has them).
-  // liveLocal (the character's local pose, 8 floats a bone, may be null) picks between rest poses that share a bone
-  // list.
-  bool FitTo(Clip const& clip, char const* asset, int bones, char const* const* names, short const* parents,
-    float const* liveLocal, Fit& fit);
+  // ownAsset (may be null): the body's own SkeletonAsset as the Pose window holds it (the game's, proven by its hashes;
+  // else the table's): when it is another asset the table stands for, its own rest pose is used. Otherwise liveLocal
+  // (the character's local pose, 8 floats a bone, may be null) picks between rest poses that share a bone list, by the
+  // bones' lengths.
+  bool FitTo(Clip const& clip, char const* asset, char const* ownAsset, int bones, char const* const* names,
+    short const* parents, float const* liveLocal, Fit& fit);
 
   // The clip at a time (seconds; looped or held at its ends): each driven game bone's world rotation in the rest
   // pose's model frame (into world, per game bone), and the Hips' move from the clip's rest place, scaled to the

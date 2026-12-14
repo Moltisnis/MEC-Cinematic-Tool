@@ -2,9 +2,13 @@
 #include "Main.h"
 #include "Util/Util.h"
 #include "Util/Perf.h"
+#include "Util/PlaythroughLog.h"
 #include "Util/ImGuiEXT.h"
 #include "Visuals/WorldImages.h"
+#include "Visuals/VisualsFog.h"
 #include "Camera/PoseEditor.h"
+#include "Camera/TrackFiles.h"
+#include "Camera/TimelineWindow.h"
 #include "imgui/imgui.h"
 #include "imgui/imgui_impl_dx11.h"
 #include <cmath>
@@ -407,6 +411,7 @@ void UI::DrawMiscMenu()
 
   ImGui::SubHeading("Performance");
   perf::DrawUI();
+  playlog::DrawStatus();
 
   ImGui::SubHeading("Log");
   if (ImGui::Checkbox("Show the console window (from the next start)", g_mainHandle->GetShowConsoleSetting()))
@@ -490,6 +495,10 @@ void UI::Draw()
   ImGui_ImplDX11_NewFrame();
   // A press that came as the Pose window's file window closed isn't taken by anything below (2026-11-16)
   pose_editor::QuietMouse();
+  // ... nor as the camera tracks' file window closed (CAMERA > Camera tracks > Save as / Load, 2026-11-30)
+  track_files::QuietMouse();
+  // A press away from a value typed in the Timeline sets it first: the keyframes' numbers may change with it
+  timeline::EndTyping();
 
   // Over the picture, under the menu's windows (see CameraManager::DrawOverlay);
   // the lights' dots first, so a click on a dot isn't also the track path's
@@ -542,7 +551,12 @@ void UI::Draw()
     ImGui::Separator();
 
     // Only the tab's content scrolls, the tabs and status stay in place
-    ImGui::BeginChild("##TabContent", ImVec2(0, 0), false);
+    ImGui::BeginChild("##TabContent", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
+    // (another tab: from its left)
+    static int shownMenu = m_SelectedMenu;
+    if (shownMenu != m_SelectedMenu)
+      ImGui::SetScrollX(0.f);
+    shownMenu = m_SelectedMenu;
     if (m_SelectedMenu == UIMenu_Camera)
       g_mainHandle->GetCameraManager()->DrawUI();
     else if (m_SelectedMenu == UIMenu_Follow)
@@ -554,6 +568,7 @@ void UI::Draw()
       // The lights under the effects, each manager with its own lock (and
       // the lights' widgets with their own IDs)
       g_mainHandle->GetVisualsManager()->DrawUI();
+      visfog::DrawUI();
       // Opened when a light's dot was clicked on the picture
       if (g_mainHandle->GetLightManager()->TakeOpenRequest())
         ImGui::SetNextTreeNodeOpen(true);
@@ -582,6 +597,8 @@ void UI::Draw()
 
   g_mainHandle->GetInputSystem()->DrawUI();
   pose_editor::DrawWindow();
+  // The Timeline window (CAMERA tab's Timeline button; 2026-11-30)
+  timeline::DrawWindow();
 
   ImGui::Render();
   ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

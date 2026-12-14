@@ -87,6 +87,11 @@ public:
   bool IsKeepingPeople() { return m_KeepPeople; }
   // Recording or playing
   bool IsBusy() const { return m_State != State_Idle; }
+  // The Timeline window's replay row (CameraManager::TimelineReplay, under its lock; 2026-11-30): the recording's
+  // length (s; 0: none), whether it plays now, and its time then
+  double RecordedSeconds() const { return Length(); }
+  bool IsPlayingBack() const { return m_State == State_Playing; }
+  double PlayedSeconds() const { return m_PlayTime; }
   void SetKeepingPeople(bool keep) { m_KeepPeople = keep; }
 
   // One person near her (see the .cpp; named here for its helpers there)
@@ -122,8 +127,9 @@ private:
   int m_Refound{ 0 };
   // Stand-ins: live ones the game's spawners make for the gone ones borrowing
   // can't give a body of their kind (see BorrowForGone, the hooks' AskStandIn)
-  bool m_StandInsOn{ true };
+  bool m_StandInsOn{ true };   // [Replay] StandIns (2026-11-29; no tick)
   bool StandInsUsable() const;
+  bool SpawnerNotesUsable() const;   // the spawners noted while it plays (the live ones' templates), stand-ins or not
   int m_StandIns{ 0 };        // asked in this playback
   int m_StandInsPlaying{ 0 }; // taken over by their recorded person
   void StandInPlaces(std::vector<float>& places) const;   // the made ones' (x y z each)

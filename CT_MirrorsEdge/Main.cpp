@@ -7,6 +7,9 @@
 #include "Visuals/GameFrame.h"
 #include "Visuals/WetLook.h"
 #include "Visuals/WorldImages.h"
+#include "Visuals/HeightFog.h"
+#include "Visuals/VolumetricFog.h"
+#include "Visuals/VisualsFog.h"
 #include "Camera/FaithOutfit.h"
 #include "Camera/FaithSize.h"
 #include "Camera/GroundLevel.h"
@@ -19,8 +22,12 @@
 #include "Camera/ReplayGameDraws.h"
 #include "Camera/ReplayStore.h"
 #include "Camera/PoseEditor.h"
+#include "Camera/PoseLone.h"   // (the Pose window's lone bundle at the quit)
+#include "Camera/PoseSpawn.h"  // (the Pose window's spawns and takes at the quit)
 #include "Util/Perf.h"
 #include "Util/GameState.h"
+#include "Util/QuickStart.h"
+#include "Util/PlaythroughLog.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -313,6 +320,7 @@ namespace
       }
     }
 
+    playlog::CrashFlush(300);
     return g_previousCrashFilter ? g_previousCrashFilter(pInfo) : EXCEPTION_CONTINUE_SEARCH;
   }
 
@@ -339,6 +347,7 @@ namespace
       _snprintf_s(text, sizeof(text), _TRUNCATE, "[CRASH] Tools at the time: %s", state);
       util::log::CrashNote(text);
     }
+    playlog::CrashFlush(300);
   }
 
   // abort() of the tools' C runtime (theirs alone: it is linked into the DLL), before it ends the process
@@ -411,6 +420,7 @@ namespace
   const int QuitLogEverySeconds = 5;
 
   std::atomic<ULONGLONG> g_closeAskedAt{ 0 };   // WM_CLOSE's GetTickCount64
+  std::atomic<bool> g_quitReadable{ false };     // the hang watch reads the game's quit (its frame function as known)
 
   struct WatchModule
   {
@@ -622,6 +632,7 @@ namespace
   struct QuitWait
   {
     bool Read, FrameKnown;
+    bool QuitRead;          // QuitState read (its flag's object there), whatever the reads after it do
     __int64 Main, Server, Client;
     int QuitState, ClientState, Listed;
     __int64 VTables[24], Slots60[24];
@@ -645,6 +656,7 @@ namespace
         slot + 5 + *(int const*)(slot + 1) == base + 0x2A2D470);
       __int64 quit = *(__int64 const*)(w.Main + 0x288);
       w.QuitState = quit >= 0x10000 ? *(int const*)(quit + 8) : -1;
+      w.QuitRead = quit >= 0x10000;
       w.Server = *(__int64 const*)(w.Main + 0x48);
       w.Client = *(__int64 const*)(w.Main + 0x50);
       w.ClientState = w.Client >= 0x10000 ? *(int const*)(w.Client + 0x318) : -1;
@@ -772,6 +784,7 @@ namespace
     unsigned int stuckTicket = 0;   // the server's ticket a quit is seen stuck on
     int stuckFor = 0;               // seconds since
     int quitFor = 0;                // seconds the quit has been asked
+    bool quitSeenBefore = false;    // the game's quit flag read as set at the last pass
     for (;;)
     {
       Sleep(1000);
@@ -808,6 +821,14 @@ namespace
         bool quitting = w.Read && w.FrameKnown && w.QuitState > 0;
         bool waiting = quitting && w.QuitState == 2 && w.Server && w.Ticket && pending;
         quitFor = quitting ? quitFor + 1 : 0;
+        if (quitFor == 1) playlog::QuitStarted(w.QuitState, (__int64)w.Ticket);
+        // (the Pose window's spawns and takes at the game's own quit, the menu's too: its time stored, lock-free, at the
+        // first read of its flag as set, even when a read after that flag faults)
+        g_quitReadable = w.QuitRead && w.FrameKnown;
+        bool quitSeen = g_quitReadable && w.QuitState > 0;
+        if (quitSeen && !quitSeenBefore)
+          pose_spawn::QuitAsked(pose_spawn::Quit_Game);
+        quitSeenBefore = quitSeen;
         if (!waiting || w.Ticket != stuckTicket)
         {
           stuckTicket = waiting ? w.Ticket : 0;
@@ -824,6 +845,9 @@ namespace
           why = "its window was asked to close while its server's shutdown waits on an unload";
         else if (quitFor >= QuitMaxSeconds)
           why = "it hasn't ended";
+        // (the Pose window's spawns and takes not done yet: 2 s into the quit, each 5 s, and before a stuck quit ends)
+        if (quitting && (quitFor == 2 || (quitFor > 2 && (quitFor - 2) % 5 == 0) || why))
+          pose_spawn::QuitProgress(quitFor, why != nullptr);
         if (why)
         {
           util::log::Warning("Exit: the game's quit is stuck (%d s since it was asked, %d s on the server's unload ticket "
@@ -831,6 +855,7 @@ namespace
             "(exit code 42)", quitFor, stuckFor, w.Ticket, w.QueueDone, w.Operation, why);
           if (util::DiagnosticsOn())
             util::hooks::LogLevelStreaming("Exit (diagnostic)");
+          playlog::HangKill(500);
           ExitProcess(42);
         }
       }
@@ -940,10 +965,15 @@ bool Main::Initialize()
 
   // The console is off unless [General] ShowConsole = true (or the MISC tab). The diagnostics are off unless
   // [Debug] Diagnostics = true: read here, before the log, the hooks and the tools' threads (util::DiagnosticsOn)
+  bool quickStart = false;
+  bool playthroughLog = false;
   {
     INIReader earlyConfig(g_configFile);
     m_ShowConsole = earlyConfig.GetBoolean("General", "ShowConsole", false);
     util::g_DiagnosticsOn = earlyConfig.GetBoolean("Debug", "Diagnostics", false);
+    // [Debug] QuickStart = true: testing only, not in the menu (see Util/QuickStart.h)
+    quickStart = earlyConfig.GetBoolean("Debug", "QuickStart", false);
+    playthroughLog = earlyConfig.GetBoolean("Debug", "PlaythroughLog", false);   // testing only (Util/PlaythroughLog.h)
   }
   util::log::Init(m_ShowConsole);
   // What the tools' own C runtime ends the game for goes past the crash filter (set later, in InitializeGraphics):
@@ -952,6 +982,9 @@ bool Main::Initialize()
   signal(SIGABRT, &OnRuntimeAbort);
   _set_invalid_parameter_handler(&OnRuntimeRefusal);
   util::log::Write("Cinematic Tools for %s\n", g_gameName);
+  // Before any hook: its start time is the game's start (nothing is made or done while it's off)
+  quick_start::Init(quickStart);
+  playlog::Init(playthroughLog);
 
   // Used for relative offsets and signature scanning
   for (const char* moduleName : g_moduleNames)
@@ -1076,6 +1109,7 @@ void Main::Run()
   util::hooks::SetHookState(false);
   std::chrono::duration<double, std::milli> exitTook = std::chrono::steady_clock::now() - exitStart;
   util::log::Write("Exit: the tools stopped in %.0f ms; the rest is the game's own closing", exitTook.count());
+  playlog::Stop(1500);
 }
 
 void Main::OnPresent(IDXGISwapChain* pSwapChain)
@@ -1110,6 +1144,10 @@ void Main::OnPresent(IDXGISwapChain* pSwapChain)
       bool paused = perf::DrawingPaused();
       if (!paused)
       {
+        // The Timeline's height fog and its volumetric part nearer (over it) under them: the wet look fogs what it
+        // draws by them too (see HeightFog.h, VolumetricFog.h)
+        heightfog::Apply(pSwapChain, g_d3d11Device, g_d3d11Context);
+        volfog::Apply(pSwapChain, g_d3d11Device, g_d3d11Context);
         wetlook::Apply(pSwapChain, g_d3d11Device, g_d3d11Context);
         // The replay's own drawing of recorded models the game doesn't have
         // (a mission's doors and gates once it's over), with the game's depth
@@ -1215,6 +1253,7 @@ void Main::LoadConfig()
   m_pCameraManager->ReadConfig(m_pConfig.get());
   m_pInputSystem->ReadConfig(m_pConfig.get());
   worldimages::ReadConfig(m_pConfig.get());
+  visfog::ReadConfig(m_pConfig.get());
   pose_editor::ReadConfig(m_pConfig.get());
   m_pUI->SetTextSize((int)m_pConfig->GetInteger("General", "TextSize", 1));
   m_pUI->SetDrawOwnCursor(m_pConfig->GetBoolean("General", "DrawMenuCursor", false));
@@ -1235,20 +1274,33 @@ void Main::SaveConfig()
   file << "ShowConsole = " << (m_ShowConsole ? "true" : "false") << "\n";
   file << "TextSize = " << m_pUI->GetTextSize() << "\n";
   file << "DrawMenuCursor = " << (m_pUI->UsesWindowsCursor() ? "false" : "true") << "\n\n";
-  // Not in the menu: written back only while on, so it survives the save
-  if (util::DiagnosticsOn())
-    file << "[Debug]\nDiagnostics = true\n\n";
+  // Not in the menu: written back only while on, so they survive the save
+  if (util::DiagnosticsOn() || quick_start::IsOn() || playlog::IsOn())
+  {
+    file << "[Debug]\n";
+    if (util::DiagnosticsOn())
+      file << "Diagnostics = true\n";
+    if (quick_start::IsOn())
+      file << "QuickStart = true\n";
+    if (playlog::IsOn()) file << "PlaythroughLog = true\n";
+    file << "\n";
+  }
   file << m_pCameraManager->GetConfig();
   file << m_pInputSystem->GetConfig();
   file << worldimages::GetConfig();
+  file << visfog::GetConfig();
   file << pose_editor::GetConfig();
 
   file.close();
+  playlog::ConfigSaved();
 }
 
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK Main::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
+  // The quick start's own key presses (its registered message only; see Util/QuickStart.h)
+  if (quick_start::OnWindowMessage(hwnd, uMsg, wParam, lParam))
+    return 0;
   if (g_mainHandle && g_mainHandle->m_pUI)
     UpdateCursorVisibility();
 
@@ -1320,9 +1372,12 @@ LRESULT CALLBACK Main::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
   case WM_CLOSE:
     util::log::Write("Exit: the game's window was asked to close");
     g_closeAskedAt = GetTickCount64();
+    pose_spawn::QuitAsked(g_quitReadable ? pose_spawn::Quit_Window : pose_spawn::Quit_WindowBlind);   // (lock-free)
+    pose_lone::QuitAsked(false);   // (a spawn from a lone bundle taken out; its bundle kept while the close stands)
     break;
   case WM_DESTROY:
     util::log::Write("Exit: the game's window is closing");
+    pose_lone::QuitAsked(true);    // (... whether its one release was made before the window closed, in CT.log)
     g_shutdown = true;
     break;
   }

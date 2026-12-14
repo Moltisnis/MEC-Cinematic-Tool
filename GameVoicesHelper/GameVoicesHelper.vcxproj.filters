@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Helper">
+      <UniqueIdentifier>{5B0E3C77-41D8-4A62-8F9B-C27D6E1A0B34}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Shared">
+      <UniqueIdentifier>{E94A7D1F-6C2B-4B85-9D3E-0F8A5C7B2E61}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="main.cpp">
+      <Filter>Helper</Filter>
+    </ClCompile>
+    <ClCompile Include="Ebx.cpp">
+      <Filter>Helper</Filter>
+    </ClCompile>
+    <ClCompile Include="Audio.cpp">
+      <Filter>Helper</Filter>
+    </ClCompile>
+    <ClCompile Include="Voices.cpp">
+      <Filter>Helper</Filter>
+    </ClCompile>
+    <ClCompile Include="..\GameAnimsHelper\Sb.cpp">
+      <Filter>Shared</Filter>
+    </ClCompile>
+    <ClCompile Include="..\GameAnimsHelper\Cas.cpp">
+      <Filter>Shared</Filter>
+    </ClCompile>
+    <ClCompile Include="..\CT_MirrorsEdge\ufbx\ufbx.c">
+      <Filter>Shared</Filter>
+    </ClCompile>
+    <ClCompile Include="..\CT_MirrorsEdge\Camera\VoiceDecode.cpp">
+      <Filter>Shared</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Ebx.h">
+      <Filter>Helper</Filter>
+    </ClInclude>
+    <ClInclude Include="Audio.h">
+      <Filter>Helper</Filter>
+    </ClInclude>
+    <ClInclude Include="Voices.h">
+      <Filter>Helper</Filter>
+    </ClInclude>
+    <ClInclude Include="..\GameAnimsHelper\Sb.h">
+      <Filter>Shared</Filter>
+    </ClInclude>
+    <ClInclude Include="..\GameAnimsHelper\Cas.h">
+      <Filter>Shared</Filter>
+    </ClInclude>
+    <ClInclude Include="..\CT_MirrorsEdge\ufbx\ufbx.h">
+      <Filter>Shared</Filter>
+    </ClInclude>
+    <ClInclude Include="..\CT_MirrorsEdge\Camera\VoiceDecode.h">
+      <Filter>Shared</Filter>
+    </ClInclude>
+  </ItemGroup>
+</Project>

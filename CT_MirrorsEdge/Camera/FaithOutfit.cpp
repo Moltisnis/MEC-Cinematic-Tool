@@ -3,6 +3,8 @@
 #include "../Main.h"
 #include "../Util/Util.h"
 #include "../Util/GameMessages.h"
+#include "../Util/PlaythroughLog.h"
+#include "PoseSpawn.h"
 #include <Windows.h>
 #include <atomic>
 #include <cstdio>
@@ -616,6 +618,8 @@ __int64 __fastcall hCustomizeCtor(__int64 createInfo)
       g_Worn = -1;
       g_WornTold = -1;
     }
+    else
+      pose_spawn::NoteCustomizeEntity(entity);   // (the Pose window's look entities: reads only, see PoseSpawn.h)
   }
   return entity;
 }
@@ -727,10 +731,13 @@ bool __fastcall hServerUpdate(__int64 server, __int64 info)
     Dress();
   // The replay's stand-ins, on this thread too (see the hooks' AskStandIn)
   util::hooks::ReplayServerUpdate();
+  // GAME > Pose's spawned characters, made through the stand-ins (see PoseSpawn.h)
+  pose_spawn::ServerUpdate();
   // And its mission's world (see ReplayAssetLog's missions)
   replay_assetlog::ServerUpdate();
   // The game's Dash messages heard on the server's manager too (see game_messages)
   game_messages::ServerUpdate();
+  playlog::ServerTick();
   return oServerUpdate(server, info);
 }
 
@@ -853,6 +860,11 @@ void faith_outfit::Init()
 bool faith_outfit::IsAvailable()
 {
   return g_Available;
+}
+
+bool faith_outfit::SendApplyTo(__int64 entity)
+{
+  return g_Available && !g_shutdown && entity >= 0x10000 && SendApply(entity);
 }
 
 void faith_outfit::SetChoice(int choice)

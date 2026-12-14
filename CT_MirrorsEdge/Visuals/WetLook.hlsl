@@ -185,6 +185,15 @@ cbuffer WetParams : register(b0)
   float4 g_SnowRollBounds[2];    // her rolls (SnowRollsAt)
   float4 g_SnowStampBounds[2];   // the bodies' stamps (SnowStampsAt)
   float4 g_RainBoxBounds[2];     // the game's rain kept out under the roofs (RainKeptOut)
+  float4 g_TimelineFog1;         // the Timeline's height fog as its pass drew it (HeightFogThrough.hlsli's fog1,
+  float4 g_TimelineFog2;         // fog2, color, sun, sunColor; TimelineFogAt, TimelineFogged)
+  float4 g_TimelineFogColor;
+  float4 g_TimelineFogSun;
+  float4 g_TimelineFogSunColor;
+  float4 g_TimelineFogMisc;      // x: 1 either fog drawn this frame; y: the camera's height (m); z: 1 the height
+                                 // fog drawn; w: 1 the volumetric fog drawn
+  float4 g_VolumetricFogRange;   // the Timeline's volumetric fog as its pass drew it (VolumetricFogThrough.hlsli's
+  float4 g_VolumetricFogGrid;    // range, grid; its volume g_VolumetricFog)
 };
 
 Texture2D<float4> g_Scene : register(t0);
@@ -847,6 +856,10 @@ float RainLandsAt(float3 rel, float distance)
   return here * (1.0 - RainKeptOut(rel));
 }
 
+#include "HeightFogThrough.hlsli"
+#include "VolumetricFogThrough.hlsli"
+Texture3D<float4> g_VolumetricFog : register(t12);   // the Timeline's volumetric fog's volume (volfog::LastDrawn)
+
 // How much of a point (relative to the camera) the game's height fog lets
 // through, as the game's sky / fog pass works it out (see WetLook.cpp): 1
 // none of it fogged
@@ -858,6 +871,83 @@ float FogAt(float3 rel)
   float k = (g_Fog.z / (1.0 + exp2(h * g_Fog.x + g_Fog.y)) - g_Fog.w) / h;
   float d = max(length(rel) - g_FogMisc.x, 0.0);
   return max(exp2(-abs(d * k)), g_FogMisc.y);
+}
+
+// How much of a point (uv: where it is on the frame) the Timeline's height
+// fog and its volumetric fog let through (HeightFog.h, VolumetricFog.h):
+// drawn under this pass, so what this pass draws there fades by them; 1 off
+float TimelineFogAt(float3 rel, float2 uv)
+{
+  if (g_TimelineFogMisc.x < 0.5)
+    return 1.0;
+  float through = 1.0;
+  if (g_TimelineFogMisc.z > 0.5)
+    through = HeightFogThroughAt(rel, g_TimelineFogMisc.y, g_TimelineFog1, g_TimelineFog2, g_TimelineFogColor.w);
+  if (g_TimelineFogMisc.w > 0.5)
+    through *= VolumetricFogAt(g_VolumetricFog, g_Linear, uv, length(rel), g_VolumetricFogRange,
+      g_VolumetricFogGrid).a;
+  return through;
+}
+
+// The Timeline's fog passes at a point as one operation, colour x through +
+// light: the height fog's, then the nearer volumetric part's over it
+// (through 1, light 0 while they're off)
+void TimelineFogOp(float3 rel, float2 uv, out float through, out float3 light)
+{
+  through = 1.0;
+  light = 0.0;
+  [branch] if (g_TimelineFogMisc.x > 0.5)
+  {
+    if (g_TimelineFogMisc.z > 0.5)
+      through = HeightFogAt(rel, g_TimelineFogMisc.y, g_TimelineFog1, g_TimelineFog2, g_TimelineFogColor,
+        g_TimelineFogSun, g_TimelineFogSunColor, light);
+    if (g_TimelineFogMisc.w > 0.5)
+    {
+      float4 volumetric = VolumetricFogAt(g_VolumetricFog, g_Linear, uv, length(rel), g_VolumetricFogRange,
+        g_VolumetricFogGrid);
+      light = light * volumetric.a + volumetric.rgb;
+      through *= volumetric.a;
+    }
+  }
+}
+
+// A color laid at full strength over a point the Timeline's fog passes have
+// fogged, fogged as they fogged what's there (so lerp(frame, it, a) comes
+// out as they would have drawn it): TimelineFogOp's there; as it is while
+// they're off
+float3 TimelineFoggedBy(float3 color, float through, float3 light)
+{
+  [branch] if (g_TimelineFogMisc.x > 0.5)
+    color = color * through + light;
+  return color;
+}
+
+float3 TimelineFogged(float3 color, float3 rel, float2 uv)
+{
+  float through;
+  float3 light;
+  TimelineFogOp(rel, uv, through, light);
+  return TimelineFoggedBy(color, through, light);
+}
+
+// The frame's colour at a point as it was before the Timeline's fog passes
+// fogged it, for what lights what's laid there (TimelineFogOp's operation
+// undone; where under a fiftieth came through, as if a fiftieth had: what's
+// laid there is fogged back by as little, so the frame's own steps stay
+// steps); as it is while they're off
+float3 TimelineUnfogged(float3 color, float through, float3 light)
+{
+  [branch] if (g_TimelineFogMisc.x > 0.5)
+    color = max((color - light) / max(through, 0.02), 0.0);
+  return color;
+}
+
+// The game's fog and the Timeline's, for what this pass draws over the frame
+// (FogAt alone for what it reads back, PsQuery, and the game's G-buffer,
+// GbufferWet.hlsl, fogged later with the rest)
+float FogDrawnAt(float3 rel, float2 uv)
+{
+  return FogAt(rel) * TimelineFogAt(rel, uv);
 }
 
 // Eight ways round a pixel on the frame
@@ -2506,8 +2596,48 @@ float3 HazeTint(float3 average)
 // The sky's light by the horizon, for the haze's colour (HazeTint): the
 // frame's sky at 8 x 6 points over its upper two thirds (the game's frame a
 // little blurred), averaged; w how much of them was sky (0 none: WetLook.cpp
-// keeps the light it had). One pixel of PsQuery's target (HazeSkyRow).
+// keeps the light it had). The Timeline fog's passes drew the sky at
+// SkyFogDepth: taken back out (TimelineUnfogged, at most 1), a point counting
+// less where under a fifth of the sky came through, none under a twentieth,
+// none where a pass may have clipped the sky at 1 (its light + through over 1
+// in a channel where what it drew is within 4 steps of 1) or the blurred
+// sample's 16 px reach past the sky.
+// One pixel of PsQuery's target (HazeSkyRow).
 static const float HazeSkyRow = 33.0;
+static const float SkyFogDepth = 1000000.0;   // (HeightFog.cpp's and VolumetricFog.cpp's SkyViewDepth)
+
+// The Timeline fog on and the sky's sample at uv (stored, after the passes) not
+// to be unfogged (see HazeSkyAt): the passes undone in turn, the last first
+bool SkyFogUnsure(float3 rel, float2 uv, float3 stored)
+{
+  [branch] if (g_TimelineFogMisc.x < 0.5)
+    return false;
+  float3 drawn = stored;
+  float margin = 4.0 / 255.0;
+  if (g_TimelineFogMisc.w > 0.5)
+  {
+    float4 volumetric = VolumetricFogAt(g_VolumetricFog, g_Linear, uv, length(rel), g_VolumetricFogRange,
+      g_VolumetricFogGrid);
+    if (any(volumetric.rgb + volumetric.a > 1.0 + 1.0 / 255.0 && drawn >= 1.0 - margin))
+      return true;
+    float through = max(volumetric.a, 0.02);
+    drawn = (drawn - volumetric.rgb) / through;
+    margin /= through;
+  }
+  if (g_TimelineFogMisc.z > 0.5)
+  {
+    float3 light;
+    float through = HeightFogAt(rel, g_TimelineFogMisc.y, g_TimelineFog1, g_TimelineFog2, g_TimelineFogColor,
+      g_TimelineFogSun, g_TimelineFogSunColor, light);
+    if (any(light + through > 1.0 + 1.0 / 255.0 && drawn >= 1.0 - margin))
+      return true;
+  }
+  float2 d = 8.0 * g_Frame.xy;
+  return !IsSky(DepthAt(uv - d)) || !IsSky(DepthAt(uv + d)) || !IsSky(DepthAt(uv + float2(d.x, -d.y))) ||
+    !IsSky(DepthAt(uv + float2(-d.x, d.y))) || !IsSky(DepthAt(uv + float2(d.x, 0.0))) ||
+    !IsSky(DepthAt(uv - float2(d.x, 0.0))) || !IsSky(DepthAt(uv + float2(0.0, d.y))) ||
+    !IsSky(DepthAt(uv - float2(0.0, d.y)));
+}
 
 float4 HazeSkyAt()
 {
@@ -2519,8 +2649,17 @@ float4 HazeSkyAt()
     float2 uv = float2((i + 0.5) / 8.0, (j + 0.5) / 6.0 * 0.66);
     if (IsSky(DepthAt(uv)))
     {
-      sum += g_Scene.SampleLevel(g_Linear, uv, 3.0).rgb;
-      n += 1.0;
+      float through;
+      float3 light;
+      float3 rel = RelativeAtViewZ(uv, -SkyFogDepth);
+      TimelineFogOp(rel, uv, through, light);
+      float3 stored = g_Scene.SampleLevel(g_Linear, uv, 3.0).rgb;
+      float seen = SkyFogUnsure(rel, uv, stored) ? 0.0 : saturate((through - 0.05) / 0.15);
+      float3 sky = TimelineUnfogged(stored, through, light);
+      if (g_TimelineFogMisc.x > 0.5)
+        sky = min(sky, 1.0);
+      sum += sky * seen;
+      n += seen;
     }
   }
   return n > 0.0 ? float4(sum / n, n / 48.0) : float4(0.0, 0.0, 0.0, 0.0);
@@ -2899,7 +3038,7 @@ float4 RainAt(float2 uv, float3 dir, float sceneDistance)
           {
             float taper = smoothstep(0.0, 0.2, at) * (1.0 - 0.6 * at);
             float fade = saturate((t - nearest) / 4.0) * saturate((sceneDistance - t) / 1.0) * saturate((reach - t) / 10.0);
-            amount += cover * taper * fade * open * FogAt(dir * t);
+            amount += cover * taper * fade * open * FogDrawnAt(dir * t, uv);
           }
         }
       }
@@ -3089,9 +3228,14 @@ SnowVertex SnowVsMain(uint id : SV_VertexID)
   strength *= fade * FogAt(rel);
   if (strength < 0.003)
     return o;
-  // Its light
-  float3 around = g_Scene.SampleLevel(g_Linear, saturate(now * g_Frame.xy), g_Frame.z).rgb;
-  float3 average = g_Scene.SampleLevel(g_Linear, float2(0.5, 0.5), g_Frame.w).rgb;
+  // Its light, from the frame with the Timeline's fog at the flake taken out (TimelineFogOp); fogged by it after
+  float fogThrough;
+  float3 fogLight;
+  TimelineFogOp(rel, saturate(now * g_Frame.xy), fogThrough, fogLight);
+  float3 around = TimelineUnfogged(g_Scene.SampleLevel(g_Linear, saturate(now * g_Frame.xy), g_Frame.z).rgb,
+    fogThrough, fogLight);
+  float3 average = TimelineUnfogged(g_Scene.SampleLevel(g_Linear, float2(0.5, 0.5), g_Frame.w).rgb, fogThrough,
+    fogLight);
   float light = Luma(average) * 1.3 + Luma(around) * 0.2 + 0.03;
   float3 tint = lerp(float3(0.94, 0.97, 1.0), around / max(Luma(around), 1e-3), 0.2);
   // The quad round its streak (from before to now), a pixel of margin
@@ -3102,7 +3246,7 @@ SnowVertex SnowVsMain(uint id : SV_VertexID)
   o.position = float4((at * g_Frame.xy - 0.5) * float2(2.0, -2.0), 0.5, 1.0);
   o.along = corner * extent;
   o.shape = float4(length2 * 0.5, drawn, -dot(rel, g_CameraBack.xyz), 0.0);
-  o.color = float4(min(tint * light, 1.0), saturate(strength) * 0.9);
+  o.color = float4(TimelineFoggedBy(min(tint * light, 1.0), fogThrough, fogLight), saturate(strength) * 0.9);
   return o;
 }
 
@@ -3740,7 +3884,10 @@ bool GameSurfaceAt(int2 px, out float3 n, out float smoothness)
 // side by side; PileLight's further apart, a wider patch of the ground).
 // px and spread in the G-buffer's texels (the depth's, DepthTexel), each
 // texel's picture the frame's pixel it's in (FramePixelOf; the same at 100 %).
-float3 GameLightAt(int2 px, float3 view, float3 n, float smoothness, int spread, out float trust)
+// fogThrough, fogLight: the Timeline's fog there (TimelineFogOp), taken back
+// out of the picture (it's fogged again with what's laid there).
+float3 GameLightAt(int2 px, float3 view, float3 n, float smoothness, int spread, float fogThrough, float3 fogLight,
+  out float trust)
 {
   float nv = saturate(dot(n, view));
   float glancing = pow(1.0 - nv, 5.0);
@@ -3756,7 +3903,8 @@ float3 GameLightAt(int2 px, float3 view, float3 n, float smoothness, int spread,
     float3 mirror = f0 + (max(smoothness.xxx, f0) - f0) * glancing;
     given += base * (1.0 - material.y) * (1.0 - mirror) + mirror;
     diffuse += base * (1.0 - material.y);
-    picture += pow(saturate(g_Scene.Load(int3(FramePixelOf(at.xy), 0)).rgb), 2.2);
+    picture += pow(saturate(TimelineUnfogged(g_Scene.Load(int3(FramePixelOf(at.xy), 0)).rgb, fogThrough, fogLight)),
+      2.2);
     mirrored += Luma(mirror);
     metal += material.y;
   }
@@ -3811,15 +3959,16 @@ float4 SnowFromGameLight(float3 light, float trust, float fog)
   return float4(lerp(sky, snow, trust), 1.0);
 }
 
-// (px: the G-buffer's texel, DepthTexel)
-float4 SnowLitByGame(int2 px, float3 view, float fog)
+// (px: the G-buffer's texel, DepthTexel; fogThrough, fogLight: the
+// Timeline's fog there, see GameLightAt)
+float4 SnowLitByGame(int2 px, float3 view, float fog, float fogThrough, float3 fogLight)
 {
   float3 n;
   float smoothness;
   if (!GameSurfaceAt(px, n, smoothness) || dot(n, view) < -0.2)
     return 0;
   float trust;
-  float3 light = GameLightAt(px, view, n, smoothness, 1, trust);
+  float3 light = GameLightAt(px, view, n, smoothness, 1, fogThrough, fogLight, trust);
   return SnowFromGameLight(light, trust, fog);
 }
 
@@ -3845,8 +3994,10 @@ float4 SnowLitByGame(int2 px, float3 view, float fog)
 // on the frame; footY: its height (relative to the camera); fog: FogAt
 // there. (The lattice on the frame's pixels, each node read at its pixel's
 // G-buffer and depth texel, DepthTexel, its 2 x 2 texels 4 px apart in
-// texels: the same at 100 %.)
-float4 PileLight(float2 footUv, float footY, float3 view, float fog, float distance, float3 average)
+// texels: the same at 100 %.) fogThrough, fogLight: the Timeline's fog at
+// the foot, for every node (see GameLightAt).
+float4 PileLight(float2 footUv, float footY, float3 view, float fog, float distance, float3 average, float fogThrough,
+  float3 fogLight)
 {
   float oldBright = g_GameFrame.z > 0.0 ? g_GameFrame.z : 1.0;
   float3 without = SnowLit(average, average) * oldBright;
@@ -3879,7 +4030,7 @@ float4 PileLight(float2 footUv, float footY, float3 view, float fog, float dista
     if (sky || abs(p.y - footY) > slack)
       continue;
     float trust;
-    float3 light = GameLightAt(texel, view, n, smoothness, spread, trust);
+    float3 light = GameLightAt(texel, view, n, smoothness, spread, fogThrough, fogLight, trust);
     float4 snow = SnowFromGameLight(light, trust, fog);
     float w = share.x * share.y;
     sum += lerp(without, snow.rgb, snow.a) * w;
@@ -4759,8 +4910,10 @@ IceVertex IceVsMain(float4 at : POSITION, float4 local : TEXCOORD0, float4 shape
 // kind: 0 a stream, 1 a wall, 2 a pool, 4 a fall (a triangle that isn't
 // level); x, y: metres across and up it (a pool: along its sides); halfA,
 // halfB: a rectangle's half sides (1e7 none); foot: a fall's lowest y
+// (fogThrough, fogLight: the Timeline's fog at the ice, TimelineFogOp, taken
+// out of the frame that lights it)
 float4 IceLook(float kind, float x, float y, float halfA, float halfB, float foot, float distance, float3 dir,
-  float3 facingDir, float2 uv)
+  float3 facingDir, float2 uv, float fogThrough, float3 fogLight)
 {
   float pixelAngle = 2.0 * g_Frame.x / g_ProjectionXY.x;
   // Its light (lit), what its ridges and the sky glancing off it take
@@ -4794,14 +4947,14 @@ float4 IceLook(float kind, float x, float y, float halfA, float halfB, float foo
   }
   else
   {
-    float3 color = g_Scene.SampleLevel(g_Linear, uv, 0.0).rgb;
+    float3 color = TimelineUnfogged(g_Scene.SampleLevel(g_Linear, uv, 0.0).rgb, fogThrough, fogLight);
     // (lit as the snow is: its own surface 6 px round, SnowAroundAt, and the
     // light of its surroundings, not the whole frame's: a 16-px blur of
     // everything made it fuzzy, and the frame's average went up as the camera
     // looked at the sky; 2026-10-27, the user: "snow/ice looks is foggy and
     // blurry / fuzzy also looking up make the shader grey")
-    float3 around = SnowAroundAt(uv, dir * distance, facingDir, distance);
-    float3 average = SceneAround(uv, 0.0);
+    float3 around = TimelineUnfogged(SnowAroundAt(uv, dir * distance, facingDir, distance), fogThrough, fogLight);
+    float3 average = TimelineUnfogged(SceneAround(uv, 0.0), fogThrough, fogLight);
     lit = min(max(max(Luma(color) * 1.6, Luma(around)), Luma(average) * 0.75), 1.0);
     // (no darker than 0.8 of the sky's light by the horizon once it's been seen,
     // as the snow round it: frosted ice is nearly as white; SnowLit)
@@ -4960,13 +5113,18 @@ float4 IcePsMain(IceVertex v) : SV_TARGET
     }
     halfA = halfB = 1e7;
   }
-  float4 ice = IceLook(kind, x, y, halfA, halfB, v.local.w, distance, dir, facing, uv);
+  float fogThrough;
+  float3 fogLight;
+  TimelineFogOp(v.rel, uv, fogThrough, fogLight);
+  float4 ice = IceLook(kind, x, y, halfA, halfB, v.local.w, distance, dir, facing, uv, fogThrough, fogLight);
   float3 sceneHere = g_Scene.SampleLevel(g_Linear, uv, 0.0).rgb;
   float3 average = g_Scene.SampleLevel(g_Linear, float2(0.5, 0.5), g_Frame.w).rgb;
   // (not GlowAt: water is never a light panel, and its reflection of the sky
   // seen at a glancing angle counted as one, so the ice went)
   // (as far as the snow on the ground: SnowReach)
   ice.a *= onWater * open * FogAt(v.rel) * SnowReach(distance) * (1.0 - OverTheGround(sceneHere, SceneAround(uv, 2.0)));
+  // (the Timeline's fog over it as its passes fogged the water: under the haze, which is drawn over them)
+  ice.rgb = TimelineFoggedBy(ice.rgb, fogThrough, fogLight);
   // Hazed as the frame behind it is (PsMain's haze, HazeAt: as much, the same
   // colour). It's drawn after that pass, so in a blizzard's haze the ice
   // stood out sharp where everything round it had gone white (the user,
@@ -5102,7 +5260,7 @@ float4 PsMain(float4 position : SV_POSITION) : SV_TARGET
 
     // (into the game's fog as the ground itself goes: what the fog covers of
     // it the wet look doesn't darken or reflect)
-    float wetFade = WetDrawn && g_Rain.z > 0.5 ? saturate(1.0 - distance / g_Rain.y) * FogAt(here) : 0.0;
+    float wetFade = WetDrawn && g_Rain.z > 0.5 ? saturate(1.0 - distance / g_Rain.y) * FogDrawnAt(here, uv) : 0.0;
     float wet = Skipped(SkipWet) ? 0.0 : g_Wet.x * wetFade * outside;
     // Not on Faith, people, vehicles or trains (see KeptDryAt: their outlines
     // as soft as the frame's); Faith and the people out in the rain a little
@@ -5615,15 +5773,22 @@ float4 PsMain(float4 position : SV_POSITION) : SV_TARGET
         // isn't there, from its own surface 6 - 20 px round, SnowLightAround:
         // the ground's own texture, a stone's light and dark, don't show
         // through it; SnowLit)
+        // (the Timeline's fog there taken out of the frame that lights it,
+        // put back over it: once, as its passes fog the ground round it)
+        float fogThrough;
+        float3 fogLight;
+        TimelineFogOp(here, uv, fogThrough, fogLight);
         float4 lit = 0.0;
         float3 lightAround = 0.0;
         [branch] if (!Skipped(SkipSnowLight))
         {
-          lit = SnowLitByGame(DepthTexel(uv), view, FogAt(here));
+          lit = SnowLitByGame(DepthTexel(uv), view, FogAt(here), fogThrough, fogLight);
           if (lit.a < 0.999)
-            lightAround = SnowLightAround(uv, here, snowNormal, distance, depthHere);
+            lightAround = TimelineUnfogged(SnowLightAround(uv, here, snowNormal, distance, depthHere), fogThrough,
+              fogLight);
         }
-        float4 snow = SnowGround(world, view, snowNormal, flat, distance, color, lightAround, SceneAround(uv, 0.0), lit);
+        float4 snow = SnowGround(world, view, snowNormal, flat, distance, color, lightAround,
+          TimelineUnfogged(SceneAround(uv, 0.0), fogThrough, fogLight), lit);
         // (laid on the road's paint, the surface's own colour: OwnColourAt)
         float overGround = OverTheGround(color, around);
         [branch] if (overGround > 0.002)
@@ -5632,7 +5797,7 @@ float4 PsMain(float4 position : SV_POSITION) : SV_TARGET
         if (snow.a > 0.002)
         {
           float3 fogged = fogColourKnown ? lerp(g_HazeView.yzw, snow.rgb, fogHere) : snow.rgb;
-          color = lerp(color, fogged, settled * snow.a);
+          color = lerp(color, TimelineFoggedBy(fogged, fogThrough, fogLight), settled * snow.a);
           changed = true;
         }
       }
@@ -5671,8 +5836,13 @@ float4 PsMain(float4 position : SV_POSITION) : SV_TARGET
           // on gravel, streaks up the wall, the user: "Snow is still on walls
           // streched fix it no mistakes". Now PileLight's lattice fixed on the
           // frame, the same for every pixel over a foot and smooth along it.)
-          float3 footAverage = SceneAround(footUv, 0.0);
-          float4 footLit = PileLight(footUv, snowAt.y, view, FogAt(snowAt), length(snowAt), footAverage);
+          // (the Timeline's fog at the foot taken out of the frame that lights it)
+          float footThrough;
+          float3 footFogLight;
+          TimelineFogOp(snowAt, footUv, footThrough, footFogLight);
+          float3 footAverage = TimelineUnfogged(SceneAround(footUv, 0.0), footThrough, footFogLight);
+          float4 footLit = PileLight(footUv, snowAt.y, view, FogAt(snowAt), length(snowAt), footAverage, footThrough,
+            footFogLight);
           // (its look where the pixel sees the drift, seenAt, so its grain,
           // glints and ripples go on up it as they lie on the ground, not one
           // point's drawn up the wall in streaks; its light footLit's, all of
@@ -5682,7 +5852,7 @@ float4 PsMain(float4 position : SV_POSITION) : SV_TARGET
           float3 sideSnow = pile.rgb * (1.0 - 0.08 * smoothstep(0.5, 1.0, wallward));
           if (fogColourKnown)
             sideSnow = lerp(g_HazeView.yzw, sideSnow, fogHere);
-          color = lerp(color, sideSnow, side * pile.a);
+          color = lerp(color, TimelineFogged(sideSnow, here, uv), side * pile.a);
           changed = true;
         }
       }

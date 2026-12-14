@@ -8,6 +8,8 @@
 #include "DryShapes.h"
 #include "SnowBodies.h"
 #include "D3DStateBackup.h"
+#include "HeightFog.h"
+#include "VolumetricFog.h"
 #include "../Util/GameState.h"
 #include "../Util/Util.h"
 #include "../Util/Perf.h"
@@ -519,6 +521,9 @@ namespace
     XMFLOAT4 SnowRollBounds[2];    // her rolls
     XMFLOAT4 SnowStampBounds[2];   // the bodies' stamps
     XMFLOAT4 RainBoxBounds[2];     // the game's rain kept out under the roofs
+    XMFLOAT4 TimelineFog1, TimelineFog2, TimelineFogColor, TimelineFogSun, TimelineFogSunColor;   // the Timeline's
+    XMFLOAT4 TimelineFogMisc;                                                                   // height fog (as drawn)
+    XMFLOAT4 VolumetricFogRange, VolumetricFogGrid;   // its volumetric fog (as drawn)
   };
   // Where fxc's reflection (the WetLook*.h headers' comments) puts them in WetParams
   static_assert(offsetof(Constants, Snow) == 16960, "WetParams: g_Snow moved");
@@ -566,7 +571,10 @@ namespace
   static_assert(offsetof(Constants, FallingTiles) == 59280, "WetParams: g_FallingTiles moved");
   static_assert(offsetof(Constants, SnowPrintBounds) == 60304, "WetParams: g_SnowPrintBounds moved");
   static_assert(offsetof(Constants, RainBoxBounds) == 60496, "WetParams: g_RainBoxBounds moved");
-  static_assert(sizeof(Constants) == 60528, "WetParams: its size changed");
+  static_assert(offsetof(Constants, TimelineFog1) == 60528, "WetParams: g_TimelineFog1 moved");
+  static_assert(offsetof(Constants, TimelineFogMisc) == 60608, "WetParams: g_TimelineFogMisc moved");
+  static_assert(offsetof(Constants, VolumetricFogGrid) == 60640, "WetParams: g_VolumetricFogGrid moved");
+  static_assert(sizeof(Constants) == 60656, "WetParams: its size changed");
 
   // The wet ground in the game's own G-buffer (GbufferWet.cpp; 2026-11-02,
   // the user: "Lets go for A option"), render thread: the constants as the
@@ -1477,6 +1485,9 @@ namespace
   // points were sky. g_Mutex held.
   void NoteHazeSky(float const* rgb, float share)
   {
+    // (the first one at a whole point's share at least: under the Timeline fog a point may count only a little)
+    if (!g_HazeSkyKnown && share < 1.f / 48.f - 1e-6f)
+      return;
     double ms = wetlook::TimeNow();
     float dt = g_HazeSkyMs > 0.0 ? (float)((ms - g_HazeSkyMs) / 1000.0) : 0.f;
     g_HazeSkyMs = ms;
@@ -4819,6 +4830,23 @@ void wetlook::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11Dev
   // The drainpipes' water (as long as it runs, also while it eases out)
   MakePipes(c, t, viewProjection, p, (float)back.Width, (float)back.Height, wet);
   c->FogMisc = XMFLOAT4(0.f, fog.MinTransmittance, fogOn ? 1.f : 0.f, 0.f);
+  // The Timeline's height fog and its volumetric fog, drawn under this pass
+  // this frame: what's drawn here fogged by them too (WetLook.hlsl's
+  // TimelineFogAt, TimelineFogged; its volume on t12)
+  heightfog::Drawn timelineFog{};
+  bool timelineFogOn = heightfog::LastDrawn(timelineFog);
+  volfog::Drawn volumetricFog{};
+  bool volumetricFogOn = volfog::LastDrawn(volumetricFog) && volumetricFog.Summed;
+  auto put = [](XMFLOAT4& to, float const* v) { to = XMFLOAT4(v[0], v[1], v[2], v[3]); };
+  put(c->TimelineFog1, timelineFog.Fog1);
+  put(c->TimelineFog2, timelineFog.Fog2);
+  put(c->TimelineFogColor, timelineFog.Color);
+  put(c->TimelineFogSun, timelineFog.Sun);
+  put(c->TimelineFogSunColor, timelineFog.SunColor);
+  put(c->VolumetricFogRange, volumetricFog.Range);
+  put(c->VolumetricFogGrid, volumetricFog.Grid);
+  c->TimelineFogMisc = XMFLOAT4(timelineFogOn || volumetricFogOn ? 1.f : 0.f, timelineFog.CameraHeight,
+    timelineFogOn ? 1.f : 0.f, volumetricFogOn ? 1.f : 0.f);
   // What the wet look leaves alone (people, vehicles, trains: DryShapes.cpp),
   // relative to this frame's camera like the rest: per box its middle, then
   // its axes divided by its half sizes (w the half size); the middle's w 1 +
@@ -5399,6 +5427,11 @@ void wetlook::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11Dev
     pContext->PSSetShaderResources(11, 1, &nodes);
     pContext->PSSetConstantBuffers(4, 1, &nodeConstants);
   }
+  // (t12: the Timeline's volumetric fog's volume, with c->TimelineFogMisc.w)
+  ID3D11ShaderResourceView* volumetricView = volumetricFogOn ? volumetricFog.Summed : nullptr;
+  ID3D11ShaderResourceView* gameT12 = nullptr;
+  pContext->PSGetShaderResources(12, 1, &gameT12);
+  pContext->PSSetShaderResources(12, 1, &volumetricView);
   {
     ID3D11SamplerState* samplers[2] = { g_Sampler.Get(), g_WrapSampler.Get() };
     pContext->PSSetSamplers(0, 2, samplers);
@@ -5458,21 +5491,27 @@ void wetlook::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11Dev
   if (flakes)
   {
     ID3D11ShaderResourceView* vsSaved[4] = {};
+    ID3D11ShaderResourceView* vsSaved12 = nullptr;
     ID3D11SamplerState* vsSampler = nullptr;
     pContext->VSGetShaderResources(0, 4, vsSaved);
+    pContext->VSGetShaderResources(12, 1, &vsSaved12);
     pContext->VSGetSamplers(0, 1, &vsSampler);
     pContext->OMSetBlendState(g_SnowBlend.Get(), blendFactor, 0xFFFFFFFF);
     pContext->VSSetShader(g_SnowVs.Get(), nullptr, 0);
     pContext->VSSetShaderResources(0, 4, views);
+    pContext->VSSetShaderResources(12, 1, &volumetricView);
     pContext->VSSetSamplers(0, 1, g_Sampler.GetAddressOf());
     pContext->VSSetConstantBuffers(0, 1, g_Constants.GetAddressOf());
     pContext->PSSetShader(g_SnowPs.Get(), nullptr, 0);
     pContext->Draw(6 * (SnowNearFlakes + SnowFarFlakes), 0);
     pContext->VSSetShaderResources(0, 4, vsSaved);
+    pContext->VSSetShaderResources(12, 1, &vsSaved12);
     pContext->VSSetSamplers(0, 1, &vsSampler);
     for (ID3D11ShaderResourceView* v : vsSaved)
       if (v)
         v->Release();
+    if (vsSaved12)
+      vsSaved12->Release();
     if (vsSampler)
       vsSampler->Release();
   }
@@ -5502,8 +5541,11 @@ void wetlook::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11Dev
     pContext->PSSetShader(g_QueryPs.Get(), nullptr, 0);
     pContext->Draw(3, 0);
   }
-  ID3D11ShaderResourceView* none[12] = {};
-  pContext->PSSetShaderResources(0, 12, none);
+  ID3D11ShaderResourceView* none[13] = {};
+  pContext->PSSetShaderResources(0, 13, none);
+  pContext->PSSetShaderResources(12, 1, &gameT12);
+  if (gameT12)
+    gameT12->Release();
   pContext->PSSetConstantBuffers(1, 1, &gameB1);
   if (gameB1)
     gameB1->Release();

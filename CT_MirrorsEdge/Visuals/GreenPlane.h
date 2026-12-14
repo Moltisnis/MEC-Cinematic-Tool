@@ -48,7 +48,7 @@ namespace greenplane
   // The scene's depth for something else drawn at Present (VISUALS > Weather's
   // wet surfaces, VISUALS > Images): kept, with the camera, while any of them
   // wants it (any thread)
-  enum DepthUser { WantWetLook = 1, WantImages = 2, WantReplayShapes = 4 };
+  enum DepthUser { WantWetLook = 1, WantImages = 2, WantReplayShapes = 4, WantHeightFog = 8 };
   void WantDepth(bool want, unsigned user = WantWetLook);
   struct FrameDepth
   {

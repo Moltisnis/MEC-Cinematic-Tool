@@ -54,6 +54,9 @@
     <ClCompile Include="Util\Hooks.cpp">
       <Filter>Source Files\Util</Filter>
     </ClCompile>
+    <ClCompile Include="Util\PlaceHold.cpp">
+      <Filter>Source Files\Util</Filter>
+    </ClCompile>
     <ClCompile Include="imgui\imgui.cpp">
       <Filter>Source Files\imgui</Filter>
     </ClCompile>
@@ -93,6 +96,12 @@
     <ClCompile Include="Camera\TrackPlayer.cpp">
       <Filter>Source Files\Camera</Filter>
     </ClCompile>
+    <ClCompile Include="Camera\TrackFiles.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
+    <ClCompile Include="Camera\TimelineWindow.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
     <ClCompile Include="Camera\FaithReplay.cpp">
       <Filter>Source Files\Camera</Filter>
     </ClCompile>
@@ -105,10 +114,37 @@
     <ClCompile Include="Camera\PoseEditor.cpp">
       <Filter>Source Files\Camera</Filter>
     </ClCompile>
+    <ClCompile Include="Camera\PoseSpawn.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
+    <ClCompile Include="Camera\PoseView.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
+    <ClCompile Include="Camera\PoseLone.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
+    <ClCompile Include="Camera\StoryReads.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
     <ClCompile Include="Camera\PausedHair.cpp">
       <Filter>Source Files\Camera</Filter>
     </ClCompile>
     <ClCompile Include="Camera\PoseClips.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
+    <ClCompile Include="Camera\GameAnims.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
+    <ClCompile Include="Camera\GameAnimsCache.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
+    <ClCompile Include="Camera\GameAnimsTexts.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
+    <ClCompile Include="Camera\GameVoices.cpp">
+      <Filter>Source Files\Camera</Filter>
+    </ClCompile>
+    <ClCompile Include="Camera\PoseGameClips.cpp">
       <Filter>Source Files\Camera</Filter>
     </ClCompile>
     <ClCompile Include="Camera\PoseKeys.cpp">
@@ -257,6 +293,9 @@
     <ClInclude Include="Util\Util.h">
       <Filter>Source Files\Util</Filter>
     </ClInclude>
+    <ClInclude Include="Util\PlaceHold.h">
+      <Filter>Source Files\Util</Filter>
+    </ClInclude>
     <ClInclude Include="Util\PackedResource.h">
       <Filter>Source Files\Util</Filter>
     </ClInclude>
@@ -278,6 +317,12 @@
     <ClInclude Include="Camera\TrackPlayer.h">
       <Filter>Source Files\Camera</Filter>
     </ClInclude>
+    <ClInclude Include="Camera\TrackFiles.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\TimelineWindow.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
     <ClInclude Include="Camera\FaithReplay.h">
       <Filter>Source Files\Camera</Filter>
     </ClInclude>
@@ -290,6 +335,30 @@
     <ClInclude Include="Camera\PoseEditor.h">
       <Filter>Source Files\Camera</Filter>
     </ClInclude>
+    <ClInclude Include="Camera\PoseSpawn.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\PoseView.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\PoseViewMath.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\PoseLone.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\WeaponGrip.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\StoryReads.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\PoseZones.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\PoseSpawnCatalog.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
     <ClInclude Include="Camera\PausedHair.h">
       <Filter>Source Files\Camera</Filter>
     </ClInclude>
@@ -299,7 +368,28 @@
     <ClInclude Include="Camera\PoseClips.h">
       <Filter>Source Files\Camera</Filter>
     </ClInclude>
+    <ClInclude Include="Camera\GameAnims.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\GameAnimsCache.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\GameAnimsFormat.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\GameAnimsTexts.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\GameVoices.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\PoseGameClips.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
     <ClInclude Include="Camera\PoseKeys.h">
+      <Filter>Source Files\Camera</Filter>
+    </ClInclude>
+    <ClInclude Include="Camera\PoseRowTimes.h">
       <Filter>Source Files\Camera</Filter>
     </ClInclude>
     <ClInclude Include="Camera\PoseSkeletonLive.h">
@@ -430,7 +520,16 @@
     <ClCompile Include="Util\Perf.cpp">
       <Filter>Source Files\Util</Filter>
     </ClCompile>
+    <ClCompile Include="Util\PlaythroughLog.cpp">
+      <Filter>Source Files\Util</Filter>
+    </ClCompile>
+    <ClCompile Include="Util\PlaythroughSources.cpp">
+      <Filter>Source Files\Util</Filter>
+    </ClCompile>
     <ClCompile Include="Util\GameMessages.cpp">
+      <Filter>Source Files\Util</Filter>
+    </ClCompile>
+    <ClCompile Include="Util\QuickStart.cpp">
       <Filter>Source Files\Util</Filter>
     </ClCompile>
     <ClCompile Include="Util\GameState.cpp">
@@ -440,6 +539,9 @@
       <Filter>Source Files\Lights</Filter>
     </ClCompile>
     <ClCompile Include="Visuals\VisualsManager.cpp">
+      <Filter>Source Files\Visuals</Filter>
+    </ClCompile>
+    <ClCompile Include="Visuals\ReflectionCaptures.cpp">
       <Filter>Source Files\Visuals</Filter>
     </ClCompile>
     <ClCompile Include="Visuals\FrameShot.cpp">
@@ -478,6 +580,18 @@
     <ClCompile Include="Visuals\WorldImages.cpp">
       <Filter>Source Files\Visuals</Filter>
     </ClCompile>
+    <ClCompile Include="Visuals\HeightFog.cpp">
+      <Filter>Source Files\Visuals</Filter>
+    </ClCompile>
+    <ClCompile Include="Visuals\VisualsFog.cpp">
+      <Filter>Source Files\Visuals</Filter>
+    </ClCompile>
+    <ClCompile Include="Visuals\VolumetricFog.cpp">
+      <Filter>Source Files\Visuals</Filter>
+    </ClCompile>
+    <ClCompile Include="Visuals\VolumetricFogGame.cpp">
+      <Filter>Source Files\Visuals</Filter>
+    </ClCompile>
     <ClCompile Include="Visuals\SsrOrder.cpp">
       <Filter>Source Files\Visuals</Filter>
     </ClCompile>
@@ -510,7 +624,16 @@
     <ClInclude Include="Util\Perf.h">
       <Filter>Source Files\Util</Filter>
     </ClInclude>
+    <ClInclude Include="Util\PlaythroughLog.h">
+      <Filter>Source Files\Util</Filter>
+    </ClInclude>
+    <ClInclude Include="Util\PlaythroughMessages.inc">
+      <Filter>Source Files\Util</Filter>
+    </ClInclude>
     <ClInclude Include="Util\GameMessages.h">
+      <Filter>Source Files\Util</Filter>
+    </ClInclude>
+    <ClInclude Include="Util\QuickStart.h">
       <Filter>Source Files\Util</Filter>
     </ClInclude>
     <ClInclude Include="Util\GameState.h">
@@ -520,6 +643,9 @@
       <Filter>Source Files\Lights</Filter>
     </ClInclude>
     <ClInclude Include="Visuals\VisualsManager.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\ReflectionCaptures.h">
       <Filter>Source Files\Visuals</Filter>
     </ClInclude>
     <ClInclude Include="Visuals\FrameShot.h">
@@ -639,11 +765,45 @@
     <ClInclude Include="Visuals\WorldImagesPs.h">
       <Filter>Source Files\Visuals</Filter>
     </ClInclude>
+    <ClInclude Include="Visuals\HeightFog.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\VisualsFog.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\HeightFogVs.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\HeightFogPs.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\VolumetricFog.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\VolumetricFogGame.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\VolumetricFogLightCs.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\VolumetricFogIntegrateCs.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\VolumetricFogVs.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
+    <ClInclude Include="Visuals\VolumetricFogPs.h">
+      <Filter>Source Files\Visuals</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <None Include="Visuals\LensDistortion.hlsl" />
     <None Include="Visuals\Panini.hlsl" />
     <None Include="Visuals\WorldImages.hlsl" />
+    <None Include="Visuals\HeightFog.hlsl" />
+    <None Include="Visuals\HeightFogThrough.hlsli" />
+    <None Include="Visuals\VolumetricFog.hlsl" />
+    <None Include="Visuals\VolumetricFogThrough.hlsli" />
     <None Include="Camera\ReplayShapes.hlsl" />
     <None Include="Camera\DogenGlow.hlsl" />
     <None Include="Camera\RunnersVision.hlsl" />

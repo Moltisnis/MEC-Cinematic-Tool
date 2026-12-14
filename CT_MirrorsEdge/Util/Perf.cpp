@@ -1,5 +1,6 @@
 #include "Perf.h"
 #include "Util.h"
+#include "PlaythroughLog.h"
 #include "ImGuiEXT.h"
 #include "../imgui/imgui.h"
 #include "../Camera/RoadTraffic.h"   // the crowd test (road traffic session's)
@@ -219,14 +220,19 @@ namespace
       sprintf_s(gpu, "passes %.3f ms, menu %.3f ms a frame", n.Gpu[0] > 0.f ? n.Gpu[0] : 0.f, n.Gpu[1] > 0.f ? n.Gpu[1] : 0.f);
     else
       strcpy_s(gpu, "not measured");
+    // The parts are over the frames drawn. When the drawing stopped for a while (fewer than 20 drawn a second over the
+    // window: a minimized or hidden window, inferred) the game's own frames, and the camera hook with them, went on, so
+    // the camera hook's ms a frame is too high then: said so
+    const char* stalled = n.Frames < seconds * 20.0 ? "; the drawing stopped for a while in this window (fewer than 20 "
+      "drawn frames a second): the game and the camera hook went on meanwhile, so the parts' ms a frame are too high" : "";
     util::log::Write("Frame (performance, diagnostic): %d frames in %.0f s, %.1f fps; frame %.2f ms (median %.2f, 95 %% %.2f, "
       "99 %% %.2f, longest %.2f); the game's Present call %.2f ms a frame (most %.2f; long while the graphics card is behind "
       "and the game waits on it); the tools' CPU %.3f ms a frame (camera hook %.3f, visual environment mix %.3f, depth copy "
       "%.3f, drawing at Present %.3f, menu %.3f); their GPU at Present: %s (the wet ground in the game's lighting has its own "
-      "line)", n.Frames, seconds, n.Avg > 0.f ? 1000.f / n.Avg : 0.f, n.Avg, n.P50, n.P95, n.P99, n.Max,
+      "line)%s", n.Frames, seconds, n.Avg > 0.f ? 1000.f / n.Avg : 0.f, n.Avg, n.P50, n.P95, n.P99, n.Max,
       g_PresentCalls ? g_PresentTicks / TicksPerMs() / g_PresentCalls : 0.0, g_PresentMost / TicksPerMs(), n.CpuTotal,
       n.Cpu[perf::SectionCameraHook], n.Cpu[perf::SectionVeMix], n.Cpu[perf::SectionDepthClear], n.Cpu[perf::SectionPasses],
-      n.Cpu[perf::SectionMenu], gpu);
+      n.Cpu[perf::SectionMenu], gpu, stalled);
   }
 
   void MakeGpu(ID3D11Device* pDevice)
@@ -385,6 +391,7 @@ void perf::FrameStart(ID3D11Device* pDevice, ID3D11DeviceContext* pContext)
   if (g_LastFrame)
   {
     float ms = (float)((now - g_LastFrame) / TicksPerMs());
+    playlog::FrameTime(ms);
     // A frame longer than a second is a pause (a loading screen, alt-tab), not a frame
     if (ms < 1000.f)
     {

@@ -2,6 +2,7 @@
 #include "Weather.h"
 #include "LensDistortion.h"
 #include "FrameShot.h"
+#include "ReflectionCaptures.h"
 #include "../Main.h"
 #include "../Util/Util.h"
 #include "../imgui/imgui.h"
@@ -74,8 +75,18 @@ namespace
   const ULONGLONG ResetQuietMs = 1000;
   const ULONGLONG ResetSettleMs = 800;
   // Reflections captured again once the reset's light is shown, a whole
-  // cubemap a frame for this long (see RecaptureReflections)
+  // cubemap a frame for this long (see RecaptureReflections), and after that
+  // for as long as the game is still capturing them, up to RecaptureRoundMs
+  // after the recapture: a round of the 32 is 83 - 85 frames at a whole
+  // cubemap a frame (2026-11-13), so 4 s were too short below about 21 fps
+  // and the rest of the round went at the game's pace (2026-11-22 review).
   const ULONGLONG RecaptureMs = 4000;
+  const ULONGLONG RecaptureRoundMs = 30000;
+  const int ReflectionIdleUpdates = 30;
+  // Reflections after the light is changed in VISUALS: captured again once
+  // Outdoor light and Clouds have stayed the same this long (see
+  // NoteLookForReflections)
+  const ULONGLONG LookSettleMs = 600;
 
   __int64 FindEnlightenSettings()
   {
@@ -628,7 +639,7 @@ VisualsManager::VisualsManager() :
   m_ppMain = util::offsets::GetOffset("OFFSET_MAIN");
   m_ppClientGameContext = util::offsets::GetOffset("OFFSET_CLIENTGAMECONTEXT");
   m_pSpriteDofFix = util::offsets::GetOffset("OFFSET_DOFFIX");
-  m_ppTimeOfDay = util::offsets::GetOffset("OFFSET_TIMEOFDAY");
+  util::InitServerTimeOfDayClock();   // the time of day's clock (GetTimeOfDay)
 
   // Offsets are relative to each component, taken from the original GUI's
   // Read/Write methods. Component offsets are the GUI's shared memory
@@ -948,14 +959,10 @@ bool VisualsManager::IsLevelLoaded()
 
 float* VisualsManager::GetTimeOfDay()
 {
-  // [[[OFFSET_TIMEOFDAY] + 0x8] + 0x28] + 0x30, the path MEC-TC uses
-  __int64 p = ReadPointer(m_ppTimeOfDay);
-  if (!p) return nullptr;
-  p = *(__int64*)(p + 0x8);
-  if (!p) return nullptr;
-  p = *(__int64*)(p + 0x28);
-  if (!p) return nullptr;
-  return (float*)(p + 0x30);
+  // The level's server clock's time (+ 0x30): the game's holder, or the old path [[[OFFSET_TIMEOFDAY] + 8] + 0x28]
+  // (MEC-TC's) when that gives none; only ever a ServerTimeOfDayClockEntity (util::ServerTimeOfDayClock)
+  __int64 clock = util::ServerTimeOfDayClock();
+  return clock ? (float*)(clock + 0x30) : nullptr;
 }
 
 void VisualsManager::UpdateTimeOfDay()
@@ -1045,9 +1052,10 @@ void VisualsManager::CatchUpBounceLight()
           char from[16], to[16];
           FormatClock(m_JumpWindowClock, from, sizeof(from));
           FormatClock(clock, to, sizeof(to));
-          util::log::Write("Time of day jumped from %s to %s: %s and %.0fx its solve time, the exposure adapts at once and "
-            "reflections are captured a whole cubemap a frame until %.0f s after the last jump", from, to,
+          util::log::Write("Time of day jumped from %s to %s: %s and %.0fx its solve time, the exposure adapts at once%s until "
+            "%.0f s after the last jump", from, to,
             resets ? "the lighting gets the game's own reset there" : "the bounce light gets more passes", CatchUpSolveFactor,
+            util::hooks::ReflectionCatchUpHooked() ? " and reflections are captured a whole cubemap a frame" : "",
             CatchUpMs / 1000.0);
         }
         // How full the game's job queue gets after it, for the log (diagnostics only)
@@ -1111,6 +1119,8 @@ void VisualsManager::CatchUpBounceLight()
       RecaptureReflections(GetStateManager()))
   {
     m_ReflectionsUntil = now + RecaptureMs;
+    m_ReflectionsRoundUntil = now + RecaptureRoundMs;
+    m_ReflectionsIdle = 0;
     util::log::Write("Reflections: captured again with the new light (%d of the reset's %d passes done)", passes, of);
   }
   if (lapse)
@@ -1124,16 +1134,33 @@ void VisualsManager::CatchUpBounceLight()
   bool want = (m_BounceCatchUp || lapse) && pTime && (now < m_CatchUpUntil || passing || resetting || now < m_ReflectionsUntil);
   RunBounceLightPasses(now, m_BounceCatchUp && pTime && passing);
   CatchUpExposure(want);
-  // Reflections: a whole cubemap captured a frame (see util::hooks::SetReflectionCatchUp)
-  if (want != m_ReflectionsCaughtUp)
+  // Reflections: a whole cubemap captured a frame (see
+  // util::hooks::SetReflectionCatchUp) while the catch-up is on, and after it
+  // for as long as the game goes on capturing the round its recapture started
+  // (see RecaptureRoundMs; ReflectionIdleUpdates updates in a row with none
+  // being captured end it: the sky cubemap's capture holds them up a moment;
+  // one held while the level has paused them counts as none)
+  bool roundGoing = false;
+  if ((m_BounceCatchUp || lapse) && pTime && m_ReflectionsRoundUntil && now < m_ReflectionsRoundUntil)
   {
-    util::hooks::SetReflectionCatchUp(want);
-    m_ReflectionsCaughtUp = want;
-    util::log::Write(want ? "Reflections: a whole cubemap captured a frame" : "Reflections: back to the game's faces a frame");
+    bool capturing = reflection_captures::CaptureRunning() && !reflection_captures::UpdatesPausedByLevel();
+    m_ReflectionsIdle = capturing ? 0 : m_ReflectionsIdle + 1;
+    roundGoing = m_ReflectionsIdle < ReflectionIdleUpdates;
+  }
+  if (!want && !roundGoing)
+    m_ReflectionsRoundUntil = 0;
+  bool reflectionsWanted = want || roundGoing;
+  if (reflectionsWanted != m_ReflectionsCaughtUp)
+  {
+    bool hooked = util::hooks::SetReflectionCatchUp(reflectionsWanted);
+    m_ReflectionsCaughtUp = reflectionsWanted;
+    if (hooked)
+      util::log::Write(reflectionsWanted ? "Reflections: a whole cubemap captured a frame (the time of day's catch-up)" :
+        "Reflections: the time of day's catch-up is done with them");
     m_MarksWatching = false;
     m_MarksLogged = 0;
   }
-  if (want)
+  if (reflectionsWanted)
     NoteReflectionMarks(now);
   if (!want && !m_pEnlightenBoosted)
     return;
@@ -1201,12 +1228,83 @@ void VisualsManager::NoteReflectionMarks(ULONGLONG now)
   memcpy(m_MarksSun, sun, sizeof(sun));
 }
 
+// Reflections after the light is changed in VISUALS (2026-11-22,
+// Research_Cubemaps_2026-11-22.md section 4). The game captures every
+// reflection again only when its sun test sees the sun's direction or its
+// final illuminance move (past LocalIBLSunUpdateThreshold), or its sky
+// cubemap changes, and both look only when the visible state's checksums
+// change (+ 0x1BC8 the sun's, + 0x1BCC the sky block's), which its mix
+// (0x143703D60) works out before the renderer copies the state and the tools
+// write their values into the copy. So a change made here never had the
+// reflections captured again: they kept the light from before it until the
+// game's own clock or a blend changed something. Now, once what Outdoor light
+// and Clouds (the sky block) write has stayed the same for LookSettleMs after
+// a change (a value, the tick, a reset), every reflection is captured again
+// (RecaptureReflections), at the faster pace if GAME > Detail > Reflections
+// allows it. A tick turned on with the game's own values copied counts as a
+// change too (one round more than needed).
+void VisualsManager::NoteLookForReflections(ULONGLONG now)
+{
+  unsigned __int64 hash = 1469598103934665603ULL;
+  auto mix = [&](BYTE const* p, size_t n)
+  {
+    for (size_t i = 0; i < n; ++i)
+    {
+      hash ^= p[i];
+      hash *= 1099511628211ULL;
+    }
+  };
+  for (size_t index : { m_OutdoorIndex, m_CloudsIndex })
+  {
+    if (index >= m_Components.size())
+      continue;
+    Component const& component = m_Components[index];
+    BYTE written = component.Override && component.HasValues ? 1 : 0;
+    mix(&written, 1);
+    if (written)
+      mix(component.Values.data(), component.Values.size());
+  }
+  if (!m_LookHashKnown)
+  {
+    m_LookHashKnown = true;
+    m_LookHash = hash;
+    return;
+  }
+  if (hash != m_LookHash)
+  {
+    m_LookHash = hash;
+    m_LookChangedTick = now;
+    m_LookPending = true;
+    return;
+  }
+  if (!m_LookPending || now - m_LookChangedTick < LookSettleMs)
+    return;
+  m_LookPending = false;
+  if (!IsLevelLoaded() || !RecaptureReflections(GetStateManager()))
+    return;
+  reflection_captures::AskFastRound();
+  util::log::Write("Reflections: captured again with the light changed in VISUALS (Outdoor light, Clouds)");
+}
+
+bool VisualsManager::RecaptureAllReflections(const char* why)
+{
+  std::lock_guard<std::mutex> lock(m_Mutex);
+  if (!IsLevelLoaded() || !RecaptureReflections(GetStateManager()))
+    return false;
+  reflection_captures::AskFastRound();
+  util::log::Write("Reflections: every one captured again (%s)", why ? why : "asked");
+  return true;
+}
+
 // A time-lapse's reflections (see LapseLightAt): once its frame's reset is
 // done, every reflection is captured again with that light (the game's sun
 // test marks them all at its next look, see RecaptureReflections); then the
-// game captures the nearest LapseReflNearest one at a time (1.5 - 2.2 frames
-// each, a round of them 1 - 2 s, report section 10), and the ones further away
-// stay waiting until the camera comes near them. So they're taken as captured
+// game captures the 32 it keeps (the top of its ranking; the time-lapse's
+// catch-up makes it a whole cubemap a frame: 1.5 - 2.2 frames each, a round of
+// them 1 - 2 s, report section 10) one at a time, waiting ones first, and the
+// ones further down stay waiting until the camera comes near them. The time
+// the game's window is minimized isn't counted (it may draw and capture
+// nothing meanwhile: 2026-11-22 review). So they're taken as captured
 // once all were seen marked and the count waiting has stopped going down for
 // LapseStableMs and LapseStableUpdates of its updates (or nothing went down in
 // LapseNoDropMs: none near enough); at most LapseReflMaxMs.
@@ -1217,6 +1315,7 @@ namespace
   const int LapseStableUpdates = 20;
   const ULONGLONG LapseNoDropMs = 3000;
   const ULONGLONG LapseReflMaxMs = 15000;
+  const ULONGLONG LapseReflGapMs = 1000;
   const int LapseReflLogsMax = 2;
   const int LapseReflWarningsMax = 20;
   const int LapseQueueEvery = 30;   // a frame's job queue line every so many requests (see LapseLightAt)
@@ -1247,6 +1346,7 @@ void VisualsManager::LapseReflections(ULONGLONG now)
       return;
     m_LapseReflFor = m_LapseId;
     m_LapseReflTick = now;
+    m_LapseReflLast = now;
     m_LapseMarked = false;
     m_LapseWaiting = -1;
     m_LapseStableSince = now;
@@ -1270,6 +1370,27 @@ void VisualsManager::LapseReflections(ULONGLONG now)
   }
   if (m_LapseRefl != 0)
     return;
+  // (the game's window minimized, or more than LapseReflGapMs since the last look, the game held up meanwhile: that
+  // time not counted, the count's steadiness looked at again after it)
+  ULONGLONG step = now - m_LapseReflLast;
+  m_LapseReflLast = now;
+  bool hidden = g_gameHwnd && (IsIconic(g_gameHwnd) || !IsWindowVisible(g_gameHwnd));
+  if (hidden || step > LapseReflGapMs)
+  {
+    m_LapseReflTick += step;
+    m_LapseStableSince = now;
+    m_LapseStableUpdates = 0;
+    return;
+  }
+  // The level has paused its reflections: none is captured until it lets them go on, so they're taken as they are
+  if (reflection_captures::UpdatesPausedByLevel())
+  {
+    m_LapseRefl = 1;
+    m_LapseReflInfo.Ended = 3;
+    warn("not captured: the level has paused its reflections (taken as they are)", m_LapseReflInfo.Waiting,
+      m_LapseReflInfo.Count);
+    return;
+  }
   int waiting = 0, count = 0;
   if (!CountWaitingReflections(waiting, count))
   {
@@ -1762,7 +1883,7 @@ void VisualsManager::DrawTimeOfDayUI()
   // ahead by m_TodFixSkip) is always on: not in the menu since 2026-11-01
 }
 
-void VisualsManager::OnVisualEnvironmentUpdate(bool beforeGameUpdate)
+void VisualsManager::OnVisualEnvironmentUpdate(bool beforeGameUpdate, __int64 copyTo)
 {
   std::lock_guard<std::mutex> lock(m_Mutex);
 
@@ -1772,10 +1893,11 @@ void VisualsManager::OnVisualEnvironmentUpdate(bool beforeGameUpdate)
   if (!beforeGameUpdate)
   {
     CatchUpBounceLight();
+    ULONGLONG now = GetTickCount64();
+    NoteLookForReflections(now);
     // The depth of field's test pictures: asked for in its menu, or by the
     // file "Cinematic Tools\DoF test.txt" (looked for once a second, then
     // deleted; only with the diagnostics on), so they can be taken without the menu
-    ULONGLONG now = GetTickCount64();
     if (util::DiagnosticsOn() && !m_DofTest.Step && now - m_DofTestFileTick >= 1000)
     {
       m_DofTestFileTick = now;
@@ -1795,11 +1917,13 @@ void VisualsManager::OnVisualEnvironmentUpdate(bool beforeGameUpdate)
     ApplyAutoFocus(m_Components[1]);
 
   Component const& dof = m_Components[1];
-  bool anyOverride = m_DofMethodApplied || m_ReplayLookActive;
+  bool anyOverride = m_DofMethodApplied || m_ReplayLookActive || m_LookMix.Any || m_LookLayer.Holds();
   for (Component const& component : m_Components)
     anyOverride |= component.Override && component.HasValues;
   if (!anyOverride || !IsLevelLoaded())
   {
+    m_LookLayer.Forget();
+    m_LookLens = looks::LensWish();
     ApplyLensDistortion(0);
     ApplyWeatherLook(beforeGameUpdate);
     return;
@@ -1808,10 +1932,18 @@ void VisualsManager::OnVisualEnvironmentUpdate(bool beforeGameUpdate)
   __int64 pManager = GetStateManager();
   if (!pManager)
   {
+    m_LookLayer.Forget();
+    m_LookLens = looks::LensWish();
     ApplyLensDistortion(0);
     return;
   }
   __int64 pState = pManager + StateOffset;
+  // The Timeline's looks given back first (after the game's copy into this state, or in another state: all the game's)
+  if (m_LookBlock != pState || (!beforeGameUpdate && copyTo == pState))
+    m_LookLayer.Forget();
+  else
+    m_LookLayer.Restore((BYTE*)pState);
+  m_LookBlock = pState;
 
   // A playing replay's weather first: a change made in the menu goes on top
   // (see WriteReplayLook)
@@ -1833,6 +1965,7 @@ void VisualsManager::OnVisualEnvironmentUpdate(bool beforeGameUpdate)
     if ((size_t)(&component - m_Components.data()) == m_OutdoorIndex)
       RecomputeSun(pState);
   }
+  m_LookLayer.Apply((BYTE*)pState, looks::BlockState, m_LookMix, &m_LookLens);
   ApplyLensDistortion(pState);
 
   // DoF method, as the original tools did (with SpriteDofEnable, which the
@@ -1869,6 +2002,7 @@ void VisualsManager::OnVisualEnvironmentUpdate(bool beforeGameUpdate)
     }
   }
   ApplyWeatherLook(beforeGameUpdate);
+  m_LookLayer.Settle((BYTE*)pState);
 }
 
 // The sun after Outdoor light is changed (2026-11-04, offline). The tools write
@@ -2139,7 +2273,14 @@ void VisualsManager::ApplyLensDistortion(__int64 pState)
     memcpy(&gain, v + FilmicLensGainOffset, 4);
     memcpy(&cubic, v + FilmicLensCubicOffset, 4);
   }
-  if (want)
+  // (the Timeline's looks over it: their gains, the game's own off, see looks::Layer)
+  if (pState && m_LookLens.On)
+  {
+    want = true;
+    gain = m_LookLens.Gain;
+    cubic = m_LookLens.Cubic;
+  }
+  if (want && pFilmic)
     *(BYTE*)(pState + pFilmic->StateOffset + FilmicLensOffset) = 0;
   if (want != m_LensRedirected)
     util::log::Write(want ? "Lens distortion: drawn by the tools over the finished frame (gain %.3f, cubic gain %.3f), the game's own off" :
@@ -2238,6 +2379,46 @@ void VisualsManager::ApplyWeatherLook(bool beforeGameUpdate)
   m_WeatherLookApplied = active;
 }
 
+void VisualsManager::SetTimelineLook(looks::Mix const& mix)
+{
+  std::lock_guard<std::mutex> lock(m_Mutex);
+  m_LookMix = mix;
+  if (mix.Any != m_LookSaid)
+  {
+    util::log::Write(mix.Any ? "Looks: the Timeline's Looks row changes the VISUALS effects" :
+      "Looks: the Timeline's Looks row changes nothing now (what it changed given back)");
+    m_LookSaid = mix.Any;
+  }
+}
+
+bool VisualsManager::ReadLookNow(int field, float out[3])
+{
+  std::lock_guard<std::mutex> lock(m_Mutex);
+  if (field < 0 || field >= looks::FieldCount || looks::Effects[looks::Fields[field].Effect].Block != looks::BlockState ||
+    !IsLevelLoaded())
+    return false;
+  __int64 pManager = GetStateManager();
+  if (!pManager)
+    return false;
+  BYTE const* block = (BYTE const*)(pManager + StateOffset);
+  // (VISUALS drawing its own lens: the game's lens switch is off, the gains are VISUALS')
+  Component const* pFilmic = m_FilmicIndex < m_Components.size() ? &m_Components[m_FilmicIndex] : nullptr;
+  if (looks::Fields[field].Effect == looks::EffLens && pFilmic && pFilmic->Override && pFilmic->HasValues &&
+    pFilmic->Values.size() > (size_t)FilmicLensOffset)
+  {
+    BYTE const* v = pFilmic->Values.data();
+    if (v[FilmicEnableOffset] == 0 || v[FilmicLensOffset] == 0)
+      return false;
+    out[0] = out[1] = out[2] = 0.f;
+    memcpy(out, v + (field == looks::FldLensGain ? FilmicLensGainOffset : FilmicLensCubicOffset), 4);
+    return true;
+  }
+  if (!m_LookLayer.GateOn(block, looks::Fields[field].Effect))
+    return false;   // (a switched-off effect's values mean nothing: the default)
+  m_LookLayer.BaseOf(block, field, out);
+  return true;
+}
+
 void VisualsManager::SetAutoFocus(bool on, float distance)
 {
   std::lock_guard<std::mutex> lock(m_Mutex);
@@ -2324,6 +2505,8 @@ void VisualsManager::ReadFromGame(Component& component)
   }
 
   memcpy(component.Values.data(), (void*)(pManager + StateOffset + component.StateOffset), component.Size);
+  if (m_LookBlock == pManager + StateOffset)
+    m_LookLayer.BaseInto((BYTE const*)m_LookBlock, component.StateOffset, component.Size, component.Values.data());
   component.HasValues = true;
   // The sun as the game has it: what the menu's sun scales the sky's own by
   // (see ScaleSkySun)

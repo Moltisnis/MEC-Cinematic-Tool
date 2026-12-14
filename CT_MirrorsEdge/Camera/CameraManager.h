@@ -14,6 +14,8 @@
 
 struct ImDrawList;   // (imgui.h's)
 
+namespace timeline { struct ReplayRow; }   // (TimelineWindow.h)
+
 class CameraManager
 {
 public:
@@ -222,6 +224,30 @@ private:
 
 private:
   std::mutex m_Mutex;
+  // The Timeline window's playhead while it previews this frame (TimelineWindow.h; -1: none): the drawn path and
+  // its pink camera show it (DrawOverlay sets it, DrawTrackPath reads it; 2026-11-30)
+  double m_TimelinePreview{ -1.0 };
+public:
+  // The Timeline window (TimelineWindow.cpp, the menu's thread): f(TrackPlayer&, bool cameraEnabled) under the
+  // mutex, as the CAMERA tab draws the track player (2026-11-30)
+  template <typename F> void WithTrackPlayer(F&& f)
+  {
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    f(m_TrackPlayer, m_CameraEnabled);
+  }
+  // The same with the free camera's view (the Timeline's "+ Add > Camera")
+  template <typename F> void WithTrackPlayerCamera(F&& f)
+  {
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    m_TrackPlayer.SetPreviewOnPath(m_CameraEnabled && m_PathPreview);
+    f(m_TrackPlayer, m_CameraEnabled, m_Camera);
+  }
+  // The edited camera's Properties (TrackPlayer::DrawProperties), in the Timeline's window for them
+  void DrawTrackProperties();
+  // The Timeline window's replay row (TimelineWindow.cpp, the menu's thread): the loaded recording in the camera
+  // track's time, under the mutex (2026-11-30)
+  void TimelineReplay(timeline::ReplayRow& row);
+private:
 
   std::atomic<bool> m_CameraEnabled;
   bool m_FirstEnable;

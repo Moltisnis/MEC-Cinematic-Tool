@@ -126,6 +126,8 @@ namespace attach
   // distance), in no order. Gives how many were written to out (at most max).
   // Fills scan's counts, not its lists.
   int ScanNearby(View const& view, float radius, Target* out, int max, Scan& scan);
+  // The same, characters only (no swarm members): no other class is walked
+  int ScanCharacters(View const& view, float radius, Target* out, int max, Scan& scan);
 
   // The target's transform now, if it still exists. A swarm member's is made
   // from where it is and the way it's moving.

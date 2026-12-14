@@ -10,6 +10,7 @@ namespace pose_keys
   const double MaxTime = 3600.0;          // s: no key and no Length beyond it
   const int MaxKeysPerBone = 2000;
   const int MaxFileBones = 512;
+  const int MaxFileExtra = 256;           // the most "anim" lines a file keeps (File::Extra)
 
   // To the NEXT key. Ease_In, Ease_Out, Ease_Overshoot since 2026-11-16 (the user: the movements are robotic): a file
   // with them doesn't load in an older build (its words are unknown there).
@@ -94,6 +95,23 @@ namespace pose_keys
   // loopLength > 0: the keyframes loop at that length (a bone keyed at 0 and at it carries on through the wrap)
   bool Sample(Channel const& channel, double time, float* turn, float* move, double loopLength = 0.0);
 
+  // Soft stops (2026-12-12): a bone that arrives at a stop by a Smooth segment carries on a little past it and settles
+  // back. A stop: its last key (a loop's cycle only if it then holds after the wrap), or a key after which it holds (a
+  // Hold, or the next keys the same within StillTurn and StillMove). Carry: its speed into the stop as a share of that
+  // segment's own (0 - 3; 0: the dead stop Sample gives); Settle: seconds its carry past the key takes to come back (it
+  // goes Carry x speed x Settle / e past, at most 15 % of the segment's turn and move, 8 degrees, 3 cm; less where it
+  // rests under 8 Settle); MoveToo: its move carries too. Each key's value stays exact at its time, but for a key
+  // inside a rest (the same as the stop before it), which the settle may pass.
+  struct Feel
+  {
+    float Carry = 0.f;
+    float Settle = 0.1f;
+    bool MoveToo = false;
+  };
+  const double StillTurn = 0.5 * 3.14159265358979323846 / 180.0;   // radians
+  const double StillMove = 0.001;                                   // m
+  bool SampleFeel(Channel const& channel, double time, float* turn, float* move, double loopLength, Feel const& feel);
+
   // Moves the playhead by one frame of its clock and returns the new time.
   //   realDt: seconds since the last frame; gameScale: the game's time scale (0 while frozen);
   //   trackTime: the camera track's time, < 0 when no track plays; clipTime / clipOn: the animation clip's.
@@ -132,10 +150,15 @@ namespace pose_keys
     int Clock = Clock_Game;
     double Start = 0.0;
     std::vector<FileBone> Bones;
+    std::vector<std::string> Extra;       // lines whose first word starts with "anim", as they are (the Animation row)
+    int ExtraSkipped = 0;                 // read: anim lines past MaxFileExtra, left out
   };
   bool SaveFile(char const* path, File const& file, std::string& error);
   bool LoadFile(char const* path, File& file, std::string& error);
   // The same with a Windows wide path: any folder or name, as the file window gives it (2026-11-16)
   bool SaveFile(wchar_t const* path, File const& file, std::string& error);
   bool LoadFile(wchar_t const* path, File& file, std::string& error);
+  // The same text as lines without their line ends (the Timeline's file holds a character's this way)
+  bool ToLines(File const& file, std::vector<std::string>& lines, std::string& error);
+  bool FromLines(std::vector<std::string> const& lines, File& file, std::string& error);
 }

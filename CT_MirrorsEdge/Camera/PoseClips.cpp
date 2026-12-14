@@ -177,6 +177,18 @@ namespace
     return "";
   }
 
+  // A finger's end bone (LeftHandPinky4...): the low-detail rigs (skeleton_*_balc) have none. On every full human
+  // skeleton it lies on its joint's own X axis (0.00 deg, the SkeletonAssets' LocalPose, offline 2026-11-22), so a rig
+  // without it aims that joint along its X axis.
+  bool FingerEnd(std::string const& b)
+  {
+    for (const char* side : { "Left", "Right" })
+      for (const char* finger : { "Thumb", "Index", "Middle", "Ring", "Pinky" })
+        if (b == std::string(side) + "Hand" + finger + "4")
+          return true;
+    return false;
+  }
+
   // The feet and toes copy the clip's turn from rest to rest, not its exact direction: the ankle-to-toe line
   // differs between the rigs by 9 - 13 deg with flat feet (19 deg on the heels rig), so flat stays flat and heels
   // stay heels (offline, 2026-11-11)
@@ -2198,6 +2210,11 @@ std::shared_ptr<pose_clips::Clip const> pose_clips::Load(std::wstring const& pat
 
 bool pose_clips::SaveBoneMap(Clip const& clip, std::string& message)
 {
+  if (clip.FromGame)
+  {
+    message = "a game clip has no bone map";
+    return false;
+  }
   if (clip.FromUnity)
   {
     message = "A Unity clip's bones are Unity's human bones: it has no bone map";
@@ -2239,13 +2256,14 @@ bool pose_clips::SaveBoneMap(Clip const& clip, std::string& message)
   return true;
 }
 
-bool pose_clips::FitTo(Clip const& clip, char const* asset, int bones, char const* const* names, short const* parents,
-  float const* liveLocal, Fit& fit)
+bool pose_clips::FitTo(Clip const& clip, char const* asset, char const* ownAsset, int bones, char const* const* names,
+  short const* parents, float const* liveLocal, Fit& fit)
 {
   fit = Fit();
   for (int i = 0; i < MaxBones; ++i)
   {
     fit.Source[i] = fit.Follows[i] = fit.TwistOf[i] = -1;
+    fit.TurnChannel[i] = fit.MoveChannel[i] = -1;
     fit.Use[i] = UseTaken;
     fit.TwistKind[i] = 0;
     fit.TwistShare[i] = 0.f;
@@ -2253,15 +2271,36 @@ bool pose_clips::FitTo(Clip const& clip, char const* asset, int bones, char cons
       fit.Align[i][k] = fit.FollowTurn[i][k] = fit.RestLocalQ[i][k] = fit.RestLocalT[i][k] = 0.f;
     fit.Align[i][3] = fit.FollowTurn[i][3] = fit.RestLocalQ[i][3] = 1.f;
   }
+  // (2026-11-29) A clip with no bones, no Hips or no frames isn't one this plays (a game clip has none of the file
+  // fields): without this it passed (the Hips check below compares -1 with -1) and Sample read frame -1
+  if (clip.Bones.empty() || clip.Hips < 0 || clip.Frames < 1)
+  {
+    fit.Report = clip.FromGame ? "a game clip plays by its bones' own names, not through a file clip's fit" :
+      "no bones, Hips or frames were read from it";
+    return false;
+  }
   if (bones <= 0 || bones > MaxBones)
   {
     fit.Report = "its skeleton is too big";
     return false;
   }
-  // The rest pose: the one of its bone list; of two (men's and heeled women's), the one whose bone lengths are the
-  // character's own (its local pose's translations)
+  // The rest pose: the body's own asset's, when the game proved it is another asset of this table (the low-detail
+  // woman's flat and heeled rests differ by the Hips' height alone, which a pose moves); else the one of its bone list
+  // whose bone lengths are the character's own (its local pose's translations): the men's and heeled women's, the
+  // low-detail man's and women's
+  bool own = false;
+  if (ownAsset && asset && _stricmp(ownAsset, asset))
+    for (int r = 0; r < pose_rest::RestCount && !own; ++r)
+    {
+      pose_rest::Rest const& rest = pose_rest::Rests[r];
+      if (!_stricmp(rest.Asset, ownAsset) && !strcmp(rest.Fits, asset) && rest.Bones == bones)
+      {
+        fit.Rest = r;
+        own = true;
+      }
+    }
   double best = 1e30;
-  for (int r = 0; r < pose_rest::RestCount; ++r)
+  for (int r = 0; r < pose_rest::RestCount && !own; ++r)
   {
     pose_rest::Rest const& rest = pose_rest::Rests[r];
     if (strcmp(rest.Fits, asset) || rest.Bones != bones)
@@ -2279,7 +2318,8 @@ bool pose_clips::FitTo(Clip const& clip, char const* asset, int bones, char cons
   }
   if (fit.Rest < 0)
   {
-    fit.Report = "clips work on Faith, KrugerSec and people with a full skeleton; this one has no rest pose in the tools";
+    fit.Report = "clips play on Faith, KrugerSec and people (their low-detail skeletons too); this skeleton has no rest pose "
+      "in the tools";
     return false;
   }
   pose_rest::Rest const& rest = pose_rest::Rests[fit.Rest];
@@ -2345,8 +2385,10 @@ bool pose_clips::FitTo(Clip const& clip, char const* asset, int bones, char cons
     }
     std::string aim = AimOf(name);
     int sa = aim.empty() ? -1 : source(aim), ta = aim.empty() ? -1 : target(GameName(aim));
+    // (the clip has the finger's end, the game rig not: along the joint's X axis, see FingerEnd)
+    bool endByAxis = sa >= 0 && ta < 0 && FingerEnd(aim);
     bool done = false;
-    if (sa >= 0 && ta >= 0 && !FromRestOnly(name))
+    if (sa >= 0 && (ta >= 0 || endByAxis) && !FromRestOnly(name))
     {
       // Each rig's rest frame from the bone's direction and a side axis; the turn from the game's onto the clip's
       std::string side;
@@ -2430,7 +2472,8 @@ bool pose_clips::FitTo(Clip const& clip, char const* asset, int bones, char cons
           dirS = { d[0], d[1], d[2] };   // (no rest pose: to the next bone it carries)
       }
       double fs[3][3], ft[3][3];
-      if (Frame(dirS, sideS, fs) && Frame(Sub(modelP(ta), modelP(t)), sideT, ft))
+      V dirT = endByAxis ? Rot(modelQ(t), V{ 1, 0, 0 }) : Sub(modelP(ta), modelP(t));
+      if (Frame(dirS, sideS, fs) && Frame(dirT, sideT, ft))
       {
         double c[3][3];
         for (int i = 0; i < 3; ++i)
@@ -2489,9 +2532,12 @@ bool pose_clips::FitTo(Clip const& clip, char const* asset, int bones, char cons
           from = std::string(legSide) + "ToeBase";
       int tb = target(GameName(from)), tn = target(GameName(AimOf(from)));
       V aheadT = { 0, 0, 1 };
-      if (tb >= 0 && tn >= 0)
+      // (a ball with no toe tip in the game skeleton, the low-detail ones: the ball's own X axis, where every full
+      // skeleton's tip lies, 0.00 deg, offline 2026-11-22)
+      bool ballAxis = tb >= 0 && tn < 0 && (from == "LeftToeBase" || from == "RightToeBase");
+      if (tb >= 0 && (tn >= 0 || ballAxis))
       {
-        aheadT = Sub(modelP(tn), modelP(tb));
+        aheadT = tn >= 0 ? Sub(modelP(tn), modelP(tb)) : Rot(modelQ(tb), V{ 1, 0, 0 });
         aheadT.y = 0.0;
         if (!(Len(aheadT) > 1e-6))
           aheadT = { 0, 0, 1 };
@@ -2610,6 +2656,33 @@ bool pose_clips::FitTo(Clip const& clip, char const* asset, int bones, char cons
     fit.Report += "; no knuckles in one rig: the arms' roll is set by the character's front";
   if (!missing.empty())
     fit.Report += "; not in this skeleton: " + missing;
+  // (2026-11-22) The pose taken's bone lengths against that rest's: while the clip plays, the bones it turns (but the
+  // Hips), the ones between them and the twist bones get the rest's lengths (the Pose window's MakeClipPose), so a body
+  // of other proportions is reshaped by this much; it also shows whether the rest picked is the body's
+  if (liveLocal)
+  {
+    double most = 0.0;
+    int mostBone = -1;
+    for (int i = 0; i < bones; ++i)
+    {
+      if (i == fit.TargetHips || !(fit.Use[i] == UseClip || fit.Use[i] == UseRest || fit.Use[i] == UseTwist))
+        continue;
+      for (int k = 0; k < 3; ++k)
+      {
+        double d = fabs((double)liveLocal[(size_t)i * 8 + k] - (double)rest.LocalT[i][k]);
+        if (std::isfinite(d) && d > most)
+        {
+          most = d;
+          mostBone = i;
+        }
+      }
+    }
+    char lengths[200];
+    _snprintf_s(lengths, sizeof(lengths), _TRUNCATE, "; the pose taken's bone lengths within %.1f mm of that rest's%s%s%s",
+      most * 1000.0, mostBone >= 0 ? " (most off: " : "", mostBone >= 0 && names[mostBone] ? names[mostBone] : "",
+      mostBone >= 0 ? ")" : "");
+    fit.Report += lengths;
+  }
   fit.Ok = true;
   return true;
 }

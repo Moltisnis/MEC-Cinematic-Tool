@@ -268,6 +268,78 @@ namespace voice_face
     return rig.Ok;
   }
 
+  bool FindHeadRig(int bones, char const* const* names, short const* parents, float const* locals,
+    float const* restHeadModelQ, LifeRig& rig)
+  {
+    rig = LifeRig();
+    float restQ[4];
+    if (bones <= 0 || !names || !parents || !locals || !LifeTurnOf(restHeadModelQ, restQ))
+      return false;
+    // (a skeleton with a Face bone has FindLifeRig's rig: never quietly the head alone)
+    if (LifeFind(bones, names, "Face") >= 0)
+      return false;
+    int head = LifeFind(bones, names, "Head");
+    if (head < 0 || parents[head] < 0 || parents[head] >= bones)
+      return false;
+    int headEnd = LifeChild(bones, names, parents, "HeadEnd", head);
+    if (headEnd < 0)
+      return false;
+    auto place = [&](int bone) { return locals + (size_t)bone * FloatsPerBone; };
+    for (int bone : { head, headEnd })
+      for (int k = 0; k < FloatsPerBone; ++k)
+        if (!std::isfinite(place(bone)[k]))
+          return false;
+    // Up: HeadEnd's place, given in the Head bone's own frame (15 cm along its X on the game's skeletons)
+    float const* end = place(headEnd);
+    float length = sqrtf(LifeDot(end, end));
+    if (!(length > HeadEndNear) || !(length < HeadEndFar))
+      return false;
+    for (int k = 0; k < 3; ++k)
+      rig.Up[k] = end[k] / length;
+    // Right: the character's right at rest (the model's -X: +X is its left) in the Head's own frame, square to Up
+    const float modelRight[3] = { -1.f, 0.f, 0.f };
+    float back[4] = { -restQ[0], -restQ[1], -restQ[2], restQ[3] };
+    float right[3];
+    LifeRot(back, modelRight, right);
+    float along = LifeDot(right, rig.Up);
+    if (!(fabsf(along) < 0.5f))
+      return false;
+    for (int k = 0; k < 3; ++k)
+      rig.Right[k] = right[k] - along * rig.Up[k];
+    if (!LifeNormalise(rig.Right))
+      return false;
+    // Forward: square to both (up x right is the front, as in FindLifeRig)
+    LifeCross(rig.Up, rig.Right, rig.Forward);
+    if (!LifeNormalise(rig.Forward))
+      return false;
+    // The signs, by what a small turn does (as FindLifeRig's)
+    float moved[3];
+    LifeCross(rig.Right, rig.Forward, moved);
+    rig.NodSign = LifeDot(moved, rig.Up) < 0.f ? 1.f : -1.f;
+    LifeCross(rig.Up, rig.Forward, moved);
+    rig.TurnSign = LifeDot(moved, rig.Right) > 0.f ? 1.f : -1.f;
+    LifeCross(rig.Forward, rig.Up, moved);
+    rig.TiltSign = LifeDot(moved, rig.Right) > 0.f ? 1.f : -1.f;
+    // The head, and Neck1 above it for its share (as FindLifeRig's)
+    rig.HeadBone = head;
+    rig.Head = true;
+    if (names[parents[head]] && !strcmp(names[parents[head]], "Neck1"))
+    {
+      float const* q = place(parents[head]) + 4;
+      float neckLength = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+      if (std::isfinite(neckLength) && neckLength > 0.5f && neckLength < 2.f)
+      {
+        rig.Neck1 = parents[head];
+        for (int k = 0; k < 4; ++k)
+          rig.Neck1Q[k] = q[k] / neckLength;
+      }
+    }
+    rig.HeadOnly = true;
+    memcpy(rig.HeadRestQ, restQ, sizeof(restQ));
+    rig.Ok = true;
+    return true;
+  }
+
   float LidFollowCut(float follow, float way)
   {
     // (an eye with no way left is shut, by the pose or the feeling: its lid doesn't follow, up or down)
@@ -388,15 +460,16 @@ namespace voice_face
       }
     }
 
-    // The head: nod, turn and tilt as one turn about one axis (they are small), given in the Face bone's frame and
-    // carried into the Head's parent's frame, where the layer's turn is laid on; a share of it on Neck1, in ITS
-    // parent's frame
+    // The head: nod, turn and tilt as one turn about one axis (they are small), given in the Face bone's frame (the
+    // Head's own on a HeadOnly rig) and carried into the Head's parent's frame, where the layer's turn is laid on; a
+    // share of it on Neck1, in ITS parent's frame
     float amount = LifeAmount(amounts.Head);
     float nod = LifeAngle(shape.Nod) * amount, turn = LifeAngle(shape.Turn) * amount, tilt = LifeAngle(shape.Tilt) * amount;
     // [CHECK 3] The rotations handed in are made unit length here; with one that is no rotation the head is left
     // alone (before: a quaternion of another length gave a turn about a bent axis)
     float headQ[4], faceQ[4];
-    if (rig.Head && (parts & LifePartHead) && LifeTurnOf(headLocalQ, headQ) && LifeTurnOf(faceLocalQ, faceQ) &&
+    if (rig.Head && (parts & LifePartHead) && LifeTurnOf(headLocalQ, headQ) &&
+        LifeTurnOf(rig.HeadOnly ? identity : faceLocalQ, faceQ) &&
         (nod != 0.f || turn != 0.f || tilt != 0.f))
     {
       float axis[3];

@@ -88,7 +88,9 @@ namespace
   // Checks in a row that find a light's render light gone before it's made
   // again (one could read the game's lists while they change)
   const int HandleMissesToRemake = 2;
-  // A light still "queued" (+ 0xA2) this long after it was sent: the game's
+  // A send's look that finds its render light not its own is taken only when one this long after says so too
+  const ULONGLONG HandleNoConfirmMs = HandleCheckMs;
+  // A light still "queued" (+ 0xA2) this long after the send that queued it: the game's
   // queue was full and dropped it (0x1437623E0 sets + 0x18 and returns, the
   // byte UpdateLight set stays), so UpdateLight would never take it again
   const ULONGLONG QueuedStuckMs = 5000;
@@ -210,6 +212,8 @@ namespace
   const float MinRadius = 0.05f, MaxRadius = 1000.f;
   // How fresh the cursor's being on a dot has to be for HoldsCtrl
   const ULONGLONG CursorOnDotMs = 150;
+  // How long HoldsCtrl goes on after a Ctrl held on a dot
+  const ULONGLONG CtrlLetGoMs = 300;
   const float MaxIntensity = 100000000.f;
 
   template <typename T>
@@ -253,6 +257,65 @@ namespace
     {
       return -1;
     }
+  }
+
+  // Whether the render light for handle holds had's values: 1 yes, 2 under another index, 0 no, -1 not read
+  int HandleHolds(WORD handle, float const (*had)[4], int count, int shape, float* held)
+  {
+    __try
+    {
+      __int64 lights = *(__int64 const*)((__int64)g_gameHandle + RenderLightsRva);
+      if (lights < 0x10000)
+        return -1;
+      BYTE const* begin = *(BYTE const* const*)(lights + 0x48);
+      BYTE const* end = *(BYTE const* const*)(lights + 0x50);
+      if (!begin || end < begin)
+        return -1;
+      if ((__int64)handle >= (end - begin) / RenderLightSize)
+        return 0;
+      BYTE const* entry = begin + (__int64)handle * RenderLightSize;
+      if (*(int const*)(entry + 0x90) != shape)
+        return 0;
+      bool indexOwn = *(WORD const*)(entry + 0xB4) == handle;
+      float const* at = (float const*)(entry + 0x30);
+      float const value[4] = { at[0], at[1], at[2], *(float const*)(entry + 0x70) };
+      for (int c = 0; c < 4; ++c)
+      {
+        bool found = false;
+        for (int i = 0; i < count && !found; ++i)
+          found = had[i][c] == value[c];
+        if (!found)
+          return 0;
+      }
+      WORD const* freeBegin = *(WORD const* const*)(lights + 0x68);
+      WORD const* freeEnd = *(WORD const* const*)(lights + 0x70);
+      if (freeBegin && freeEnd >= freeBegin && freeEnd - freeBegin <= 0x10000)
+        for (WORD const* f = freeBegin; f < freeEnd; ++f)
+          if (*f == handle)
+            return 0;
+      memcpy(held, value, sizeof(value));
+      return indexOwn ? 1 : 2;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return -1;
+    }
+  }
+
+  // A light's place and radius now kept among the ones its render light may hold (the same as the last: not again)
+  void NoteHad(LightManager::HandleCheck& check, BYTE* pEntity)
+  {
+    const int size = (int)(sizeof(check.Had) / sizeof(check.Had[0]));
+    float const* place = &At<float>(pEntity, EntityTransformOffset + 0x30);
+    float const value[4] = { place[0], place[1], place[2], At<float>(At<BYTE*>(pEntity, 0x28), AttenuationRadiusOffset) };
+    if (check.HadNext < 0 || check.HadNext >= size)
+      check.HadNext = 0;
+    if (check.HadCount > 0 && memcmp(check.Had[(check.HadNext + size - 1) % size], value, sizeof(value)) == 0)
+      return;
+    memcpy(check.Had[check.HadNext], value, sizeof(value));
+    check.HadNext = (check.HadNext + 1) % size;
+    if (check.HadCount < size)
+      ++check.HadCount;
   }
 
   // The game's light update, false if it faulted (a light whose level is gone)
@@ -889,6 +952,8 @@ LightManager::Light* LightManager::FindLight(int id)
 
 void LightManager::QueueEntity(BYTE* pEntity)
 {
+  if (HandleCheck* pCheck = CheckOf(pEntity))
+    NoteHad(*pCheck, pEntity);
   for (BYTE* p : m_PendingUpdates)
     if (p == pEntity) return;
   m_PendingUpdates.push_back(pEntity);
@@ -979,17 +1044,96 @@ bool LightManager::SetFixedLightIntensity(int id, float intensity)
   return false;
 }
 
+bool LightManager::SetFixedLight(int id, FixedLightSettings const& settings)
+{
+  if (!m_Supported)
+    return false;
+  auto within = [](float v, float lo, float hi, float fallback)
+    { return !std::isfinite(v) ? fallback : (v < lo ? lo : (v > hi ? hi : v)); };
+  std::lock_guard<std::mutex> lock(m_Mutex);
+  for (FixedLight& fixed : m_FixedLights)
+  {
+    if (fixed.Id != id || fixed.Removed)
+      continue;
+    BYTE* d = fixed.pData;
+    BYTE* e = fixed.pEntity;
+    bool changed = false;
+    auto put = [&](BYTE* at, void const* value, size_t size)
+    {
+      if (memcmp(at, value, size) != 0)
+      {
+        memcpy(at, value, size);
+        changed = true;
+      }
+    };
+    float rows[16];
+    for (int i = 0; i < 16; ++i)
+      rows[i] = within(settings.Rows[i], -1e6f, 1e6f, i % 5 == 0 ? 1.f : 0.f);
+    put(e + EntityTransformOffset, rows, sizeof(rows));
+    put(d + 0x20, rows, sizeof(rows));
+    // (the colour kept as the menu keeps it: its temperature in the light's own LightColorMode and Temperature)
+    float color[3];
+    int mode = settings.TemperatureK > 0 ? 1 : 0;
+    if (mode == 1)
+    {
+      int kelvin = settings.TemperatureK < MinTemperature ? MinTemperature :
+        (settings.TemperatureK > MaxTemperature ? MaxTemperature : settings.TemperatureK);
+      put(d + TemperatureOffset, &kelvin, sizeof(kelvin));
+      TemperatureColor(kelvin, color);
+    }
+    else
+    {
+      for (int i = 0; i < 3; ++i)
+        color[i] = within(settings.Color[i], 0.f, 100.f, 1.f);
+      // Never fully black, as the menu keeps it (the game drops a light whose colour times intensity is tiny)
+      if (color[0] <= 0.f && color[1] <= 0.f && color[2] <= 0.f)
+        color[0] = color[1] = color[2] = 0.0001f;
+    }
+    put(d + LightColorModeOffset, &mode, sizeof(mode));
+    put(d + ColorOffset, color, sizeof(color));
+    float intensity = within(settings.Intensity, 0.f, MaxIntensity, 0.f);
+    put(d + IntensityOffset, &intensity, sizeof(intensity));
+    float radius = within(settings.AttenuationRadius, MinRadius, MaxRadius, MinRadius);
+    put(d + AttenuationRadiusOffset, &radius, sizeof(radius));
+    float size = within(settings.Size, 0.f, 10.f, 0.f);
+    put(d + SizeOffset, &size, sizeof(size));
+    if (fixed.Type == Spot)
+    {
+      float outer = within(settings.OuterAngle, 1.f, 179.f, 80.f);
+      float inner = within(settings.InnerAngle, 0.f, outer, outer);
+      put(d + OuterAngleOffset, &outer, sizeof(outer));
+      put(d + InnerAngleOffset, &inner, sizeof(inner));
+    }
+    float shadow = within(settings.ShadowDimmer, 0.f, 100.f, 1.f);
+    put(d + ShadowDimmerOffset, &shadow, sizeof(shadow));
+    BYTE flags[3] = { (BYTE)(settings.CastShadows ? 1 : 0), (BYTE)(settings.EmissiveShape ? 1 : 0),
+      (BYTE)(settings.On ? 1 : 0) };
+    put(d + CastShadowsOffset, &flags[0], 1);
+    put(d + EmissiveShapeOffset, &flags[1], 1);
+    put(e + EntityEnabledOffset, &flags[2], 1);
+    if (changed)
+      QueueEntity(e);
+    return true;
+  }
+  return false;
+}
+
+void LightManager::ColorOfTemperature(int kelvin, float color[3])
+{
+  TemperatureColor(kelvin < MinTemperature ? MinTemperature : (kelvin > MaxTemperature ? MaxTemperature : kelvin), color);
+}
+
 void LightManager::CheckHandle(BYTE* pEntity, BYTE* pData, HandleCheck& check, char const* name, ULONGLONG now)
 {
-  // Still "queued" long after it was sent: the game's full queue dropped it
+  // Still "queued" long after the send that queued it: the game's full queue dropped it
   // (see QueuedStuckMs). The byte is let go and it's sent again.
-  if (At<BYTE>(pEntity, EntityQueuedOffset) && now - check.ChangedAt >= QueuedStuckMs)
+  if (At<BYTE>(pEntity, EntityQueuedOffset) && now - check.QueuedAt >= QueuedStuckMs)
   {
     At<BYTE>(pEntity, EntityQueuedOffset) = 0;
     check.Misses = 0;
     QueueEntity(pEntity);
-    util::log::Write("Lights: %s was still waiting in the game's light queue after %llu s (dropped from it), "
-      "it's sent again", name, (now - check.ChangedAt) / 1000);
+    util::log::Write("Lights: %s was still waiting in the game's light queue after %llu s (it may have been dropped from it), "
+      "it's sent again", name, (now - check.QueuedAt) / 1000);
     return;
   }
   // Only a light the game has (a handle), has taken its last change (not in
@@ -1136,28 +1280,69 @@ void LightManager::OnGameUpdate()
   m_HasPending = false;
   if (m_PendingUpdates.empty()) return;
 
+  std::vector<BYTE*> waiting;   // sends waiting for a second look at their handle
   for (BYTE* pEntity : m_PendingUpdates)
   {
     HandleCheck* pCheck = CheckOf(pEntity);
     float* place = &At<float>(pEntity, EntityTransformOffset + 0x30);
     float radius = At<float>(At<BYTE*>(pEntity, 0x28), AttenuationRadiusOffset);
-    // Still "queued" long after its last send: dropped by the game's full
+    // Still "queued" long after the send that queued it: dropped by the game's full
     // queue (see QueuedStuckMs), so UpdateLight below would do nothing
-    if (At<BYTE>(pEntity, EntityQueuedOffset) && pCheck && now - pCheck->ChangedAt >= QueuedStuckMs)
+    if (At<BYTE>(pEntity, EntityQueuedOffset) && pCheck && now - pCheck->QueuedAt >= QueuedStuckMs)
     {
       At<BYTE>(pEntity, EntityQueuedOffset) = 0;
-      util::log::Write("Lights: a light was still waiting in the game's light queue after %llu s (dropped from it), "
-        "it's sent again", (now - pCheck->ChangedAt) / 1000);
+      util::log::Write("Lights: a light was still waiting in the game's light queue after %llu s (it may have been dropped from it), "
+        "it's sent again", (now - pCheck->QueuedAt) / 1000);
     }
-    // A light going off (Remove, its On box) only goes through a handle
-    // that's still its own, or the game would take another light off (after
-    // a full rebuild of its lights). Looked at twice, it's taken as gone only
-    // if both say so; the place and radius it was last sent with count too.
+    // A send goes only through a handle still its own (a rebuild can give it to another light); a no waits for a second
     WORD handle = At<WORD>(pEntity, EntityHandleOffset);
-    if (!At<BYTE>(pEntity, EntityEnabledOffset) && handle != NoHandle && !At<BYTE>(pEntity, EntityQueuedOffset))
+    bool on = At<BYTE>(pEntity, EntityEnabledOffset) != 0;
+    if (handle != NoHandle && !At<BYTE>(pEntity, EntityQueuedOffset) && pCheck)
     {
-      auto ours = [&]() { return HandleIsOurs(handle, place, radius, pCheck ? pCheck->SentPlace : nullptr,
-        pCheck ? pCheck->SentRadius : 0.f, At<int>(pEntity, EntityShapeOffset)); };
+      float had[19][4] = { { place[0], place[1], place[2], radius } };
+      int count = 1;
+      if (pCheck->ChangedAt != 0)
+      {
+        memcpy(had[count], pCheck->SentPlace, sizeof(pCheck->SentPlace));
+        had[count++][3] = pCheck->SentRadius;
+      }
+      if (pCheck->HeldSeen && pCheck->HeldHandle == handle)
+        memcpy(had[count++], pCheck->Held, sizeof(had[0]));
+      for (int i = 0; i < pCheck->HadCount && i < 16; ++i)
+        memcpy(had[count++], pCheck->Had[i], sizeof(had[0]));
+      float held[4];
+      int holds = HandleHolds(handle, had, count, At<int>(pEntity, EntityShapeOffset), held);
+      if (holds != 0)
+      {
+        pCheck->NoAt = 0;
+        if (holds >= 1)
+        {
+          memcpy(pCheck->Held, held, sizeof(held));
+          pCheck->HeldHandle = handle;
+          pCheck->HeldSeen = true;
+        }
+      }
+      else if (pCheck->NoAt == 0 || now - pCheck->NoAt < HandleNoConfirmMs)
+      {
+        if (pCheck->NoAt == 0)
+          pCheck->NoAt = now;
+        waiting.push_back(pEntity);
+        continue;
+      }
+      else
+      {
+        At<WORD>(pEntity, EntityHandleOffset) = NoHandle;
+        if (on)
+          util::log::Write("Lights: a light's render light %u had become another light's, it's made anew", handle);
+        else
+          util::log::Write("Lights: a light going off was already gone from the game's lights (render light %u)",
+            handle);
+      }
+    }
+    // (not one of the lists' lights: as installed)
+    else if (!on && handle != NoHandle && !At<BYTE>(pEntity, EntityQueuedOffset))
+    {
+      auto ours = [&]() { return HandleIsOurs(handle, place, radius, nullptr, 0.f, At<int>(pEntity, EntityShapeOffset)); };
       if (ours() == 0 && ours() == 0)
       {
         At<WORD>(pEntity, EntityHandleOffset) = NoHandle;
@@ -1182,8 +1367,11 @@ void LightManager::OnGameUpdate()
     }
     if (pCheck)
     {
+      if (!At<BYTE>(pEntity, EntityQueuedOffset))
+        pCheck->QueuedAt = now;
       pCheck->ChangedAt = now;
       pCheck->Misses = 0;
+      pCheck->NoAt = 0;
       memcpy(pCheck->SentPlace, place, sizeof(pCheck->SentPlace));
       pCheck->SentRadius = radius;
     }
@@ -1196,19 +1384,28 @@ void LightManager::OnGameUpdate()
           light.Removed = true;
     }
   }
-  m_PendingUpdates.clear();
+  m_PendingUpdates.swap(waiting);
+  if (!m_PendingUpdates.empty())
+    m_HasPending = true;
+  auto stillWaiting = [this](BYTE* pEntity)
+  {
+    for (BYTE* p : m_PendingUpdates)
+      if (p == pEntity)
+        return true;
+    return false;
+  };
 
   // Removed lights stay allocated but leave the lists once their off is sent
   for (size_t i = 0; i < m_FixedLights.size();)
   {
-    if (m_FixedLights[i].Removed)
+    if (m_FixedLights[i].Removed && !stillWaiting(m_FixedLights[i].pEntity))
       m_FixedLights.erase(m_FixedLights.begin() + i);
     else
       ++i;
   }
   for (int i = 0; i < (int)m_Lights.size();)
   {
-    if (m_Lights[i].Removed)
+    if (m_Lights[i].Removed && !stillWaiting(m_Lights[i].pEntity))
     {
       if (m_Lights[i].Id == m_DragId)
         m_DragId = 0;
@@ -1243,8 +1440,10 @@ void LightManager::EndDrag()
 
 bool LightManager::HoldsCtrl()
 {
-  ULONGLONG at = m_CursorOnDotAt.load();
-  return at && GetTickCount64() - at < CursorOnDotMs && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+  // (let go: while Move down eases out)
+  bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+  ULONGLONG at = down ? m_CursorOnDotAt.load() : m_CtrlOnDotAt.load();
+  return at && GetTickCount64() - at < (down ? CursorOnDotMs : CtrlLetGoMs);
 }
 
 bool LightManager::TakeOpenRequest()
@@ -1406,6 +1605,8 @@ void LightManager::DrawOverlay()
   bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
   if (hover >= 0)
     m_CursorOnDotAt = GetTickCount64();
+  if (hover >= 0 && ctrl)
+    m_CtrlOnDotAt = GetTickCount64();
   if (hover >= 0 && io.MouseWheel != 0.f)
   {
     Light& light = m_Lights[hover];
@@ -1905,8 +2106,15 @@ void LightManager::DrawLightSettings(Light& light)
     "is about 800 lumens (lm). In daylight it takes tens of thousands of lumens for a light to show.");
   float intensity = At<float>(d, IntensityOffset);
   float candela = (unit == 1 ? intensity * area : intensity * perLumen) * At<float>(d, DimmerOffset);
-  // How far it gets (the game's AttenuationRadius); the picked light shows it on the picture
-  changed |= ImGui::DragFloat("Light radius", &At<float>(d, AttenuationRadiusOffset), 0.05f, 0.05f, 1000.f, "%.1f m");
+  // How far it gets (the game's AttenuationRadius); the picked light shows it on the picture. Kept in range before
+  // it's written (the game can read it at any time)
+  float radiusTyped = At<float>(d, AttenuationRadiusOffset);
+  if (ImGui::DragFloat("Light radius", &radiusTyped, 0.05f, 0.05f, 1000.f, "%.1f m"))
+  {
+    At<float>(d, AttenuationRadiusOffset) =
+      !(radiusTyped >= 0.05f) ? 0.05f : (radiusTyped > 1000.f ? 1000.f : radiusTyped);
+    changed = true;
+  }
 
   if (light.Type == Spot)
   {

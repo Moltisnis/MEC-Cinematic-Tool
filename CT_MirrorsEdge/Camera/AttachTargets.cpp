@@ -733,11 +733,13 @@ namespace
     }
   }
 
-  void ScanAll(Collector& collector)
+  // kind: the classes of that kind only (null: all)
+  void ScanAll(Collector& collector, const char* kind = nullptr)
   {
     for (int i = 0; i < g_ClassCount; ++i)
-      for (int list = 0; list < 4; ++list)
-        ScanInstanceList(g_Classes[i].ClassInfo + ClassInstanceListsOffset + list * 0x10, i, collector);
+      if (!kind || strcmp(g_Classes[i].Kind, kind) == 0)
+        for (int list = 0; list < 4; ++list)
+          ScanInstanceList(g_Classes[i].ClassInfo + ClassInstanceListsOffset + list * 0x10, i, collector);
   }
 
   double Seconds()
@@ -937,6 +939,13 @@ namespace attach
   {
     Collector collector = { &view, &scan, radius > 1.f ? radius : 1.f, out, max, 0 };
     ScanAll(collector);
+    return collector.OutCount;
+  }
+
+  int ScanCharacters(View const& view, float radius, Target* out, int max, Scan& scan)
+  {
+    Collector collector = { &view, &scan, radius > 1.f ? radius : 1.f, out, max, 0 };
+    ScanAll(collector, "character");
     return collector.OutCount;
   }
 

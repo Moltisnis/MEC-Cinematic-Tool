@@ -35,6 +35,11 @@ namespace faith_outfit
   void Init();
   // False if the code wasn't what the tools know (nothing is hooked then)
   bool IsAvailable();
+  // The Pose window's look kinds (2026-11-29, NotOffered_Decompile_2026-11-29 design A): the game's own Apply sent to
+  // another of the game's ServerCustomizeCharacterEntity (one pose_spawn noted, see hCustomizeCtor), as the menu's
+  // outfits are (SendApply: the handler past the hook). Server update thread only (pose_spawn::ServerUpdate, from
+  // hServerUpdate). False: not available, not a ServerCustomizeCharacterEntity now, or it faulted.
+  bool SendApplyTo(__int64 entity);
 
   // From the menu: the next server update dresses her (and again after each
   // time the game dresses her itself: a respawn, a level load, a mission)

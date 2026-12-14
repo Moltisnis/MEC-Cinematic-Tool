@@ -6,7 +6,14 @@
 #include "../Visuals/SnowBodies.h"
 #include "../Camera/ReplayGameDraws.h"
 #include "../Camera/PoseEditor.h"
+#include "../Camera/ReplayBundles.h"
+#include "../Camera/ReplayAssetLog.h"   // (the Pose window's mission world: the fence and stream send declared there)
+#include "../Camera/PoseZones.h"     // (the character sets paused with the zone foci: StreamingPaused)
+#include "PlaceHold.h"                // (the Pose window's taken ones held in place: let go when destroyed)
+#include "../Camera/PoseLone.h"   // (the Pose window's lone-bundle route: its donor put back, its fence)
+#include "../Camera/PoseSpawn.h"  // (the Pose window's plain spawns' rules, its counts, its quit)
 #include "Perf.h"
+#include "PlaythroughLog.h"
 
 #include <MinHook.h>
 #include <algorithm>
@@ -1572,6 +1579,133 @@ namespace
 {
   std::atomic<bool> g_HoldAIDespawn{ false };
   std::atomic<int> g_AIDespawnsHeld{ 0 };
+
+  // The Pose window's spawned characters (2026-11-22: AskStandInFor's StandInOwner_Pose): kept from both auto-despawn
+  // checks by who they are, whatever the replay holds (and only from them: not from the game's other ways out, such as
+  // a level unloading), and from the AI pool's picker (hPoolPicker). Lock-free reads: the checks run on the game's AI
+  // threads. Set by the server's update when one is made, cleared when it goes (ReplayServerUpdate, DropStandIn).
+  // ---- The kept set: an open-addressing table, a slot 0 empty, 1 let go, else the character. Written under
+  // g_PoseKeptWrite (a leaf: no other tools lock and no game call under it); at half full (the let-go ones counted) a new
+  // table is put in place, the old ones left for a reader still in them
+  struct PoseKeptTable
+  {
+    unsigned Slots;                  // a power of two
+    unsigned Live, Used;             // kept; kept and let go (the writer's)
+    std::atomic<__int64>* Slot;
+    PoseKeptTable* Older;
+  };
+  const unsigned PoseKeptSlots = 64;
+  SRWLOCK g_PoseKeptWrite = SRWLOCK_INIT;
+  std::atomic<PoseKeptTable*> g_PoseKeptTable{ nullptr };
+  std::atomic<int> g_PoseKeptCount{ 0 };
+  std::atomic<int> g_PoseDespawnsHeld{ 0 };
+
+  unsigned PoseKeptHash(__int64 character)
+  {
+    return (unsigned)(((unsigned __int64)character >> 4) * 0x9E3779B97F4A7C15ull >> 32);
+  }
+
+  // Its slot in that table, null when it isn't there
+  std::atomic<__int64>* PoseKeptSlot(PoseKeptTable* table, __int64 character)
+  {
+    if (!table || character < 0x10000)
+      return nullptr;
+    unsigned at = PoseKeptHash(character);
+    for (unsigned k = 0; k < table->Slots; ++k, ++at)
+    {
+      std::atomic<__int64>& slot = table->Slot[at & (table->Slots - 1)];
+      __int64 value = slot.load(std::memory_order_acquire);
+      if (value == character)
+        return &slot;
+      if (!value)
+        return nullptr;
+    }
+    return nullptr;
+  }
+
+  bool PoseKept(__int64 character)
+  {
+    return PoseKeptSlot(g_PoseKeptTable.load(std::memory_order_acquire), character) != nullptr;
+  }
+
+  // Under g_PoseKeptWrite: into that table's first empty or let-go slot (it has one)
+  void PutPoseKept(PoseKeptTable* table, __int64 character)
+  {
+    unsigned at = PoseKeptHash(character);
+    for (;; ++at)
+    {
+      std::atomic<__int64>& slot = table->Slot[at & (table->Slots - 1)];
+      __int64 value = slot.load(std::memory_order_relaxed);
+      if (value > 1)
+        continue;
+      table->Used += value == 0;
+      ++table->Live;
+      slot.store(character, std::memory_order_release);
+      return;
+    }
+  }
+
+  // False when out of memory
+  bool KeepPose(__int64 character)
+  {
+    if (character < 0x10000)
+      return false;
+    AcquireSRWLockExclusive(&g_PoseKeptWrite);
+    PoseKeptTable* table = g_PoseKeptTable.load(std::memory_order_relaxed);
+    bool kept = PoseKeptSlot(table, character) != nullptr;
+    if (!kept && (!table || (table->Used + 1) * 2 > table->Slots))
+    {
+      // (twice the size, or the same when the let-go ones filled it)
+      unsigned slots = !table ? PoseKeptSlots : table->Live * 4 < table->Slots ? table->Slots : table->Slots * 2;
+      PoseKeptTable* grown = new (std::nothrow) PoseKeptTable{};
+      std::atomic<__int64>* slot = grown ? new (std::nothrow) std::atomic<__int64>[slots] : nullptr;
+      if (slot)
+      {
+        for (unsigned i = 0; i < slots; ++i)
+          slot[i].store(0, std::memory_order_relaxed);
+        grown->Slots = slots;
+        grown->Slot = slot;
+        grown->Older = table;
+        for (unsigned i = 0; table && i < table->Slots; ++i)
+        {
+          __int64 value = table->Slot[i].load(std::memory_order_relaxed);
+          if (value > 1)
+            PutPoseKept(grown, value);
+        }
+        g_PoseKeptTable.store(grown, std::memory_order_release);
+      }
+      else
+        delete grown;
+      table = slot ? grown : nullptr;
+    }
+    if (!kept && table)
+    {
+      PutPoseKept(table, character);
+      g_PoseKeptCount.fetch_add(1, std::memory_order_acq_rel);
+      kept = true;
+    }
+    ReleaseSRWLockExclusive(&g_PoseKeptWrite);
+    return kept;
+  }
+
+  // Whether it was kept (looked for without the lock first)
+  bool UnkeepPose(__int64 character)
+  {
+    if (g_PoseKeptCount.load(std::memory_order_acquire) <= 0 || !PoseKept(character))
+      return false;
+    AcquireSRWLockExclusive(&g_PoseKeptWrite);
+    PoseKeptTable* table = g_PoseKeptTable.load(std::memory_order_relaxed);
+    std::atomic<__int64>* slot = PoseKeptSlot(table, character);
+    if (slot)
+    {
+      slot->store(1, std::memory_order_release);
+      --table->Live;
+      g_PoseKeptCount.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    ReleaseSRWLockExclusive(&g_PoseKeptWrite);
+    return slot != nullptr;
+  }
+  // ---- (the kept set's end)
 }
 
 void LogContainerCounts();   // diagnostic (temporary), see hContainerDestroyAll
@@ -1584,12 +1718,18 @@ static void SoundLevelChanged(char const* why);      // see g_SoundGen
 // level whenever the replay held people, between recording and playing too
 // with "Keep them in the level until it plays"). See HoldsAIDespawn.
 static bool HoldsAIDespawn(__int64 pManager);
+static __int64 AIManagerCharacter(__int64 manager);   // (below, with HoldsAIDespawn)
 
 __int64 __fastcall hAIAutoDespawnPam(__int64 pManager)
 {
   if (g_HoldAIDespawn.load(std::memory_order_relaxed) && HoldsAIDespawn(pManager))
   {
     g_AIDespawnsHeld.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  if (g_PoseKeptCount.load(std::memory_order_relaxed) > 0 && PoseKept(AIManagerCharacter(pManager)))
+  {
+    g_PoseDespawnsHeld.fetch_add(1, std::memory_order_relaxed);
     return 0;
   }
   return oAIAutoDespawnPam(pManager);
@@ -1600,6 +1740,11 @@ __int64 __fastcall hAIAutoDespawnBase(__int64 pManager)
   if (g_HoldAIDespawn.load(std::memory_order_relaxed) && HoldsAIDespawn(pManager))
   {
     g_AIDespawnsHeld.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  if (g_PoseKeptCount.load(std::memory_order_relaxed) > 0 && PoseKept(AIManagerCharacter(pManager)))
+  {
+    g_PoseDespawnsHeld.fetch_add(1, std::memory_order_relaxed);
     return 0;
   }
   return oAIAutoDespawnBase(pManager);
@@ -1617,6 +1762,246 @@ static bool IsAIAutoDespawnCode(BYTE const* pBase)
     *(__int64 const*)(pBase + 0x1A5E5F0 + 26 * 8) == (__int64)pBase + AIAutoDespawnBaseRva;
 }
 
+// ---- The AI pool's picker (0x143932C10(manager, brain, rule)): whether a pool at its max may take that brain's AI out to
+// make room, asked by 0x14392D3F0 for the pool's gate (0x14392D7AC, a spawn waiting for room) and its trim once a second
+// (0x14392D568). The brain's + 0xD0 is its server character (0x143932C47). The Pose window's are never picked: the
+// pool takes another of its own, or none [read in image]
+typedef bool(__fastcall* tPoolPicker)(__int64, __int64, __int64);
+tPoolPicker oPoolPicker = nullptr;
+const __int64 PoolPickerRva = 0x3932C10, PoolPickReturnRva = 0x392D45C, PoolGateReturnRva = 0x392D7B1,
+  PoolTrimReturnRva = 0x392D56D;
+std::atomic<unsigned> g_PoolPicksHeld[3];   // the gate's, the trim's, another's (static storage: 0)
+
+// Who asked, by the stack at the picker's entry: 0x14392D3F0's frame is 6 entries (its 0x20 bytes, r14, its return)
+static int PoolPickFrom(__int64 const* stack)
+{
+  __int64 base = (__int64)g_gameHandle;
+  __try
+  {
+    if (stack[0] == base + PoolPickReturnRva)
+      return stack[6] == base + PoolGateReturnRva ? 0 : stack[6] == base + PoolTrimReturnRva ? 1 : 2;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+  return 2;
+}
+
+static __int64 BrainCharacter(__int64 brain)
+{
+  __try
+  {
+    return *(__int64 const*)(brain + 0xD0);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return 0;
+  }
+}
+
+bool __fastcall hPoolPicker(__int64 manager, __int64 brain, __int64 rule)
+{
+  if (g_PoseKeptCount.load(std::memory_order_relaxed) > 0 && PoseKept(BrainCharacter(brain)))
+  {
+    g_PoolPicksHeld[PoolPickFrom((__int64 const*)_AddressOfReturnAddress())].fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  return oPoolPicker(manager, brain, rule);
+}
+
+static bool IsPoolPickerCode(BYTE const* pBase)
+{
+  static const BYTE entry[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x8A, 0x00, 0x01, 0x00,
+    0x00, 0x4C, 0x89, 0xC7, 0x48, 0x89, 0xD3, 0x48, 0x85, 0xC9, 0x74, 0x1B, 0x48, 0x8B, 0x01, 0xFF, 0x90, 0xD0, 0x00, 0x00, 0x00 };
+  static const BYTE character[] = { 0x48, 0x8B, 0x83, 0xD0, 0x00, 0x00, 0x00 };
+  static const BYTE call[] = { 0x49, 0x89, 0xE8, 0x48, 0x89, 0xFA, 0x4C, 0x89, 0xF1, 0xE8, 0xB4, 0x57, 0x00, 0x00 };
+  static const BYTE frame[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48,
+    0x89, 0x7C, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20 };
+  static const BYTE trim[] = { 0xE8, 0x83, 0xFE, 0xFF, 0xFF }, gate[] = { 0xE8, 0x3F, 0xFC, 0xFF, 0xFF };
+  return !memcmp(pBase + PoolPickerRva, entry, sizeof(entry)) && !memcmp(pBase + 0x3932C47, character, sizeof(character)) &&
+    !memcmp(pBase + 0x392D44E, call, sizeof(call)) && !memcmp(pBase + 0x392D3F0, frame, sizeof(frame)) &&
+    !memcmp(pBase + 0x392D568, trim, sizeof(trim)) && !memcmp(pBase + 0x392D7AC, gate, sizeof(gate));
+}
+// ---- (the AI pool's picker's end)
+
+// ---- The AI players' cap [read in image]. A spawner's spawn (its vtable's slot 40, 0x143387960; 7 arguments: the 7th is
+// read at 0x143387AD8 and written by its caller at 0x14338A5CB) asks the player manager for an AI player when its AI kind
+// (0x143386A40) is 1 (0x143387A64: 0x14334BEB0, whose one other caller is 0x14334BE69). At the manager's cap that gives
+// 0, and the character is let go at once (0x1433879FE: into the spawner's weak list, + 0x250, its + 0x138 zeroed), its
+// post-spawn skipped: its SpawnRequested (+ 0x108 bit 3) stays set, and the spawner makes another at its next update. AI
+// kind 0 goes the same way without asking. Both hooks only note that (g_AiDenied), and give the Pose window's asks none
+// within pose_limits::AiReserve of the cap: those are kept for the game's own
+typedef __int64(__fastcall* tSpawnerSpawn)(__int64, __int64, unsigned int, __int64, __int64, __int64, __int64);
+typedef __int64(__fastcall* tAiPlayerRequest)(__int64, BYTE, unsigned int, unsigned int, BYTE);
+tSpawnerSpawn oSpawnerSpawn = nullptr;
+tAiPlayerRequest oAiPlayerRequest = nullptr;
+const __int64 AiPlayerRequestRva = 0x334BEB0, AiPlayerCallRva = 0x3387A64, AiPlayerReturnRva = 0x3387A69;
+
+namespace
+{
+  struct AiDenied
+  {
+    __int64 Spawner;
+    bool ByReserve;
+  };
+  const size_t MaxAiDenied = 4096;       // between two server updates
+  SRWLOCK g_AiDeniedLock = SRWLOCK_INIT;   // the three below; a leaf: no game call and no other lock under it
+  std::vector<AiDenied> g_AiDenied;        // since the server's last update
+  std::vector<__int64> g_PoseAsks;         // the spawners a Spawn of the Pose window's is on its way at
+  unsigned g_AiDeniedDropped = 0;
+  std::atomic<bool> g_AiDeniedAny{ false };
+  thread_local __int64 t_SpawnFor = 0;     // the spawner whose spawn runs on this thread
+
+  void NoteAiDenied(__int64 spawner, bool byReserve)
+  {
+    AcquireSRWLockExclusive(&g_AiDeniedLock);
+    try
+    {
+      if (g_AiDenied.size() < MaxAiDenied)
+        g_AiDenied.push_back({ spawner, byReserve });
+      else
+        ++g_AiDeniedDropped;
+    }
+    catch (std::bad_alloc const&)
+    {
+      ++g_AiDeniedDropped;
+    }
+    ReleaseSRWLockExclusive(&g_AiDeniedLock);
+    g_AiDeniedAny.store(true, std::memory_order_release);
+  }
+
+  bool IsPoseAsk(__int64 spawner)
+  {
+    AcquireSRWLockShared(&g_AiDeniedLock);
+    bool found = std::find(g_PoseAsks.begin(), g_PoseAsks.end(), spawner) != g_PoseAsks.end();
+    ReleaseSRWLockShared(&g_AiDeniedLock);
+    return found;
+  }
+
+  // Those since the last call, and how many weren't noted
+  unsigned TakeAiDenied(std::vector<AiDenied>& out)
+  {
+    out.clear();
+    if (!g_AiDeniedAny.exchange(false, std::memory_order_acq_rel))
+      return 0;
+    AcquireSRWLockExclusive(&g_AiDeniedLock);
+    out.swap(g_AiDenied);
+    unsigned dropped = g_AiDeniedDropped;
+    g_AiDeniedDropped = 0;
+    ReleaseSRWLockExclusive(&g_AiDeniedLock);
+    return dropped;
+  }
+
+  void SetPoseAsks(std::vector<__int64>& spawners)
+  {
+    AcquireSRWLockExclusive(&g_AiDeniedLock);
+    g_PoseAsks.swap(spawners);
+    ReleaseSRWLockExclusive(&g_AiDeniedLock);
+  }
+
+  // A spawner the game destroys: nothing noted of it is taken for the next one at its address
+  void ForgetAiSpawner(__int64 spawner)
+  {
+    AcquireSRWLockExclusive(&g_AiDeniedLock);
+    g_AiDenied.erase(std::remove_if(g_AiDenied.begin(), g_AiDenied.end(), [spawner](AiDenied const& d) {
+      return d.Spawner == spawner; }), g_AiDenied.end());
+    g_PoseAsks.erase(std::remove(g_PoseAsks.begin(), g_PoseAsks.end(), spawner), g_PoseAsks.end());
+    ReleaseSRWLockExclusive(&g_AiDeniedLock);
+  }
+}
+
+__int64 __fastcall hSpawnerSpawn(__int64 spawner, __int64 player, unsigned int id, __int64 info, __int64 a5, __int64 a6,
+  __int64 a7)
+{
+  __int64 outer = t_SpawnFor;
+  t_SpawnFor = spawner;
+  __int64 result = oSpawnerSpawn(spawner, player, id, info, a5, a6, a7);
+  t_SpawnFor = outer;
+  return result;
+}
+
+// What the request does for a spawner's spawn: none given within the reserve for the Pose window's, a 0 noted
+static __int64 AiPlayerFor(__int64 from, __int64 manager, BYTE a2, unsigned int a3, unsigned int a4, BYTE a5)
+{
+  __int64 spawner = t_SpawnFor;
+  bool spawn = spawner && !g_shutdown && from == (__int64)g_gameHandle + AiPlayerReturnRva;
+  if (spawn && IsPoseAsk(spawner) && pose_limits::InReserve(manager))
+  {
+    NoteAiDenied(spawner, true);
+    return 0;
+  }
+  __int64 player = oAiPlayerRequest(manager, a2, a3, a4, a5);
+  if (spawn && !player)
+    NoteAiDenied(spawner, false);
+  return player;
+}
+
+__int64 __fastcall hAiPlayerRequest(__int64 manager, BYTE a2, unsigned int a3, unsigned int a4, BYTE a5)
+{
+  return AiPlayerFor((__int64)_ReturnAddress(), manager, a2, a3, a4, a5);
+}
+
+// Slot 40's and the request's entries, the call, the stack argument's write, the update's own clear of SpawnRequested
+// (0x143392155: and byte ptr [rsi + 0x108], 0xF7), and the walk of the characters let go (a token's [0] less 8)
+static bool IsAiPlayerCode(BYTE const* pBase)
+{
+  static const BYTE spawn[] = { 0x48, 0x89, 0xE0, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0xE8,
+    0xFE, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xF0, 0x01, 0x00, 0x00 };
+  static const BYTE request[] = { 0x48, 0x89, 0xE0, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50 };
+  static const BYTE call[] = { 0xE8, 0x47, 0x44, 0xFC, 0xFF, 0x49, 0x89, 0xC6, 0x41, 0xB4, 0x01, 0x48, 0x85, 0xC0, 0x0F, 0x84,
+    0x77, 0xFF, 0xFF, 0xFF };
+  static const BYTE seventh[] = { 0x4C, 0x8B, 0xA5, 0x50, 0x01, 0x00, 0x00 };
+  static const BYTE pass[] = { 0x4C, 0x89, 0x74, 0x24, 0x30, 0x48, 0x89, 0x6C, 0x24, 0x28, 0x4C, 0x89, 0x64, 0x24, 0x20 };
+  static const BYTE clear[] = { 0x80, 0xA6, 0x08, 0x01, 0x00, 0x00, 0xF7 };
+  static const BYTE token[] = { 0x48, 0x8B, 0x08, 0x48, 0x85, 0xC9, 0x74, 0x0F, 0x48, 0x83, 0xC1, 0xF8 };
+  return !memcmp(pBase + 0x3387960, spawn, sizeof(spawn)) && !memcmp(pBase + AiPlayerRequestRva, request, sizeof(request)) &&
+    !memcmp(pBase + AiPlayerCallRva, call, sizeof(call)) && !memcmp(pBase + 0x3387AD8, seventh, sizeof(seventh)) &&
+    !memcmp(pBase + 0x338A5CB, pass, sizeof(pass)) && !memcmp(pBase + 0x3392155, clear, sizeof(clear)) &&
+    !memcmp(pBase + 0x338B294, token, sizeof(token)) &&
+    *(__int64 const*)(pBase + 0x1C4B388 + 40 * 8) == (__int64)pBase + 0x3387960;
+}
+
+static bool g_AiHooksLeftOff = false;   // one of the two left off at the end of their batch
+
+bool util::hooks::AiHooksOn()
+{
+  return oSpawnerSpawn && oAiPlayerRequest && !g_AiHooksLeftOff;
+}
+// ---- (the AI players' cap's end)
+
+// A spawner's spawn (slot 26: spawner, params; a player's: params + 0x40), told to pose_lone before it makes one: the game's
+// own gets a lent spawner's own template and body. Its update's call (0x143391A4F) uses no answer and comes again while its
+// SpawnRequested is set, so that one alone may be told not now
+typedef __int64(__fastcall* tSpawnerMake)(__int64, __int64);
+tSpawnerMake oSpawnerMake = nullptr;
+static const __int64 SpawnerMakeRva = 0x3390830, SpawnerMakeReturnRva = 0x3391A55;
+
+static bool StandInOnItsWay(__int64 spawner);
+
+static __int64 SpawnerMakeFor(__int64 from, __int64 spawner, __int64 params)
+{
+  if (!g_shutdown && !*(__int64 const*)(params + 0x40) &&
+      pose_lone::GameSpawns(spawner, from == (__int64)g_gameHandle + SpawnerMakeReturnRva, StandInOnItsWay(spawner)))
+    return 0;
+  return oSpawnerMake(spawner, params);
+}
+
+__int64 __fastcall hSpawnerMake(__int64 spawner, __int64 params)
+{
+  return SpawnerMakeFor((__int64)_ReturnAddress(), spawner, params);
+}
+
+// Its entry (params + 0x40 read there), the update's call, what follows it (no use of rax, then al = 1), slot 26
+static bool IsSpawnerMakeCode(BYTE const* pBase)
+{
+  static const BYTE make[] = { 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x7A, 0x40 };
+  static const BYTE call[] = { 0xFF, 0x90, 0xD0, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xAC, 0x24, 0xF8, 0x00, 0x00, 0x00 };
+  static const BYTE answer[] = { 0x0F, 0x28, 0xB4, 0x24, 0xE0, 0x00, 0x00, 0x00, 0xB0, 0x01 };
+  return !memcmp(pBase + SpawnerMakeRva, make, sizeof(make)) && !memcmp(pBase + SpawnerMakeReturnRva - 6, call, sizeof(call)) &&
+    !memcmp(pBase + 0x3391A85, answer, sizeof(answer)) &&
+    *(__int64 const*)(pBase + 0x1C4B388 + 26 * 8) == (__int64)pBase + SpawnerMakeRva;
+}
+
 void HandBackKeptLater();   // see KeepGuard
 void KeepKept();
 
@@ -1630,9 +2015,16 @@ void KeepKept();
 // only with + 0x2A4 set; unless the data's QueueSpawnEvent + 0x180, only when
 // 0x1433804A0 says it can and 0x143388DD0 isn't at its limit; then queued on
 // the spawn manager by 0x143174360). Its data is a CharacterSpawnReference-
-// ObjectData: ControllableTransform + 0xA0 (its row 3 the place, local to its
-// blueprint), MaxCount + 0x144, Template + 0x198 (a spawn template, an asset
-// named characters/spawntemplates/...). The spawners are noted as they're made
+// ObjectData: BlueprintTransform + 0x20 (ReferenceObjectData's, its field
+// record 0x1428B9800) and ControllableTransform + 0xA0 (SpawnReferenceObject-
+// Data's, 0x1428D0F38), both LinearTransforms (trans, their row 3, + 0x30)
+// [read in image: the game's type info]: the spawner's place is its
+// BlueprintTransform's, its place in the blueprint that holds it (Drone
+// Works' 6 spawners': the catalog's places [read in data]); the
+// ControllableTransform's reads 0 0 0 (in those 6's data [read in data], and
+// in all 40 the tools listed on 2026-10-27 [seen in game]); MaxCount + 0x144,
+// Template + 0x198 (a spawn template, an asset named
+// characters/spawntemplates/...). The spawners are noted as they're made
 // and dropped as they go, and listed in the log when a playback finds its
 // people gone, to see which could make stand-ins. Nothing is sent to them.
 typedef __int64(__fastcall* tSpawnerCtor)(__int64, __int64, __int64);
@@ -1647,25 +2039,87 @@ namespace
   const __int64 SpawnerDtorRva = 0x39548A0;
   const __int64 SpawnerDtorCallRva = 0x3954F1F;
   const __int64 SpawnerVTableRva = 0x1C4B388;
-  const size_t MaxSpawners = 4096;
+  const size_t SpawnersWarnedAt = 4096;   // (said once past it; all are noted)
   std::mutex g_SpawnersMutex;
   std::vector<__int64> g_Spawners;      // under g_SpawnersMutex
+  // ---- The spawner fence (2026-11-23; the Pose window's mission world, route W: Spawn_All_2026-11-22\decompile_design
+  // section 3.1 (b), with the skeptic's A3). A mission's world the Pose window brings in makes its own spawners (Drone
+  // Works' 6, all Enabled with room [read in data]): left as they are, the replay's stand-ins, KSEC in the streets and
+  // the Pose window's plain Spawn would use them too. So each spawner made while a fence is open (OpenSpawnerFence, at
+  // the world's ask) is fenced under its key; CloseSpawnerFence (once the world is in and its spawners are made) keeps
+  // only those whose data template is one of the world's and whose place (below) lies within its streaming sphere's
+  // radius and padding, and the world's known spawners (by data template and place); a fenced spawner the game destroys
+  // leaves the fence at once (hSpawnerDtor: a new spawner at a freed address isn't taken as fenced); DropSpawnerFence at
+  // the world's let-go. The notes (ReplayServerUpdate) carry each spawner's fence key: SpawnersOfTemplate,
+  // GameCharactersOfTemplate, ListSpawnTemplates, StandInPossible and the stand-in loop (an ask not of a given spawner)
+  // skip a fenced one; the Pose window asks the world's own spawner of its kind by AskStandInFor's spawner
+  // (FencedSpawnersOfTemplate). A district spawner made in the same window is fenced till the close, and let go there
+  // unless its data template is one of the world's (3 of Drone Works' 5 are made elsewhere too: Protector and Enforcer
+  // 02 by the district's city-alert spawners, the male Scientist 01 by an open-world set [the catalog]) with its
+  // place in the sphere, or its data (or, for one of the world's templates, its place) can't be read: those stay fenced
+  // till the let-go, a choice taken away for a while, no more. The place is the data's BlueprintTransform's (see
+  // above), its place in the blueprint that holds it: Drone Works' 6 spawners' (read_notoffered-world.md 1.3, read in
+  // data) lie 26-49 m from its sphere's centre (kept to 60 m with the padding); one that reads exactly 0 0 0 (as the
+  // ControllableTransform's reads) or isn't a number counts as not read. Whether a district spawner's place in its own
+  // blueprint can fall in the sphere isn't known, and no CT.log has listed the BlueprintTransform places as the tools
+  // read them yet: the close logs each spawner of the world's templates it lets go by its place, with that place.
+  struct SpawnerFence
+  {
+    int Key;
+    bool Open;
+    std::vector<__int64> Spawners;
+    std::vector<__int64> Unread;   // kept at the close as their data or place couldn't be read
+  };
+  std::vector<SpawnerFence> g_SpawnerFences;   // under g_SpawnersMutex
+  // A key's bit in a spawner's FenceMask: route W's world 0x5057, the Pose window's lend 0x5054, any other key (a spawner
+  // in two fences carries both; the notes' Fence keeps the last key found)
+  const unsigned char FenceWorldBit = 1, FenceLendBit = 2, FenceOtherBit = 4;
+  unsigned char FenceBit(int key)
+  {
+    return key == 0x5057 ? FenceWorldBit : key == 0x5054 ? FenceLendBit : key ? FenceOtherBit : 0;
+  }
+
+  // Under g_SpawnersMutex: a new spawner fenced by every open fence; one going out of every fence
+  void FenceSpawnerMade(__int64 entity)
+  {
+    for (SpawnerFence& f : g_SpawnerFences)
+      if (f.Open && std::find(f.Spawners.begin(), f.Spawners.end(), entity) == f.Spawners.end())
+        f.Spawners.push_back(entity);
+  }
+
+  void FenceSpawnerGone(__int64 entity)
+  {
+    for (SpawnerFence& f : g_SpawnerFences)
+      f.Spawners.erase(std::remove(f.Spawners.begin(), f.Spawners.end(), entity), f.Spawners.end());
+  }
 }
 
 __int64 __fastcall hSpawnerCtor(__int64 memory, __int64 info, __int64 data)
 {
   __int64 entity = oSpawnerCtor(memory, info, data);
+  playlog::SpawnerMade(entity, data);
+  static std::atomic<bool> s_Many{ false };
+  size_t live = 0;
   if (entity)
   {
     std::lock_guard<std::mutex> lock(g_SpawnersMutex);
-    if (g_Spawners.size() < MaxSpawners)
-      g_Spawners.push_back(entity);
+    g_Spawners.push_back(entity);
+    live = g_Spawners.size();
+    FenceSpawnerMade(entity);
   }
+  if (live > SpawnersWarnedAt && !s_Many.exchange(true))
+    util::log::Warning("More than %d character spawners are in the level (said once): all are noted", (int)SpawnersWarnedAt);
+  // (Diagnostics: a side-mission giver's set spawner noted lock-free as it's made; reads only)
+  if (entity)
+    pose_spawn::SpawnerBorn(entity, data);
   return entity;
 }
 
+static void StandInSpawnerGone(__int64 spawner);   // below DropStandIn
+
 void __fastcall hSpawnerDtor(__int64 entity)
 {
+  playlog::Note(playlog::K_SpawnerGone, entity);
   {
     std::lock_guard<std::mutex> lock(g_SpawnersMutex);
     auto it = std::find(g_Spawners.begin(), g_Spawners.end(), entity);
@@ -1674,7 +2128,12 @@ void __fastcall hSpawnerDtor(__int64 entity)
       *it = g_Spawners.back();
       g_Spawners.pop_back();
     }
+    FenceSpawnerGone(entity);
   }
+  // The stand-ins asked of it give it up before its memory can be another spawner's (g_StandInMutex taken only now,
+  // never with g_SpawnersMutex)
+  StandInSpawnerGone(entity);
+  pose_lone::SpawnerGoing(entity);   // (route T, 2026-11-29: a lent donor's Template put back before its data can go)
   oSpawnerDtor(entity);
 }
 
@@ -1701,10 +2160,14 @@ namespace
 {
   void ReadAssetName(__int64 asset, char* out, size_t size);   // below
 
+  // A spawner's data as read (see the KrugerSec spawners above): BlueprintPlace, its BlueprintTransform's trans (the
+  // spawner's place); ControllablePlace, its ControllableTransform's trans (0 0 0 in every spawner's data read so far)
+  const int SpawnerDataBlueprintTransform = 0x20, SpawnerDataControllableTransform = 0xA0, LinearTransformTrans = 0x30;
   struct SpawnerInfo
   {
     BYTE Enabled;
-    float Place[3];
+    float BlueprintPlace[3];
+    float ControllablePlace[3];
     int MaxCount;
     char Template[128];
   };
@@ -1719,7 +2182,10 @@ namespace
       __int64 data = *(__int64 const*)(entity + 0x30);
       if (data < 0x10000)
         return false;
-      memcpy(out.Place, (void const*)(data + 0xA0 + 0x30), sizeof(out.Place));
+      memcpy(out.BlueprintPlace, (void const*)(data + SpawnerDataBlueprintTransform + LinearTransformTrans),
+        sizeof(out.BlueprintPlace));
+      memcpy(out.ControllablePlace, (void const*)(data + SpawnerDataControllableTransform + LinearTransformTrans),
+        sizeof(out.ControllablePlace));
       out.MaxCount = *(int const*)(data + 0x144);
       __int64 spawnTemplate = *(__int64 const*)(data + 0x198);
       if (spawnTemplate > 0x10000)
@@ -1754,8 +2220,10 @@ void util::hooks::LogSpawners(char const* why)
     SpawnerInfo s{};
     if (!ReadSpawner(entity, s) || listed++ >= 60)
       continue;
-    util::log::Write("Replay (diagnostic):   spawner 0x%I64X: %s, template %s, max %d, data place %.1f %.1f %.1f", entity,
-      s.Enabled ? "on" : "off", s.Template, s.MaxCount, s.Place[0], s.Place[1], s.Place[2]);
+    util::log::Write("Replay (diagnostic):   spawner 0x%I64X: %s, template %s, max %d, data ControllableTransform place %.1f "
+      "%.1f %.1f, BlueprintTransform place %.1f %.1f %.1f", entity, s.Enabled ? "on" : "off", s.Template, s.MaxCount,
+      s.ControllablePlace[0], s.ControllablePlace[1], s.ControllablePlace[2], s.BlueprintPlace[0], s.BlueprintPlace[1],
+      s.BlueprintPlace[2]);
   }
 }
 
@@ -1811,9 +2279,10 @@ __int64* __fastcall hHumanDamage(__int64 pComponent, __int64* pResult, __int64 p
   {
     g_FaithHitsIgnored.fetch_add(1, std::memory_order_relaxed);
     memset(pResult, 0, HumanDamageResultBytes);
+    playlog::DamageProtected(pComponent, pInfo, pResult);
     return pResult;
   }
-  return oHumanDamage(pComponent, pResult, pInfo);
+  return playlog::DamageThrough(oHumanDamage, pComponent, pResult, pInfo);
 }
 
 static bool IsHumanDamageCode(BYTE const* pBase)
@@ -3988,6 +4457,7 @@ namespace
     __int64 Entity;
     __int64 Owner;
     DWORD Thread;           // the game's thread that asked
+    char const* Kind;       // KeepGuard's word for it then: character, drone or vehicle (2026-11-29, round 2 fix-up)
   };
   std::mutex g_KeptMutex;
   std::vector<KeptRequest> g_Kept;        // under g_KeptMutex
@@ -3999,6 +4469,8 @@ namespace
   std::vector<__int64> g_KeptVehicles;
   std::vector<__int64> g_DeadVehicles;
   std::atomic<bool> g_HandBackKept{ false };
+  // The server update's thread (ReplayServerUpdate; 2026-11-29, R4): the kept requests made on it go back from its update
+  std::atomic<DWORD> g_ServerUpdateThread{ 0 };
   // The replay's stand-ins (server characters it had the game spawn, see
   // AskStandIn), kept by who they are too, under g_KeptMutex
   std::vector<__int64> g_StandInEntities;
@@ -4053,14 +4525,84 @@ static void DropKept(__int64 entity)
 
 static void NoteCharacterDtor(__int64 entity);   // diagnostic (temporary), see hContainerDestroyAll
 static void DropStandIn(__int64 entity);         // see AskStandIn
+static void ForgetAddress(__int64 entity);       // ...
+
+// The game's own characters the Pose window took and gave back (2026-11-22): the game destroying one in the next 2
+// minutes is logged (its zone or set going, it's thought), so a test can tell when they go
+namespace
+{
+  struct GivenBack
+  {
+    __int64 Entity;
+    ULONGLONG At;
+    char Name[96];
+  };
+  const int MaxGivenBack = 8;
+  const ULONGLONG GivenBackNoteMs = 120000;
+  std::mutex g_GivenBackMutex;
+  GivenBack g_GivenBack[MaxGivenBack] = {};   // under g_GivenBackMutex
+  int g_GivenBackNext = 0;
+  std::atomic<int> g_GivenBackCount{ 0 };     // (entries in use: the destructor looks only then)
+}
+
+static void NoteGivenBack(__int64 entity, char const* name)
+{
+  std::lock_guard<std::mutex> lock(g_GivenBackMutex);
+  GivenBack* slot = nullptr;
+  for (GivenBack& g : g_GivenBack)
+    if (g.Entity == entity)
+      slot = &g;   // (given back again: its time and name refreshed)
+  GivenBack& g = slot ? *slot : g_GivenBack[g_GivenBackNext++ % MaxGivenBack];
+  if (!g.Entity)
+    g_GivenBackCount.fetch_add(1, std::memory_order_relaxed);
+  g.Entity = entity;
+  g.At = GetTickCount64();
+  strncpy_s(g.Name, name ? name : "?", _TRUNCATE);
+}
+
+// Taken again: not a given-back one any more
+static void ForgetGivenBack(__int64 entity)
+{
+  if (g_GivenBackCount.load(std::memory_order_relaxed) <= 0)
+    return;
+  std::lock_guard<std::mutex> lock(g_GivenBackMutex);
+  for (GivenBack& g : g_GivenBack)
+    if (g.Entity == entity)
+    {
+      g = GivenBack{};
+      g_GivenBackCount.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+
+static void GivenBackDestroyed(__int64 entity)
+{
+  if (g_GivenBackCount.load(std::memory_order_relaxed) <= 0)
+    return;
+  std::lock_guard<std::mutex> lock(g_GivenBackMutex);
+  ULONGLONG now = GetTickCount64();
+  for (GivenBack& g : g_GivenBack)
+    if (g.Entity && (g.Entity == entity || now - g.At > GivenBackNoteMs))
+    {
+      if (g.Entity == entity)
+        util::log::Write("Pose: the given-back %s 0x%I64X was destroyed by the game %.0f s after it was given back (its zone "
+          "or set went?)", g.Name, entity, (now - g.At) / 1000.0);
+      g = GivenBack{};
+      g_GivenBackCount.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
 
 __int64 __fastcall hServerCharacterDtor(__int64 entity, unsigned int flags)
 {
+  playlog::CharGone(entity, playlog::K_CharGone);
+  place_hold::Forget(entity);   // (a taken one held in place: let go before its memory goes)
   if (util::DiagnosticsOn() && g_HoldAIDespawn.load(std::memory_order_relaxed))
     NoteCharacterDtor(entity);
   DropKept(entity);
   DropStandIn(entity);
-  return oServerCharacterDtor(entity, flags);
+  GivenBackDestroyed(entity);
+  __int64 result = oServerCharacterDtor(entity, flags);
+  ForgetAddress(entity);   // (after it: its token in its spawner's weak list reads 0 by then, 0x143348B2F)
+  return result;
 }
 
 // The server drones' deleting destructor (PamServerDroneActorEntity slot 7,
@@ -4098,6 +4640,7 @@ static void NoteKeptDroneDtor(__int64 entity)
 
 __int64 __fastcall hServerDroneDtor(__int64 entity, unsigned int flags)
 {
+  playlog::CharGone(entity, playlog::K_DroneGone);
   if (util::DiagnosticsOn())
     NoteKeptDroneDtor(entity);
   DropKept(entity);
@@ -4113,6 +4656,7 @@ const __int64 ServerVehicleVTableRva = 0x1B51608;
 
 __int64 __fastcall hServerVehicleDtor(__int64 entity, unsigned int flags)
 {
+  playlog::CharGone(entity, playlog::K_VehicleGone);
   DropKept(entity);
   {
     std::lock_guard<std::mutex> lock(g_KeptMutex);
@@ -4197,7 +4741,15 @@ static bool IsCharacterDtorCode(BYTE const* pBase)
 // next asks for a character to be destroyed. Both ways traced (a spawner's
 // Unspawn, on a copy of its list, and the AI coordinator's, one AI) do that
 // outside any walk of an owner's list; the auto-despawn checks aren't a
-// place for it (2026-10-23: not run once in two minutes).
+// place for it (2026-10-23: not run once in two minutes). 2026-11-29 (R4 of
+// Research_Replay_Spawners_2026-11-25.md): the ones the server update's
+// thread asked for go back from its update instead (ReplayServerUpdate, at
+// its start; RemoveStandIns' go from the same update), outside any of the
+// game's callers: in the 2026-11-24 playthrough, those on that thread came
+// from 7 places in the game's code, not all of them traced. Another
+// thread's (2 in that playthrough, on the game's thread, both at Faith's own
+// place) still go at that thread's next request, and the server thread's
+// too once the tools quit (g_shutdown: as before, see hDestroyRequest).
 typedef __int64(__fastcall* tDestroyRequest)(__int64, __int64);
 tDestroyRequest oDestroyRequest = nullptr;
 const __int64 DestroyRequestRva = 0x3167700;
@@ -4254,22 +4806,67 @@ static bool KeepGuard(__int64 entity, __int64 owner, float const* place)
   for (auto const& kept : g_Kept)
     if (kept.Entity == entity)
       return true;                        // asked again: still kept
-  g_Kept.push_back({ entity, owner, GetCurrentThreadId() });
   __int64 vtable = *(__int64 const*)entity;
   char const* what = vtable == (__int64)g_gameHandle + ServerDroneVTableRva ? "drone" :
     vtable == (__int64)g_gameHandle + ServerVehicleVTableRva ? "vehicle" : "character";
+  g_Kept.push_back({ entity, owner, GetCurrentThreadId(), what });
   util::log::Write("Replay: the game asked for the %s 0x%I64X (server) at %.1f %.1f %.1f to be taken out of the level; "
     "kept while the replay holds people (%d kept)", what, entity, place[0], place[1], place[2], (int)g_Kept.size());
   return true;
 }
 
-// The kept requests this thread made, to the game
-static void HandBackKept()
+// A kept one ServerCharacterPlace turns down (2026-11-29, R4): one of the kinds it reads (a character; a drone or a
+// vehicle while their destructors are hooked) with its going flag (+ 0x18 bit 10) set
+static bool IsGoingEntity(__int64 entity)
+{
+  __int64 base = (__int64)g_gameHandle;
+  __try
+  {
+    if (entity < 0x10000)
+      return false;
+    __int64 vtable = *(__int64 const*)entity;
+    if (vtable != base + ServerCharacterVTableRva && !(vtable == base + ServerDroneVTableRva && oServerDroneDtor) &&
+        !(vtable == base + ServerVehicleVTableRva && oServerVehicleDtor))
+      return false;
+    return (*(unsigned int const*)(entity + EntityFlagsOffset) & EntityGoingFlag) != 0;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// A kept one's kind for the log, as KeepGuard words it (2026-11-29): drone, vehicle, else character
+static char const* KeptKind(__int64 entity)
+{
+  __try
+  {
+    __int64 vtable = entity >= 0x10000 ? *(__int64 const*)entity : 0;
+    return vtable == (__int64)g_gameHandle + ServerDroneVTableRva ? "drone" :
+      vtable == (__int64)g_gameHandle + ServerVehicleVTableRva ? "vehicle" : "character";
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return "character";
+  }
+}
+
+namespace
+{
+  __int64 EntityOwner(__int64 entity);   // (with the stand-ins, below)
+}
+
+// The kept requests this thread made, to the game (2026-11-29, R4: from the server's update for its own thread's, see
+// ReplayServerUpdate; from the hook for another thread's, as before); where: for the log
+static void HandBackKept(char const* where)
 {
   DWORD thread = GetCurrentThreadId();
   std::vector<KeptRequest> mine;
   {
     std::lock_guard<std::mutex> lock(g_KeptMutex);
+    // (held again meanwhile, KeepKept: they stay kept)
+    if (!g_HandBackKept)
+      return;
     for (size_t i = 0; i < g_Kept.size();)
       if (g_Kept[i].Thread == thread)
       {
@@ -4282,31 +4879,50 @@ static void HandBackKept()
       g_HandBackKept = false;
   }
   int handed = 0;
+  int kinds[3] = {};   // (characters, drones, vehicles: KeepGuard's words)
   for (auto const& kept : mine)
   {
     // Still the character it was (and not going yet)
     float place[3];
     if (!ServerCharacterPlace(kept.Entity, place))
     {
-      util::log::Warning("Replay: the character 0x%I64X kept in the level isn't the one it was, not handed back", kept.Entity);
+      // (2026-11-29, R4: one still of its kind with its going flag set was taken out meanwhile, not by this: no Warning)
+      if (IsGoingEntity(kept.Entity))
+        util::log::Write("Replay: the %s 0x%I64X kept in the level is going already (its going flag, + 0x18 bit 10, is set: "
+          "taken out meanwhile), not handed back", KeptKind(kept.Entity), kept.Entity);
+      else
+        util::log::Warning("Replay: the %s 0x%I64X kept in the level isn't the one it was, not handed back", kept.Kind ?
+          kept.Kind : "character", kept.Entity);
       continue;
     }
+    // (2026-11-29, R4: its owner, [+ 0x28], read again for the log only: the request goes as it was asked)
+    __int64 owner = EntityOwner(kept.Entity);
+    if (owner != kept.Owner)
+      util::log::Write("Replay: the %s 0x%I64X kept in the level reads another owner now (0x%I64X, asked with 0x%I64X): "
+        "handed back as it was asked", KeptKind(kept.Entity), kept.Entity, owner, kept.Owner);
     oDestroyRequest(kept.Entity, kept.Owner);
     ++handed;
+    ++kinds[kept.Kind && !strcmp(kept.Kind, "drone") ? 1 : kept.Kind && !strcmp(kept.Kind, "vehicle") ? 2 : 0];
   }
   if (handed)
-    util::log::Write("Replay: %d characters kept in the level handed back to the game", handed);
+    util::log::Write("Replay: %d kept in the level handed back to the game (characters %d, drones %d, vehicles %d; %s, "
+      "thread %u)", handed, kinds[0], kinds[1], kinds[2], where, thread);
 }
 
 __int64 __fastcall hDestroyRequest(__int64 entity, __int64 owner)
 {
+  playlog::DestroyRequest(entity, owner, (__int64)_ReturnAddress());
   bool hold = g_HoldAIDespawn.load(std::memory_order_relaxed);
   bool handBack = g_HandBackKept.load(std::memory_order_relaxed);
+  // (2026-11-29, R4: the ones the server update's thread asked for go back from its update, outside the game's callers,
+  // see ReplayServerUpdate; another thread's here at its next request, as before; and the server thread's here too once
+  // the tools quit, g_shutdown, as before: its update hands none back then)
+  bool handHere = handBack && (GetCurrentThreadId() != g_ServerUpdateThread.load(std::memory_order_relaxed) || g_shutdown);
   float place[3];
-  if ((hold || handBack) && ServerCharacterPlace(entity, place))
+  if ((hold || handHere) && ServerCharacterPlace(entity, place))
   {
-    if (handBack)
-      HandBackKept();
+    if (handHere)
+      HandBackKept(g_shutdown ? "the tools quitting: at that thread's next request" : "at that thread's next request");
     if (hold && KeepGuard(entity, owner, place))
       return 0;
   }
@@ -4408,15 +5024,19 @@ void util::hooks::SetGuardPlaces(float const* places, int count, float radius)
 //   a recorded person gets the template it was spawned from
 //   (SpawnTemplateNear) and a live one its kind.
 // - A playback asks for a stand-in of that template (AskStandIn); the server's
-//   next update sends Spawn (0x0DC320DE) to an enabled spawner of it (or of
-//   its folder and kind, AIRanged, AIMelee...) through the spawner's own
-//   handler (slot 4, 0x143958790), as a level's event link does: it only
-//   queues the spawn (0x143174360), the spawn manager makes the character.
-//   The new one in that spawner's list is the stand-in, which the replay plays
-//   the recorded person on, wherever it stands (FaithReplay::BorrowForGone).
-//   A spawner that makes none in SpawnWaitMs (at its limit, waiting to spawn
-//   out of sight, or turned down by the AI coordinator's pool, 0x14392D710)
-//   is given up for another, SpawnTries times.
+//   next update sends Spawn (0x0DC320DE) to an enabled free-roam spawner of it
+//   (2026-11-29: never one of a mission's world or approach world, nor one
+//   whose place isn't known, see "The free-roam test") through the spawner's
+//   own handler (slot 4, 0x143958790), as a level's event link does: it sets
+//   the spawner's SpawnRequested and puts it on the spawners' update list
+//   (0x143174360), whose update makes the character (2026-11-29: see "What
+//   came of the replay's Spawn"; the AI coordinator's pool, 0x14392D710, may
+//   hold the Spawn or drop it first). The new one in that spawner's list is
+//   the stand-in, which the replay plays the recorded person on, wherever it
+//   stands (FaithReplay::BorrowForGone). A spawner that makes none in
+//   SpawnWaitMs (at its limit, waiting to spawn out of sight, or held up by
+//   the AI coordinator's pool) is given up for another, SpawnTries times;
+//   one that turns it down with nothing on its way, at once (2026-11-29).
 // - While the replay holds people, the game doesn't take a stand-in out of the
 //   level (KeepGuard, HoldsAIDespawn: by who it is).
 // - When the playback stops (RemoveStandIns), each one is destroyed with the
@@ -4429,21 +5049,34 @@ void util::hooks::SetGuardPlaces(float const* places, int count, float radius)
 // [0x1427FF808] - [0x1427FF80A], 0x5DB - 0x5DD) as a player's spawn: the
 // tools' type has a class id outside them. A stand-in is a live character
 // with its AI (it may fight the real Faith, who takes no damage while a
-// replay plays); the option is REPLAY > "Stand-ins".
+// replay plays); the option is [Replay] StandIns in config.ini (2026-11-29;
+// only from spawners with no lifetime limit, see ReplayAskRefusal, and only
+// from free-roam ones, see "The free-roam test").
+// Nor from one whose own spawning a Spawn would start: its auto-spawn
+// cancelled, or its AutoSpawn on with no spawn on its way (2026-11-29, round 2
+// and its fix-up: see ReplayAskRefusal); nor from one with a spawn on its way
+// and its AutoSpawn off (round 3: its first one would be taken from the game).
+// And the replay's Spawn isn't sent while the spawner's group's AI pool reads
+// full, or can't be read, and its handler asks the pool (its gate would first
+// try to take one of the pool's AIs out for it: see "What came of the replay's
+// Spawn").
 namespace
 {
   const __int64 SpawnerHandlerRva = 0x3958790;       // PamServerCharacterSpawnEntity slot 4
   const __int64 SpawnerBaseHandlerRva = 0x3382D20;   // ServerCharacterSpawnEntity's
   const __int64 SpawnHandlerRva = 0x3383D40;         // ServerSpawnEntity's
-  const __int64 SpawnQueueRva = 0x3174360;           // the spawn manager's queue
+  const __int64 SpawnQueueRva = 0x3174360;           // an entity update list's add (here the spawners' list)
   const __int64 PlayerEventFirstRva = 0x27FF808;     // ServerPlayerEvent's class ids, first and last (words)
   const __int64 PlayerEventLastRva = 0x27FF80A;
   const unsigned int SpawnEventId = 0x0DC320DE;      // "Spawn"
   const int SpawnerActiveOffset = 0x2A4;
   const int SpawnedListOffset = 0x148;               // its characters: begin, end (+ 8)
   const int EventTypeClassIdOffset = 0x28;
-  const int MaxSpawnedRead = 64;
-  const int MaxStandIns = 32;
+  const int WeakListOffset = 0x250;                  // the characters let go: tokens, begin, end (+ 8); each one's [0] the
+                                                     // character + TokenCharacter (0 gone; 0x14338B294)
+  const int TokenCharacter = 8;
+  const int MaxListRead = 4096;                      // more in a list is taken as a bad read
+  const int MaxReplayStandIns = 32;                  // the replay's own at once
   // A spawner's room for one more (2026-10-27 02:18: the civilians' spawners,
   // MaxCount 1, each took 15 s to be given up): its own checks, 0x1433804A0
   // (after its listeners' say, which isn't read: its total so far, + 0xF4,
@@ -4457,7 +5090,39 @@ namespace
   const int SpawnedTotalOffset = 0xF4;
   const int MaxCountCellOffset = 0x270;
   const int MaxAliveCellOffset = 0x280;
+  const int MaxCountNotRead = INT_MIN;   // SpawnerRoom's MaxCount when it can't be read (see ReplayAskRefusal)
   bool g_SpawnerLimitsCode = false;
+  // The template a spawner really makes (2026-11-22, read in the image: research Pose section 40). Its spawn (vtable
+  // slot 40, 0x143387960) reads it at 0x143387B4B - 0x143387BD9: a context from [spawner + 0x28] (0x143149080), the
+  // index SpawnTemplateIndex (data + 0x1B0) through its property getter (0x1446BF3C0) and the cell reader
+  // (0x142A424B0, a pointer to the int); index 3: Template3 (data + 0x1A8), 2: Template2 (+ 0x1A0); else Template
+  // (+ 0x198) through its getter (0x1446BF4E0) and the cell reader (the pointer itself): a property connection may give
+  // another one (the citizen spawners take their zone's look). The getters only read (lookups, writing the caller's
+  // cell). Only for the Pose window (its listing and asks), on the server's thread; the replay and KSEC streets go by
+  // the data's Template as before.
+  const __int64 SpawnerSpawnRva = 0x3387960, EffectiveReadRva = 0x3387B4B, EffectiveReadRva2 = 0x3387BA6;
+  const __int64 SpawnContextRva = 0x3149080, TemplateGetterRva = 0x46BF4E0, IndexGetterRva = 0x46BF3C0;
+  const int SpawnerSpawnSlot = 40;
+  const BYTE EffectiveReadBytes[] = { 0x48, 0x8D, 0x55, 0xD8, 0x48, 0x8B, 0x4E, 0x28, 0xE8, 0x28, 0x15, 0xDC, 0xFF, 0x4C, 0x8D,
+    0x45, 0xD8, 0x48, 0x8D, 0x95, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x4E, 0x30, 0xE8, 0x54, 0x78, 0x33, 0x01, 0x48, 0x8D, 0x15,
+    0xC5, 0x91, 0x42, 0xFF, 0x48, 0x89, 0xC1, 0xE8, 0x35, 0xA9, 0x6B, 0xFF, 0x8B, 0x08, 0x83, 0xF9, 0x03, 0x75, 0x0D, 0x48, 0x8B,
+    0x46, 0x30, 0x4C, 0x8B, 0xA8, 0xA8, 0x01, 0x00, 0x00, 0xEB, 0x4A, 0x83, 0xF9, 0x02, 0x75, 0x12, 0x48, 0x8B, 0x46, 0x30, 0x4C,
+    0x8B, 0xA8, 0xA0, 0x01, 0x00, 0x00, 0xEB, 0x38 };
+  const BYTE EffectiveReadBytes2[] = { 0x48, 0x8D, 0x55, 0x40, 0x48, 0x8B, 0x4E, 0x28, 0xE8, 0xCD, 0x14, 0xDC, 0xFF, 0x4C, 0x8D,
+    0x45, 0x40, 0x48, 0x8D, 0x95, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x4E, 0x30, 0xE8, 0x19, 0x79, 0x33, 0x01, 0x48, 0x8D, 0x15,
+    0xE2, 0x8F, 0x49, 0xFF, 0x48, 0x89, 0xC1, 0xE8, 0xDA, 0xA8, 0x6B, 0xFF, 0x49, 0x89, 0xC5, 0x4D, 0x85, 0xED, 0x74, 0x04, 0x49,
+    0x8B, 0x5D, 0x18 };
+  // push rbx; sub rsp, 0x30; xor eax, eax; mov r10, r8; mov rbx, rdx; mov [rdx], rax; mov [rdx + 8], rax; lea rax,
+  // [rcx + 0x198] (the index's: + 0x1B0)
+  const BYTE TemplateGetterBytes[] = { 0x53, 0x48, 0x83, 0xEC, 0x30, 0x31, 0xC0, 0x4D, 0x89, 0xC2, 0x48, 0x89, 0xD3, 0x48, 0x89,
+    0x02, 0x48, 0x89, 0x42, 0x08, 0x48, 0x8D, 0x81, 0x98, 0x01, 0x00, 0x00 };
+  const BYTE IndexGetterBytes[] = { 0x53, 0x48, 0x83, 0xEC, 0x30, 0x31, 0xC0, 0x4D, 0x89, 0xC2, 0x48, 0x89, 0xD3, 0x48, 0x89,
+    0x02, 0x48, 0x89, 0x42, 0x08, 0x48, 0x8D, 0x81, 0xB0, 0x01, 0x00, 0x00 };
+  // push rbx; sub rsp, 0x20; mov eax, [rcx + 0x34]; mov rbx, rdx; shr eax, 0x1B; and eax, 1; je
+  const BYTE SpawnContextBytes[] = { 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41, 0x34, 0x48, 0x89, 0xD3, 0xC1, 0xE8, 0x1B, 0x83,
+    0xE0, 0x01, 0x74, 0x12 };
+  int g_EffectiveCode = -1;    // -1 not checked yet, 0 not as read (the data's template is used), 1 as read
+  bool g_EffectiveFaultLogged = false;
   const int MaxTemplates = 256;
   const int SpawnTries = 3;
   const ULONGLONG SpawnWaitMs = 15000;
@@ -4475,12 +5140,34 @@ namespace
   {
     char Name[128];
   };
+  // What a Spawn would do to a noted spawner's own spawning, for the replay's asks (its note's AutoCancel; 2026-11-29,
+  // round 2, its fix-up and round 3: see AutoCancelNow, ReplayAskRefusal): not looked at (0: a note or a read made with
+  // {}; the replay's choice and StandInPossible look only at notes on with room, and those are looked at whenever the
+  // replay's choice could ask them); no (its IsAutoSpawnCancelled clear, and its AutoSpawn on with a spawn on its way,
+  // or off with none); on (its IsAutoSpawnCancelled set, whatever its AutoSpawn); not read; idle (not set, no spawn on
+  // its way, its AutoSpawn on); on its way (not set, a spawn on its way, its AutoSpawn off)
+  enum { AutoCancel_NotLooked = 0, AutoCancel_No, AutoCancel_On, AutoCancel_NotRead, AutoCancel_Idle, AutoCancel_OnWay };
+  // Where a noted spawner lives, for the replay's own asks (its note's Where, 2026-11-29: see "The free-roam test" by
+  // TypeInfoNamed): not looked at (0, so a note or a read made with {} is never free roam: the notes made while the
+  // test didn't run), its place not told (no SubWorldData reached, a fault, a name not read, or the missions' worlds not
+  // read), free roam, a mission's world or approach world, past the SubWorldDatas looked at (MaxSubWorldsSeen)
+  enum { SpawnerIn_NotLooked = 0, SpawnerIn_NotRead, SpawnerIn_FreeRoam, SpawnerIn_Mission, SpawnerIn_PastCap };
   struct SpawnerNote
   {
     __int64 Entity;
     bool Enabled;
     bool Room;       // it can make one more now (see SpawnerRoom)
-    int Template;
+    int Template;    // its data's (the replay's and KSEC streets' match)
+    int Effective;   // the one it really makes (the Pose window's), -1 not read: its data's then
+    int Fence;       // the spawner fence's key it's in (0 none: see "The spawner fence")
+    int AutoCancel;  // AutoCancel_... (the replay's: what a Spawn would do to its own spawning, see AutoCancelNow)
+    int MaxCount;    // its lifetime limit as its CanSpawn reads it now (below 0 none), MaxCountNotRead (see SpawnerRoom)
+    bool Unlimited;  // no lifetime limit the replay may count on: below 0, the cell's own, the cell with no property
+                     // connection at all (see SpawnerRoom, ReplayAskRefusal)
+    int Where;       // SpawnerIn_... (the replay asks a SpawnerIn_FreeRoam one only: see "The free-roam test")
+    int World;       // SpawnerIn_Mission: its world in g_FreeRoamWorlds (the server thread's, as the update that made
+                     // the note read it), else -1
+    unsigned char FenceMask;   // every fence it's in, a bit each (FenceBit)
   };
   struct SpawnedNote
   {
@@ -4491,7 +5178,9 @@ namespace
   };
   // StandIn_Cancelled: asked, then the playback stopped: taken out as soon as
   // its spawner makes it (or forgotten after SpawnWaitMs)
-  enum { StandIn_Wanted, StandIn_Asked, StandIn_Ready, StandIn_Failed, StandIn_Gone, StandIn_Cancelled };
+  // StandIn_Removing: the Pose window's, made, being taken out (MaxPoseRemovals an update)
+  enum { StandIn_Wanted, StandIn_Asked, StandIn_Ready, StandIn_Failed, StandIn_Gone, StandIn_Cancelled, StandIn_Removing };
+  const int MaxPoseRemovals = 16;
   struct StandIn
   {
     int Id;
@@ -4505,18 +5194,127 @@ namespace
     ULONGLONG WantedAt;
     __int64 Entity;                  // the stand-in (StandIn_Ready)
     float Place[3];
+    int Owner;                       // StandInOwner_Replay (AskStandIn), _Streets, _Pose (AskStandInFor)
+    __int64 OnlySpawner;             // non-zero: only this spawner is asked, once (AskStandInFor)
+    bool Taken;                      // the game's own character, taken by the Pose window (TakeGameCharacter): never
+                                     // taken out by the tools (RemoveStandIn gives it back, kept no more)
+    ULONGLONG NotBefore;             // not asked again before it (2026-11-29: its spawner destroyed, see StandInSpawnerGone)
+    bool FreeRoamLogged;             // the replay's: its template's spawners the free-roam test left out logged (once)
+    ULONGLONG WhereWaitSince;        // the replay's: since when it waits on spawners of its template whose place isn't
+                                     // known (0 not waiting; see "The free-roam test")
+    unsigned char AskFenceMask;      // its OnlySpawner's fences at its ask, by the latest notes (PoseSendDecision)
+    int AiKind;                      // its spawner's AI kind at the Spawn (SpawnAiKind)
+    std::vector<__int64> SentBefore; // its spawner's characters at the Spawn, its list's and its weak list's
+    int Denied;                      // its spawner got no AI player since: StandInNoAi_Reserve or _Cap, 0 none
+    bool DeniedNow;                  // ... since the last update
+    int NoAi;                        // made with no AI player: StandInNoAi_... (0 it has one)
+    bool Lent;                       // asked of a spawner the Pose window lent its template to
   };
+  // A spawner left asking after a character with no AI player (see "The AI players' cap"): the extras it makes are taken
+  // out, till its SpawnRequested reads clear
+  struct FloodWatch
+  {
+    __int64 Spawner;
+    int Owner;                       // whose stand-in it was asked for (StandInOwner_...), -1 the game's own
+    int Id;                          // that stand-in's
+    __int64 Ours;                    // the character that stand-in got, 0 none
+    std::vector<__int64> Known;      // never taken out: those there at the start or seen in its list since
+    std::vector<__int64> Extras;     // to be taken out
+    int Denials;                     // the updates it got no AI player in
+    bool DeniedNow;                  // in the last one
+    bool Served;
+    bool LeftAsking;                 // its request isn't the tools' to clear
+    bool Cleared;                    // ... was cleared by the tools
+    bool Over;                       // its request read clear: what's in Extras goes, no more are looked for
+    int Taken, TakenSaid;
+    ULONGLONG DeniedAt, SaidAt;
+    char Template[96];
+  };
+  // A stand-in's end, for StandInEnded (the last MaxEnds)
+  struct StandInEnd
+  {
+    int Id;
+    int Why;
+  };
+  const int MaxEnds = 1024;
 
   std::mutex g_StandInMutex;         // everything below
   std::vector<TemplateName> g_TemplateNames;
   std::vector<SpawnerNote> g_SpawnerNotes;
+  std::vector<int> g_RemoveIds;      // RemoveStandIn's, taken by the server's next update
   std::vector<SpawnedNote> g_SpawnedNotes;
   ULONGLONG g_SpawnedNotedAt = 0;
-  std::vector<StandIn> g_StandIns;
+  std::vector<StandIn> g_StandIns;   // (by Id, rising)
+  std::vector<FloodWatch> g_FloodWatches;
+  bool g_FloodsServed = false;             // ServeFloods works on copies of them
+  std::vector<__int64> g_GoneMeanwhile;    // ... the characters destroyed since it took them
+  bool g_GoneMissed = false;               // ... one not noted there (out of memory): the extras left are left alone
   int g_NextStandIn = 1;
   bool g_RemoveStandIns = false;
+  unsigned g_WatchOwners = 0;        // WatchSpawnersFor's: a bit per owner
+  unsigned g_RealTemplateOwners = 0; // KSEC in the streets: WantRealTemplates' (a bit per owner)
+  std::vector<std::pair<int, int>> g_EffectivePairs, g_EffectivePairsNew;   // data -> effective templates seen (logged once)
+  bool g_NotesForPose = false;   // the notes were built for the Pose window (its template read wanted; under g_StandInMutex)
+  StandInEnd g_Ends[MaxEnds] = {};
+  int g_NextEnd = 0;
   std::atomic<bool> g_WatchSpawners{ false };
   std::atomic<bool> g_StandInWork{ false };   // the server's update has something to do
+  std::atomic<bool> g_ReplayStandIns{ true };   // the playing replay's stand-ins are on (SetReplayPlaying's standIns)
+
+  // The free-roam test's (the server's thread's only: ReplayServerUpdate and what it calls; see "The free-roam test"):
+  // the missions' worlds and approach worlds read last, and the SubWorldDatas and the spawners looked at since (all
+  // three made afresh with each read of the worlds, once a second)
+  struct FreeRoamWorld
+  {
+    char Bundle[160];
+    char Mission[96];
+    bool Approach;   // the mission's PreMissionSubLevel (its approach world), else its SubLevel (its world)
+    unsigned Hash;   // of Bundle, its letters folded to lower case (FoldedHash)
+  };
+  struct SubWorldSeen
+  {
+    __int64 Data;
+    int World;       // its index in g_FreeRoamWorlds, -1 none (free roam), SeenNameUnread: its name couldn't be read
+    bool Level;      // the level's own LevelData (g_LevelDataCode), not a sub-level's SubWorldData
+    char Name[160];
+  };
+  struct SpawnerWhereSeen
+  {
+    __int64 Owner;   // its [+ 0x28] then (EntityOwner): a spawner made again at its address has another
+    int Where;       // SpawnerIn_...
+    int World;
+    int Holder;      // its innermost SubWorldData's index in g_SubWorldsSeen, -1 none
+  };
+  // What an update's look found, for its CT.log summary (LogFreeRoam)
+  struct FreeRoamSummary
+  {
+    int Roaming;       // in free roam
+    int LevelHeld;     // of those, held by the level's own LevelData (no sub-level's SubWorldData in their chain)
+    int InWorlds;      // in a mission's world or approach world
+    int NotRead;       // their sub-level not read
+    int PastCap;       // past the SubWorldDatas looked at
+    int FirstWorld;    // the first in a mission's world: its world's index in g_FreeRoamWorlds, -1 none
+    int FirstHolder;   // the first in free roam (one held by a sub-level first): its holder in g_SubWorldsSeen, -1 none
+    __int64 FirstUnread;
+  };
+  std::vector<FreeRoamWorld> g_FreeRoamWorlds;
+  std::vector<SubWorldSeen> g_SubWorldsSeen;
+  std::unordered_map<__int64, int> g_SubWorldsSeenAt;              // a SubWorldData -> its index in g_SubWorldsSeen
+  std::unordered_map<__int64, SpawnerWhereSeen> g_SpawnerWheres;   // a spawner -> where it was found to live
+
+  // Under g_StandInMutex
+  void NoteEnd(int id, int why)
+  {
+    g_Ends[g_NextEnd] = { id, why };
+    g_NextEnd = (g_NextEnd + 1) % MaxEnds;
+  }
+
+  // The log's start for a stand-in's lines: the replay's, KSEC streets' and the Pose window's own
+  char const* StandInWho(int owner)
+  {
+    return owner == util::hooks::StandInOwner_Pose ? "Pose: spawn, stand-in" : owner == util::hooks::StandInOwner_Streets ?
+      "KSEC streets: stand-in" : "Replay: stand-in";
+  }
 
   char const* ShortTemplateName(char const* name)
   {
@@ -4539,6 +5337,13 @@ namespace
       memcpy(out, first + 1, length);
       out[length] = 0;
     }
+  }
+
+  // ReadSpawner's and ReadAssetName's words for a template they couldn't read (2026-11-22: never offered by the Pose
+  // window, nor asked for by it)
+  bool IsPlaceholderTemplate(char const* name)
+  {
+    return !name || !name[0] || !strcmp(name, "(none)") || !strcmp(name, "?");
   }
 
   // A spawn template no stand-in is ever made of, nor taken from (2026-10-27
@@ -4598,18 +5403,27 @@ namespace
     return index >= 0 && index < (int)g_TemplateNames.size() ? ShortTemplateName(g_TemplateNames[index].Name) : "?";
   }
 
-  // A spawner's characters (on the server's thread, where the list changes)
-  int ReadSpawned(__int64 spawner, __int64* out, int max)
+  // A spawner's characters, its list's or (weak) those it let go, at most max written; null out: how many there are (on
+  // the server's thread, where the lists change). 0 for none, or a list that can't be right (over MaxListRead)
+  int ReadSpawnedList(__int64 spawner, bool weak, __int64* out, int max)
   {
+    int offset = weak ? WeakListOffset : SpawnedListOffset;
     __try
     {
-      __int64 const* begin = *(__int64 const* const*)(spawner + SpawnedListOffset);
-      __int64 const* end = *(__int64 const* const*)(spawner + SpawnedListOffset + 8);
-      if (!begin || end < begin)
+      unsigned __int64 begin = *(unsigned __int64 const*)(spawner + offset), end = *(unsigned __int64 const*)(spawner + offset + 8);
+      if (!begin || end < begin || (end - begin) / 8 > (unsigned __int64)MaxListRead)
         return 0;
-      int count = 0;
-      for (__int64 const* at = begin; at < end && count < max; ++at)
-        out[count++] = *at;
+      int count = 0, all = (int)((end - begin) / 8);
+      if (!out)
+        return all;
+      for (int i = 0; i < all && count < max; ++i)
+      {
+        __int64 entry = ((__int64 const*)begin)[i];
+        if (weak)
+          entry = entry ? *(__int64 const*)entry : 0;
+        if (!weak || entry)
+          out[count++] = weak ? entry - TokenCharacter : entry;
+      }
       return count;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -4618,26 +5432,194 @@ namespace
     }
   }
 
-  // Whether a spawner with alive characters has room for one more (true when
-  // its limits can't be read: the game's own checks still decide)
-  bool SpawnerRoom(__int64 spawner, int alive)
+  // ... all of them, added to out; how many
+  int AddSpawned(__int64 spawner, bool weak, std::vector<__int64>& out)
   {
+    int all = ReadSpawnedList(spawner, weak, nullptr, 0);
+    if (all <= 0)
+      return 0;
+    size_t first = out.size();
+    out.resize(first + all);
+    int count = ReadSpawnedList(spawner, weak, out.data() + first, all);
+    out.resize(first + count);
+    return count;
+  }
+
+  // Whether a spawner with alive characters has room for one more (true when
+  // its limits can't be read: the game's own checks still decide). maxCountOut,
+  // unlimitedOut (if given; 2026-11-29): its MaxCount as its CanSpawn reads it
+  // now (MaxCountNotRead when it can't be read), and whether that's no lifetime
+  // limit the replay may count on: below 0, the cell's own value, and the cell
+  // with no property connection at all (one, set or not yet, may give another
+  // value later: see ReplayAskRefusal)
+  bool SpawnerRoom(__int64 spawner, int alive, int* maxCountOut = nullptr, bool* unlimitedOut = nullptr)
+  {
+    if (maxCountOut)
+      *maxCountOut = MaxCountNotRead;
+    if (unlimitedOut)
+      *unlimitedOut = false;
     if (!g_SpawnerLimitsCode)
       return true;
-    auto cell = [](__int64 at) {
+    // (source: 0 no value; 1 the cell's own, with no property connection; 2 through a property connection, the link's,
+    // its + 0x1C with 0x40; 3 a property connection whose + 0x1C has no 0x40: the cell's own value is read for now, as
+    // the game's cell reader 0x142A424B0 does on each check, and the connection may give another later [inferred]. The
+    // cell is filled once, at the spawner's init: 0x14338AE9F calls the MaxCount getter 0x1446BEB40, which gives its
+    // filler 0x142A46F80 the data's + 0x144 (0x1446BEB54); the filler stores that at the cell's + 8 (0x142A46FA5) and
+    // the connection it finds at + 0 (0x142A46FD7); 0x14338AEB5 copies the cell to the spawner's + 0x270 [read in image])
+    auto cell = [](__int64 at, int* source) {
       __int64 link = *(__int64 const*)at;
-      int const* value = link && (*(BYTE const*)(link + 0x1C) & 0x40) ? *(int const* const*)link : *(int const* const*)(at + 8);
+      bool linked = link && (*(BYTE const*)(link + 0x1C) & 0x40);
+      int const* value = linked ? *(int const* const*)link : *(int const* const*)(at + 8);
+      *source = !value ? 0 : linked ? 2 : link ? 3 : 1;
       return value ? *value : -1;
     };
     __try
     {
+      int countSource = 0, aliveSource = 0;
       int total = *(int const*)(spawner + SpawnedTotalOffset);
-      int maxCount = cell(spawner + MaxCountCellOffset), maxAlive = cell(spawner + MaxAliveCellOffset);
+      int maxCount = cell(spawner + MaxCountCellOffset, &countSource), maxAlive = cell(spawner + MaxAliveCellOffset, &aliveSource);
+      if (maxCountOut && countSource)
+        *maxCountOut = maxCount;
+      if (unlimitedOut)
+        *unlimitedOut = countSource == 1 && maxCount < 0;
       return (maxCount < 0 || total < maxCount) && (maxAlive < 0 || alive < maxAlive);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
       return true;
+    }
+  }
+
+  // Whether the replay may ask a noted spawner for a stand-in (2026-11-29, Research_Replay_Spawners_2026-11-25.md F1 /
+  // F2, read in the image): ReplayAsk_Yes only for one with no lifetime limit. A spawn adds one to the spawner's total
+  // for good (+ 0xF4: 0x143390EC4; the only other write is its saved state's "SpawnCount" restore, 0x14338B017), and its
+  // CanSpawn (0x1433804A0) refuses once the total reaches a MaxCount of 0 or more: a stand-in from it would be one of the
+  // game's own spawns fewer while that spawner lives (its OnAllSpawned, 0x143387EBD, fired by the stand-in's spawn when
+  // that's the last of its MaxCount; its OnAllKilled, its kills at + 0x2F0 reaching MaxCount at 0x14338ACED, never).
+  // Below 0 is no limit (CanSpawn's js, 0x14338050F), and then OnAllKilled can't fire at all [inferred: its kills not
+  // below 0, no restore of a negative count traced]. ReplayAsk_Unsure: its MaxCount has a property connection (set or
+  // not yet: what it gives later isn't known) or can't be read (so none is asked while the limits' code isn't as known).
+  // The total is never written back (the game saves and restores it). KSEC in the streets and the Pose window ask a
+  // given spawner and don't come here.
+  // 2026-11-29, round 2 and its fix-up: one with no lifetime limit is left to the game too when a Spawn would start its
+  // own spawning (see AutoCancelNow, "What came of the replay's Spawn"). ReplayAsk_Cancelled: its auto-spawn is
+  // cancelled (its IsAutoSpawnCancelled set, whatever its AutoSpawn): a Spawn let through clears that bit, and then it
+  // could spawn by itself (with its AutoSpawn on, after each one it makes; or when its InitialAutoSpawn or MaxCount
+  // changes, as 0x14338DBE0 reads it [inferred], which the bit holds back while it's set). ReplayAsk_AutoIdle: not
+  // cancelled, no spawn on its way and its AutoSpawn on (as the level's Unspawn, by its hash, leaves one; or its
+  // update, which clears bit 3 when 0x1433925E0 and its earlier CanSpawn result both give 0 (0x14339209D,
+  // 0x143392150 - 0x143392155; [inferred]: nothing left for it to make); or a saved state's restore; or one not
+  // started yet): a Spawn would have it spawn by itself after. ReplayAsk_OnWay (round 3): not cancelled, a spawn on
+  // its way and its AutoSpawn off (a Spawn let through earlier, the game's or one given up; its InitialAutoSpawn's
+  // start; or a saved state's restore; one bit for all): the first one it makes would be taken from what asked for
+  // it. ReplayAsk_CancelUnknown: that couldn't be told. The lifetime limit is tested first: one with both is counted
+  // for its limit.
+  enum { ReplayAsk_Yes = 0, ReplayAsk_Limit, ReplayAsk_Unsure, ReplayAsk_Cancelled, ReplayAsk_CancelUnknown,
+    ReplayAsk_AutoIdle, ReplayAsk_OnWay };
+  int ReplayAskRefusal(SpawnerNote const& n)
+  {
+    if (!n.Unlimited)
+      return n.MaxCount >= 0 ? ReplayAsk_Limit : ReplayAsk_Unsure;
+    return n.AutoCancel == AutoCancel_No ? ReplayAsk_Yes : n.AutoCancel == AutoCancel_On ? ReplayAsk_Cancelled :
+      n.AutoCancel == AutoCancel_Idle ? ReplayAsk_AutoIdle : n.AutoCancel == AutoCancel_OnWay ? ReplayAsk_OnWay :
+      ReplayAsk_CancelUnknown;
+  }
+
+  // The replay's "Spawn sent" words for its spawner's MaxCount (2026-11-29: by its value, as its notes read it)
+  char const* MaxCountText(int maxCount, char* out, size_t size)
+  {
+    if (maxCount == MaxCountNotRead)
+      strcpy_s(out, size, "not read (not expected: see ReplayAskRefusal)");
+    else if (maxCount < 0)
+      sprintf_s(out, size, "%d (no lifetime limit: below 0, its CanSpawn doesn't stop it for its total)", maxCount);
+    else
+      sprintf_s(out, size, "%d (a lifetime limit: a character made for this is one of its spawns for good; not expected, see "
+        "ReplayAskRefusal)", maxCount);
+    return out;
+  }
+
+  bool EffectiveCodeKnown()
+  {
+    if (g_EffectiveCode < 0)
+    {
+      BYTE const* b = (BYTE const*)g_gameHandle;
+      __int64 base = (__int64)g_gameHandle;
+      bool ok = false;
+      __try
+      {
+        ok = *(__int64 const*)(base + SpawnerVTableRva + SpawnerSpawnSlot * 8) == base + SpawnerSpawnRva &&
+          !memcmp(b + EffectiveReadRva, EffectiveReadBytes, sizeof(EffectiveReadBytes)) &&
+          !memcmp(b + EffectiveReadRva2, EffectiveReadBytes2, sizeof(EffectiveReadBytes2)) &&
+          !memcmp(b + TemplateGetterRva, TemplateGetterBytes, sizeof(TemplateGetterBytes)) &&
+          !memcmp(b + IndexGetterRva, IndexGetterBytes, sizeof(IndexGetterBytes)) &&
+          !memcmp(b + SpawnContextRva, SpawnContextBytes, sizeof(SpawnContextBytes)) &&
+          b[PropertyGetterRva] == 0x48 && b[PropertyGetterRva + 1] == 0x8B && b[PropertyGetterRva + 2] == 0x01;
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER)
+      {
+        ok = false;
+      }
+      g_EffectiveCode = ok ? 1 : 0;
+      if (ok)
+        util::log::Write("Pose: spawning: the spawners' own template read (their spawn's, slot 40) is as read: the Pose window "
+          "lists the template each spawner really makes");
+      else
+        util::log::Warning("Pose: spawning: the spawners' own template read isn't as read: the Pose window lists each "
+          "spawner's data template (a citizen spawner's look may differ)");
+    }
+    return g_EffectiveCode == 1;
+  }
+
+  typedef __int64(__fastcall* tSpawnContext)(__int64, void*);
+  typedef __int64(__fastcall* tPropertyGetter)(__int64, void*, void*);
+  typedef __int64(__fastcall* tCellRead)(void*);
+
+  // The template the spawner's spawn would make now (its asset), as its slot 40 reads it; 0 none; -1 the read faulted.
+  // index: its SpawnTemplateIndex. Server thread.
+  __int64 EffectiveTemplate(__int64 spawner, int* index)
+  {
+    __int64 base = (__int64)g_gameHandle;
+    *index = 0;
+    __try
+    {
+      __int64 data = *(__int64 const*)(spawner + 0x30), owner = *(__int64 const*)(spawner + 0x28);
+      if (data < 0x10000 || owner < 0x10000)
+        return 0;
+      alignas(16) BYTE context[0x40] = {};
+      alignas(16) __int64 cell[4] = {};
+      ((tSpawnContext)(base + SpawnContextRva))(owner, context);
+      __int64 at = ((tPropertyGetter)(base + IndexGetterRva))(data, cell, context);
+      int const* value = (int const*)((tCellRead)(base + PropertyGetterRva))((void*)at);
+      int i = value ? *value : 0;
+      *index = i;
+      if (i == 3)
+        return *(__int64 const*)(data + 0x1A8);
+      if (i == 2)
+        return *(__int64 const*)(data + 0x1A0);
+      alignas(16) BYTE context2[0x40] = {};
+      alignas(16) __int64 cell2[4] = {};
+      ((tSpawnContext)(base + SpawnContextRva))(owner, context2);
+      at = ((tPropertyGetter)(base + TemplateGetterRva))(data, cell2, context2);
+      return ((tCellRead)(base + PropertyGetterRva))((void*)at);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return -1;
+    }
+  }
+
+  // KSEC in the streets: whether the spawner's data has a Template2 or Template3 (+ 0x1A0 / + 0x1A8: its spawn may make
+  // another than its data's Template by its SpawnTemplateIndex)
+  bool HasOtherTemplates(__int64 spawner)
+  {
+    __try
+    {
+      __int64 data = *(__int64 const*)(spawner + 0x30);
+      return data > 0x10000 && (*(__int64 const*)(data + 0x1A0) || *(__int64 const*)(data + 0x1A8));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return false;
     }
   }
 
@@ -4688,7 +5670,734 @@ namespace
 
   void UpdateStandInWork()
   {
-    g_StandInWork = g_WatchSpawners || !g_StandIns.empty() || g_RemoveStandIns;
+    g_StandInWork = g_WatchSpawners || !g_StandIns.empty() || g_RemoveStandIns || !g_RemoveIds.empty() ||
+      !g_FloodWatches.empty();
+  }
+
+  // Under g_StandInMutex: that stand-in, null when it isn't listed
+  StandIn* StandInOf(int id)
+  {
+    auto it = std::lower_bound(g_StandIns.begin(), g_StandIns.end(), id, [](StandIn const& s, int want) { return s.Id < want; });
+    return it != g_StandIns.end() && it->Id == id ? &*it : nullptr;
+  }
+
+  // Under g_StandInMutex: its extras are being taken out (no Spawn is sent to it meanwhile, any owner's)
+  bool FloodWatched(__int64 spawner)
+  {
+    for (FloodWatch const& w : g_FloodWatches)
+      if (w.Spawner == spawner)
+        return true;
+    return false;
+  }
+
+  // A replay stand-in whose spawner the game destroyed is asked again no sooner than this (2026-11-29, F4: see
+  // StandInSpawnerGone; a choice, not read in the image: the notes' own period, SpawnedNoteMs)
+  const ULONGLONG SpawnerGoneWaitMs = 1000;
+
+  // What came of the replay's Spawn (2026-11-29, F5 of Research_Replay_Spawners_2026-11-25.md; read only). SendSpawn
+  // calls the spawner's own handler, PamServerCharacterSpawnEntity's (slot 4, 0x143958790). For Spawn it asks
+  // 0x143386A40(the spawner) first (when it gives 0 the pool isn't asked, 0x1439587AE - 0x1439587B0: it gives the dword
+  // [[X + 0x40] + 0xB8], X what a lookup by the spawner's data and the hash 0x84B9DE3F finds, 0x143115190 (a property
+  // connection's [inferred]), else the data's + 0x18, and 0 with neither, 0x143386A54 - 0x143386AAD; what that dword
+  // means isn't known, and no string in the image has that hash; read before the replay's Spawn when its pool reads
+  // full or can't be read, SpawnPoolAsked, since 2026-11-29, round 3), then the AI coordinator's pool, 0x14392D710(the
+  // AI manager [[0x142548710] - 0x30 + 0x608], the spawner) (0x1439587A9 - 0x1439587DA). Only when the pool says yes,
+  // or isn't asked, does it go on to ServerCharacterSpawnEntity's handler 0x143382D20, which ends in ServerSpawnEntity's
+  // 0x143383D40 (at 0x143382EA1). There (at 0x143383DB4), unless its data's QueueSpawnEvent (+ 0x180) is set, it goes on
+  // only when its CanSpawn (0x1433804A0, with its listeners' say) allows and its at-once limit (0x143388DD0) isn't
+  // reached (0x143383DD3 - 0x143383DEA); then (at 0x143383DF0) it sets its SpawnRequested bit (+ 0x108 bit 3) and clears
+  // bit 4 (IsAutoSpawnCancelled: the bits named by its saved state's restore, slot 13, 0x14338AF46 - 0x14338AF9D), and
+  // puts it on the spawners' update list (0x143174360 at 0x143383E5A; not when a context bit, meaning unknown, is set or
+  // it's listed already, 0x143383E26 - 0x143383E4A). It makes no character at once: the spawn step (slot 34,
+  // 0x14339170F) makes one only while the bit is set, and after each one the bit is set to its AutoSpawn (its getter's:
+  // the data's + 0x17F, or a property connection's; 0x143387EE2 - 0x143387F21, ServerSpawnEntity's slot 40: on its path
+  // for a fifth argument of 0, 0x143387E75; the other path, 0x143387F29, leaves the bit as it is, and it and who passes
+  // one aren't traced), bit 4 not looked at there. So a Spawn to a spawner whose auto-spawn was cancelled (the event
+  // 0x448B6017, CancelAutoSpawn by its hash, sets bit 4 and clears bit 3, 0x143383FB3; sent by the level's event links
+  // [inferred]) has it spawn by itself again when its AutoSpawn is on, and so does one with its AutoSpawn on and no
+  // spawn on its way (the event 0xCE486545, Unspawn by its hash, destroys its characters, clears bit 3 and takes it off
+  // the update list, 0x143383E76 - 0x143383F83, bit 4 left as it is; its update clears bit 3 when 0x1433925E0 and its
+  // earlier CanSpawn result both give 0 (0x14339209D, 0x143392150 - 0x143392155; [inferred]: nothing left for it to
+  // make; 0x1433925E0 calls the spawn step, slot 34, at 0x14339260F, which calls CanSpawn at 0x143391744 -
+  // 0x14339174B); a saved state's restore sets bit 3 to its "SpawnRequested", 0x14338AF46 - 0x14338AF79; or one not
+  // started yet). The replay's choice leaves both out (2026-11-29, round 2 and its fix-up: AutoCancelNow,
+  // ReplayAskRefusal; its bits read in the same server update, on this thread, before the send), so SentHow_AutoSpawn
+  // isn't expected for the replay's Spawn. It leaves out one with a spawn on its way and its AutoSpawn off too (round
+  // 3): the first one it makes would be taken from what asked for it (round 4: unless one of the tools' own stand-ins
+  // is asked or cancelled of it: busy, waited on).
+  // The pool (its fields named by their records, 0x1428FFDE0 - 0x1428FFE70) says no when the spawner's group's pool is at
+  // its MaxGroupTypeCount (+ 0x14; counted as SpawnPoolRoom counts it), taking out one of its AIs fails (0x14392D3F0) and
+  // its ForceAllowSpawn (+ 0x24) is off (0x14392D79E - 0x14392D7BC). Then, with its QueueSpawnRequests (+ 0x25) off, the
+  // Spawn is dropped; with it on, a handle to the spawner is put on the AI manager's list at + 0x38 / + 0x40 (0x18 bytes
+  // an entry: the handle, the pool; one entry a spawner; 0x14392D7CB - 0x14392D86D). The manager's update (0x143937030)
+  // asks the pool again for each entry every 0.5 s (0x141A01E60) and, once it says yes, takes the entry off and sends
+  // the spawner Spawn again through its slot 4 (0x1439370BF - 0x143937117); an entry older than the pool's
+  // SpawnRequestTimeout (+ 0x20) is taken off (0x14393712B - 0x14393714F) [read in image: GameImage_2026-11-15; which
+  // thread runs that update isn't read: the pool takes no lock, so the list is read here with none, in __try].
+  // With the pool full, the gate first calls 0x14392D3F0 (at 0x14392D7AC, before its ForceAllowSpawn test): for an AI
+  // of that pool that 0x143932C10 picks, it calls [[manager + 0x30]]'s + 0xC0 on it and says yes (0x14392D487 -
+  // 0x14392D497) [read in image; that this takes the AI out of the level was seen in game, 11-16
+  // 02:32]. So the replay's Spawn isn't sent while the spawner's group's pool reads full, or can't be read, a spawn on
+  // its way or not (2026-11-29, round 2 fix-up: SpawnSkipNow, read just before it; another spawner may be tried at
+  // once, as for one turned down), unless 0x143386A40 gives 0 for it (round 3: SpawnPoolAsked, called then, on this
+  // thread, as the handler calls it next: the pool isn't asked, so it's sent; another vtable or a fault keeps the
+  // skip); with the pool's code not as known (g_SpawnPoolCode) it's sent as before, the pool unread.
+  // So, read just before and just after the send: SentHow_OthersOnWay, the bit set before (one bit for all: the first
+  // one it makes is taken; round 3: the replay's choice asks such a one only with its AutoSpawn on); SentHow_AutoSpawn
+  // or SentHow_Alone, set by it (it spawns by itself, or not;
+  // SentHow_SetNoAuto: its AutoSpawn couldn't be read). The bit clear after: SentHow_PoolQueued, the spawner on the
+  // manager's list (one may come when the pool has room); SentHow_Refused, not on it, and its pool known to have had
+  // room before it, or not to hold it back, or not asked (its CanSpawn or its at-once limit said no: nothing on its way,
+  // so another spawner may be tried at once); SentHow_PoolFull, not on it, its pool full before it (not expected since
+  // the fix-up: no Spawn is sent then); SentHow_NotSet, the list not read after it (or, the pool's code not as known,
+  // neither read). All but Refused wait SpawnWaitMs for one, as before. SentHow_Unread: not read.
+  // A Spawn given up (made none in SpawnWaitMs, or on its way when the playback is over) is NOT taken back: clearing the
+  // bit would cancel a Spawn the level sent that spawner meanwhile too (one bit for all: no tool can tell them apart
+  // without hooking the handler; RV2 of the 2026-11-29 review), and the manager's list isn't written either, so a
+  // character may still come of it later, as before.
+  const int SpawnerFlagsOffset = 0x108;          // its spawn state bits
+  const BYTE SpawnRequestedBit = 0x08;           // SpawnRequested
+  const BYTE AutoSpawnCancelledBit = 0x10;       // IsAutoSpawnCancelled
+  const int SpawnerDataAutoSpawnOffset = 0x17F;  // its data's AutoSpawn
+  const __int64 SpawnStepRva = 0x3391700;        // slot 34
+  const int SpawnStepSlot = 34;
+  const __int64 SpawnedAfterRva = 0x3387E40;     // ServerSpawnEntity's slot 40 (after each one made)
+  const __int64 AutoSpawnGetterRva = 0x46BD7D0;
+  // push rbx; sub rsp, 0x30; xor eax, eax; mov r10, r8; mov rbx, rdx; mov [rdx], rax; mov [rdx + 8], rax; lea rax,
+  // [rcx + 0x17F] (as the index's getter, IndexGetterBytes, with its + 0x1B0)
+  const BYTE AutoSpawnGetterBytes[] = { 0x53, 0x48, 0x83, 0xEC, 0x30, 0x31, 0xC0, 0x4D, 0x89, 0xC2, 0x48, 0x89, 0xD3, 0x48,
+    0x89, 0x02, 0x48, 0x89, 0x42, 0x08, 0x48, 0x8D, 0x81, 0x7F, 0x01, 0x00, 0x00 };
+  // The AI coordinator's pool (see above): the global whose value
+  // - 0x30 is the AI coordinator (its + 0x608 the AI manager); the pool's say, the ask before it, the manager's update;
+  // the group finder, the pool's count, its part for one group, the groups' vector, the spawn-on-its-way getter; the
+  // class ids whose spawn on its way counts; the manager's list (begin, end) and its entries' size
+  const __int64 SpawnPoolGlobalRva = 0x2548710, SpawnPoolGateRva = 0x392D710, SpawnPoolAskRva = 0x3386A40;
+  const __int64 SpawnPoolUpdateRva = 0x3937030, SpawnPoolGroupRva = 0x3931440, SpawnPoolCountRva = 0x3931AD0;
+  const __int64 SpawnPoolGroupCountRva = 0x3931B60, SpawnPoolGroupsRva = 0x2C91800, SpawnPoolPendingRva = 0x395A4D0;
+  const __int64 SpawnPoolClassRangeRva = 0x28577E8;
+  const int SpawnPoolManagerOffset = 0x608, SpawnPoolListOffset = 0x38, SpawnPoolEntrySize = 0x18;
+  const int PoolWalkBudget = 200000;            // group entries walked in one pool read, at most
+  typedef __int64(__fastcall* tSpawnPoolType)(__int64);
+  typedef int(__fastcall* tSpawnPoolAsk)(__int64);   // (0x143386A40, SpawnPoolAsked's; 2026-11-29, round 3)
+  bool g_SpawnRequestCode = false;               // the spawn state code above read as known (IsSpawnRequestCode)
+  bool g_SpawnPoolCode = false;                  // the pool's above read as known (IsSpawnPoolCode, 2026-11-29 fix-up)
+  bool g_AutoSpawnReadCode = false;              // and AutoSpawn read the game's way (IsAutoSpawnReadCode)
+  enum { SentHow_Unread = 0, SentHow_Alone, SentHow_AutoSpawn, SentHow_SetNoAuto, SentHow_OthersOnWay, SentHow_Refused,
+    SentHow_PoolQueued, SentHow_PoolFull, SentHow_NotSet };
+
+  // Its spawn state bits now (+ 0x108; server thread): false if it can't be read
+  bool ReadSpawnFlags(__int64 spawner, BYTE& flags)
+  {
+    __try
+    {
+      if (*(__int64 const*)spawner != (__int64)g_gameHandle + SpawnerVTableRva)
+        return false;
+      flags = *(BYTE const*)(spawner + SpawnerFlagsOffset);
+      return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return false;
+    }
+  }
+
+  // Its AutoSpawn, 1 on, 0 off, -1 not read (server thread): the way slot 40 reads it (a context from its [+ 0x28],
+  // 0x143149080; the getter 0x1446BD7D0 on its data, whose default is the data's + 0x17F; the cell reader 0x142A424B0:
+  // a property connection's value or the default; bit 0) when that code is as read, as EffectiveTemplate reads its
+  // index; else (fromData) its data's byte
+  int ReadAutoSpawn(__int64 spawner, bool& fromData)
+  {
+    __int64 base = (__int64)g_gameHandle;
+    fromData = false;
+    __try
+    {
+      __int64 data = *(__int64 const*)(spawner + 0x30), owner = *(__int64 const*)(spawner + 0x28);
+      if (data < 0x10000)
+        return -1;
+      if (g_AutoSpawnReadCode && owner >= 0x10000)
+      {
+        alignas(16) BYTE context[0x40] = {};
+        alignas(16) __int64 cell[4] = {};
+        ((tSpawnContext)(base + SpawnContextRva))(owner, context);
+        __int64 at = ((tPropertyGetter)(base + AutoSpawnGetterRva))(data, cell, context);
+        BYTE const* value = (BYTE const*)((tCellRead)(base + PropertyGetterRva))((void*)at);
+        if (value)
+          return (*value & 1) != 0;
+      }
+      fromData = true;
+      return (*(BYTE const*)(data + SpawnerDataAutoSpawnOffset) & 1) != 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return -1;
+    }
+  }
+
+  // What a Spawn would do to the spawner's own spawning (2026-11-29, round 2 and its fix-up; server thread, read only,
+  // for the replay's choice: see ReplayAskRefusal). AutoCancel_On: its IsAutoSpawnCancelled (+ 0x108 bit 4) set,
+  // whatever its AutoSpawn. AutoCancel_Idle: not set, no spawn on its way (its SpawnRequested, bit 3, clear) and its
+  // AutoSpawn on, read the game's way. AutoCancel_No: not set, and its AutoSpawn on with a spawn on its way (spawning by
+  // itself: the first one it makes is taken), or off with none. AutoCancel_OnWay (2026-11-29, round 3): not set, a
+  // spawn on its way and its AutoSpawn off (the game's own or one given up: one bit for all; the first one it makes
+  // would be taken from what asked for it). AutoCancel_NotRead: its bits can't be read, the spawn state code isn't the
+  // code the tools know (g_SpawnRequestCode), or (bit 4 clear) its AutoSpawn isn't read the game's way (ReadAutoSpawn:
+  // its data's byte only, which a property connection may override, or not read at all).
+  // Bit 4 [read in image: GameImage_2026-11-15]: the saved state's restore (slot 13, 0x14338AE50) names it
+  // ("IsAutoSpawnCancelled", 0x141B4F868, loaded at 0x14338AF69, its value put in bit 4 at 0x14338AF84 - 0x14338AF9D;
+  // bit 5 is "HasBeenInitialAutoSpawned", 0x141B4F880, 0x14338AF8D, 0x14338AFA8 - 0x14338AFC1). ServerSpawnEntity's
+  // handler sets it and clears SpawnRequested for the event 0x448B6017 (0x143383D69 - 0x143383D74, 0x143383FB3 -
+  // 0x143383FBA): CancelAutoSpawn by its djb2-xor hash (0x0DC320DE is Spawn's; the name isn't a string in the image),
+  // the value found only in three compares (0x142D459F6, 0x142D51C4A, 0x143383D69), so who sends it (the level's event
+  // links) is [inferred]. A Spawn the handler lets through clears it (0x143383DF7). A linear scan of 0x143380000 -
+  // 0x143394000 and 0x143950000 - 0x143962000 for + 0x108 found no other writer of the bit (the rest of the image not
+  // scanned) and two readers: 0x14338D03A, which reads it with that name as the restore does [inferred: the state's
+  // save], and 0x14338DBE0, the slot 2 of the vtable 0x141B4DDB0 (whose slot 4 is ServerSpawnEntity's handler
+  // 0x143383D40), which the Pam spawner's slot 2 (0x14338D8E0) calls first (0x14338D8F0). For the hashes of
+  // "InitialAutoSpawn" (0xDF4D1E6F) and "MaxCount" (0x18BD5492) it does nothing while bit 4 is set (0x14338DC5B); with
+  // it clear and its CanSpawn allowing, it lists the spawner (0x14338DCA3), then sets bits 3 and 5 when its
+  // InitialAutoSpawn (data + 0x17E, getter 0x1446BE900) is on and bit 5 clear (0x14338DCE5), else bit 3 when its
+  // AutoSpawn is on (0x14338DD51) [inferred: a property-change callback, by those names]. So a Spawn to a cancelled one
+  // could have it spawn by itself later even with its AutoSpawn off now.
+  int AutoCancelNow(__int64 spawner)
+  {
+    BYTE flags = 0;
+    if (!g_SpawnRequestCode || !ReadSpawnFlags(spawner, flags))
+      return AutoCancel_NotRead;
+    if (flags & AutoSpawnCancelledBit)
+      return AutoCancel_On;
+    bool fromData = false;
+    int autoSpawn = ReadAutoSpawn(spawner, fromData);
+    if (autoSpawn < 0 || fromData)
+      return AutoCancel_NotRead;
+    if (flags & SpawnRequestedBit)
+      return autoSpawn ? AutoCancel_No : AutoCancel_OnWay;
+    return autoSpawn ? AutoCancel_Idle : AutoCancel_No;
+  }
+
+  // The replay's words for those of its template left to the game for what a Spawn would do to their own spawning
+  // (ReplayAsk_Cancelled, ReplayAsk_AutoIdle, ReplayAsk_OnWay, ReplayAsk_CancelUnknown; 2026-11-29, round 2, its fix-up
+  // and round 3), each part only when there are some: "" when there are none
+  void CancelsText(int cancelled, int idle, int onWay, int unknown, char* out, size_t size)
+  {
+    out[0] = 0;
+    char part[480];
+    if (cancelled > 0)
+    {
+      _snprintf_s(part, sizeof(part), _TRUNCATE, "; %d whose auto-spawn is cancelled (its IsAutoSpawnCancelled, + 0x108 "
+        "bit 4, set, as a CancelAutoSpawn event, by its hash, sets it, or a saved state restores it: a Spawn let through "
+        "would clear it, and it could spawn by itself after: with its AutoSpawn on, or when its InitialAutoSpawn or "
+        "MaxCount changes [inferred])", cancelled);
+      strncat_s(out, size, part, _TRUNCATE);
+    }
+    if (idle > 0)
+    {
+      _snprintf_s(part, sizeof(part), _TRUNCATE, "; %d with its AutoSpawn on and no spawn on its way (its SpawnRequested, "
+        "+ 0x108 bit 3, clear, as an Unspawn event, by its hash, leaves it, or its update when 0x1433925E0 and its earlier "
+        "CanSpawn result both give 0 ([inferred]: nothing left for it to make), or a saved state's restore, or not started "
+        "yet: a Spawn let through would have it spawn by itself, its SpawnRequested set again after each one it makes)",
+        idle);
+      strncat_s(out, size, part, _TRUNCATE);
+    }
+    if (onWay > 0)
+    {
+      _snprintf_s(part, sizeof(part), _TRUNCATE, "; %d with a spawn on its way and its AutoSpawn off (its SpawnRequested, + "
+        "0x108 bit 3, set: a Spawn let through earlier, the game's or one given up, its InitialAutoSpawn's start, or a "
+        "saved state's restore; one bit for all: the first one it makes would be taken from what asked for it)", onWay);
+      strncat_s(out, size, part, _TRUNCATE);
+    }
+    if (unknown > 0)
+    {
+      _snprintf_s(part, sizeof(part), _TRUNCATE, "; %d whose spawn state couldn't be told (%s)", unknown, g_SpawnRequestCode ?
+        "its spawn state bits couldn't be read, or its AutoSpawn wasn't read the game's way" :
+        "the spawners' spawn state code isn't the code the tools know");
+      strncat_s(out, size, part, _TRUNCATE);
+    }
+  }
+
+  // The replay's all-tried line's words for those of its template on with room it left to the game (2026-11-29, round
+  // 2 fix-up; round 3: those with a spawn on its way and their AutoSpawn off), each kind only when there are some: ""
+  // when there are none. where: "" or " in free roam"
+  void LeftToGameText(int limited, int unsure, int cancelled, int idle, int onWay, int unknown, char const* where,
+    char* out, size_t size)
+  {
+    out[0] = 0;
+    int left = limited + unsure + cancelled + idle + onWay + unknown;
+    if (left <= 0)
+      return;
+    int const counts[] = { limited, unsure, cancelled, idle, onWay, unknown };
+    char const* const words[] = { "with a lifetime limit", "whose MaxCount has a property connection or can't be read",
+      "whose auto-spawn is cancelled", "with its AutoSpawn on and no spawn on its way",
+      "with a spawn on its way and its AutoSpawn off", "whose spawn state couldn't be told" };
+    char parts[480] = "";
+    for (int i = 0; i < 6; ++i)
+      if (counts[i] > 0)
+      {
+        char part[100];
+        _snprintf_s(part, sizeof(part), _TRUNCATE, "%s%d %s", parts[0] ? ", " : "", counts[i], words[i]);
+        strncat_s(parts, sizeof(parts), part, _TRUNCATE);
+      }
+    _snprintf_s(out, size, _TRUNCATE, " (%d more of its template on with room%s %s left to the game: %s)", left, where,
+      left == 1 ? "is" : "are", parts);
+  }
+
+  // A group cell's group ([[cell]] - 8), 0 if none
+  __int64 SpawnPoolCellGroup(__int64 cell)
+  {
+    if (!cell)
+      return 0;
+    __int64 p = *(__int64 const*)cell;
+    return p ? p - 8 : 0;
+  }
+
+  // The room in the AI pool of the spawner's group just before the replay's Spawn (see "What came of the replay's
+  // Spawn"; server thread, no lock, as the pool's own check runs; read only, each spawner's type through its slot 0 as
+  // the pool's count does): max - count; INT_MAX when the pool doesn't hold it back (no AI coordinator or manager: the
+  // handler doesn't ask it, 0x1439587B2 - 0x1439587CE; no group, no pool id, no pool: the pool says yes, 0x14392D733 -
+  // 0x14392D78D; no max); -1 not read (a fault, a list out of bounds). count / max: the pool's (-1 when it has no
+  // limit). Counted as the pool's gate counts it (0x143931AD0 / 0x143931B60: each spawner's made list in
+  // every group of that pool, + 1 for one of the class ids [0x1428577E8] - [0x1428577EA] with a spawn on its way). A
+  // member's type is asked of its slot 0 only when its vtable and that slot are inside the game's image (2026-11-29,
+  // round 2 fix-up: a freed one's memory may hold anything; else -1, not read)
+  int SpawnPoolRoom(__int64 spawner, int* count, int* max)
+  {
+    *count = *max = -1;
+    __int64 base = (__int64)g_gameHandle;
+    __try
+    {
+      IMAGE_NT_HEADERS const* nt = (IMAGE_NT_HEADERS const*)(base + ((IMAGE_DOS_HEADER const*)base)->e_lfanew);
+      __int64 end = base + nt->OptionalHeader.SizeOfImage;
+      __int64 coordinator = *(__int64 const*)(base + SpawnPoolGlobalRva);
+      if (!coordinator || coordinator == 0x30)
+        return INT_MAX;
+      __int64 manager = *(__int64 const*)(coordinator - 0x30 + SpawnPoolManagerOffset);
+      if (!manager)
+        return INT_MAX;
+      __int64 owner = *(__int64 const*)(manager + 0x30);
+      __int64 const* first = *(__int64 const* const*)(owner + 0x298);
+      __int64 const* last = *(__int64 const* const*)(owner + 0x2A0);
+      if (first == last)
+        return INT_MAX;   // (no group)
+      if (!first || last < first || (unsigned __int64)last - (unsigned __int64)first > 8 * 100000ull)
+        return -1;
+      // (a group of more than 4096 entries, or more than PoolWalkBudget in all the walks: not read)
+      int total = 0;
+      __int64 group = 0;
+      for (__int64 const* c = first; c < last && !group; ++c)
+      {
+        __int64 g = SpawnPoolCellGroup(*c);
+        if (!g)
+          continue;
+        int walked = 0;
+        for (BYTE const* e = *(BYTE const* const*)(g + 0x68); e && e < *(BYTE const* const*)(g + 0x70); e += 16)
+        {
+          if (++walked > 4096 || ++total > PoolWalkBudget)
+            return -1;
+          if (*(__int64 const*)e == spawner)
+          {
+            group = g;
+            break;
+          }
+        }
+      }
+      if (!group)
+        return INT_MAX;
+      unsigned id = *(unsigned const*)(*(__int64 const*)(group + 0x28) + 0x38);
+      if (!id)
+        return INT_MAX;
+      __int64 pools = *(__int64 const*)(*(__int64 const*)(manager + 0x28) + 0x18);
+      if (!pools)
+        return -1;
+      unsigned n = *(unsigned const*)(pools - 4);
+      if (n > 4096)
+        return -1;
+      __int64 pool = 0;
+      for (unsigned i = 0; i < n && !pool; ++i)
+      {
+        __int64 p = ((__int64 const*)pools)[i];
+        if (p && *(unsigned const*)(p + 0x10) == id)
+          pool = p;
+      }
+      if (!pool)
+        return INT_MAX;
+      unsigned most = *(unsigned const*)(pool + 0x14);
+      unsigned short lo = *(unsigned short const*)(base + SpawnPoolClassRangeRva);
+      unsigned short hi = *(unsigned short const*)(base + SpawnPoolClassRangeRva + 2);
+      unsigned made = 0;
+      for (__int64 const* c = first; c < last; ++c)
+      {
+        __int64 g = SpawnPoolCellGroup(*c);
+        if (!g || *(unsigned const*)(*(__int64 const*)(g + 0x28) + 0x38) != id)
+          continue;
+        int walked = 0;
+        for (BYTE const* e = *(BYTE const* const*)(g + 0x68); e && e < *(BYTE const* const*)(g + 0x70); e += 16)
+        {
+          if (++walked > 4096 || ++total > PoolWalkBudget)
+            return -1;
+          __int64 s = *(__int64 const*)e;
+          if (!s)
+            continue;
+          unsigned __int64 listBegin = *(unsigned __int64 const*)(s + 0x148), listEnd = *(unsigned __int64 const*)(s + 0x150);
+          if (listEnd < listBegin)
+            return -1;
+          made += (unsigned)((listEnd - listBegin) >> 3);
+          __int64 vtable = *(__int64 const*)s, slot0 = vtable >= base && vtable < end - 8 ? *(__int64 const*)vtable : 0;
+          if (slot0 < base || slot0 >= end)
+            return -1;
+          __int64 type = ((tSpawnPoolType)slot0)(s);
+          unsigned short classId = type ? *(unsigned short const*)(type + 0x28) : 0;
+          if (type && (unsigned)(classId - lo) <= (unsigned)(hi - lo) && (*(BYTE const*)(s + SpawnerFlagsOffset) &
+              SpawnRequestedBit))
+            ++made;
+        }
+      }
+      *count = (int)(std::min)(made, (unsigned)INT_MAX);
+      *max = most == 0xFFFFFFFFu ? -1 : (int)(std::min)(most, (unsigned)INT_MAX);
+      if (most == 0xFFFFFFFFu)
+        return INT_MAX;
+      return made >= most ? 0 : (int)(std::min)(most - made, (unsigned)INT_MAX - 1);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      *count = *max = -1;
+      return -1;
+    }
+  }
+
+  // Whether the AI manager's list holds the spawner (see "What came of the replay's Spawn"; server thread, no lock: the
+  // pool takes none; read only): 1 yes, 0 no (no AI manager: the pool isn't asked), -1 not read. An entry's handle
+  // points at the spawner's + 8 ([[entry]] - 8, as 0x14392D7FB - 0x14392D80F and 0x1439370A3 - 0x1439370B3 read it)
+  int SpawnPoolListed(__int64 spawner)
+  {
+    __int64 base = (__int64)g_gameHandle;
+    __try
+    {
+      __int64 coordinator = *(__int64 const*)(base + SpawnPoolGlobalRva);
+      if (!coordinator || coordinator == 0x30)
+        return 0;
+      __int64 manager = *(__int64 const*)(coordinator - 0x30 + SpawnPoolManagerOffset);
+      if (!manager)
+        return 0;
+      BYTE const* first = *(BYTE const* const*)(manager + SpawnPoolListOffset);
+      BYTE const* last = *(BYTE const* const*)(manager + SpawnPoolListOffset + 8);
+      if (first == last)
+        return 0;
+      if (!first || last < first || (last - first) % SpawnPoolEntrySize || last - first > SpawnPoolEntrySize * 4096)
+        return -1;
+      for (BYTE const* e = first; e < last; e += SpawnPoolEntrySize)
+      {
+        __int64 handle = *(__int64 const*)e;
+        __int64 at = handle ? *(__int64 const*)handle : 0;
+        if (at && at - 8 == spawner)
+          return 1;
+      }
+      return 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return -1;
+    }
+  }
+
+  // Whether the spawner's own handler asks the AI coordinator's pool for its Spawn (2026-11-29, round 3: see "What came
+  // of the replay's Spawn"; server thread, no tools lock held): 0x143386A40(the spawner), called as the handler calls
+  // it first (0x1439587A9), which goes past the pool when it gives 0 (0x1439587B0). 1 asked, 0 not, -1 not read
+  // (another vtable, or a fault)
+  int SpawnPoolAsked(__int64 spawner)
+  {
+    __int64 base = (__int64)g_gameHandle;
+    __try
+    {
+      if (*(__int64 const*)spawner != base + SpawnerVTableRva)
+        return -1;
+      return ((tSpawnPoolAsk)(base + SpawnPoolAskRva))(spawner) ? 1 : 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return -1;
+    }
+  }
+
+  // The replay's Spawn, read just before it (server thread, no lock): its spawn state bits (Read: read, the spawn state
+  // code as known), its AI pool's room (SpawnPoolRoom's, -1 not read; PoolRead: asked, the pool's code as known; a
+  // spawn on its way or not, 2026-11-29, round 2 fix-up: see SpawnSkipNow; round 3: INT_MAX when its handler doesn't
+  // ask the pool), whether its handler asks the pool (PoolAsked: SpawnPoolAsked's, read only when the room reads 0 or
+  // can't be read; -1 else) and, with no spawn on its way, whether the manager's list held it (-1 not read)
+  struct SpawnBefore
+  {
+    bool Read;
+    BYTE Flags;
+    bool PoolRead;
+    int PoolRoom, PoolCount, PoolMax;
+    int PoolAsked;
+    int Listed;
+  };
+  void ReadSpawnBefore(__int64 spawner, SpawnBefore& before)
+  {
+    before = {};
+    before.PoolRoom = before.PoolCount = before.PoolMax = before.PoolAsked = before.Listed = -1;
+    before.Read = g_SpawnRequestCode && ReadSpawnFlags(spawner, before.Flags);
+    if (!g_SpawnPoolCode)
+      return;
+    before.PoolRead = true;
+    before.PoolRoom = SpawnPoolRoom(spawner, &before.PoolCount, &before.PoolMax);
+    if (before.PoolRoom <= 0)
+    {
+      before.PoolAsked = SpawnPoolAsked(spawner);
+      if (before.PoolAsked == 0)
+        before.PoolRoom = INT_MAX;   // (its handler doesn't ask the pool: the pool doesn't hold it back)
+    }
+    if (before.Read && !(before.Flags & SpawnRequestedBit))
+      before.Listed = SpawnPoolListed(spawner);
+  }
+
+  // Whether the replay's Spawn is held back (2026-11-29, round 2 fix-up and round 3; read just before it, see "What came
+  // of the replay's Spawn"): SpawnSkip_PoolFull, its group's AI pool full and its handler asking the pool, or that not
+  // read (its gate would first try to take one of the pool's AIs out for it); SpawnSkip_PoolUnread, the pool's room
+  // couldn't be read, the same; SpawnSkip_No else (its handler not asking the pool: PoolRoom INT_MAX), and when the
+  // pool's code isn't as known (sent as before, the pool not read); SpawnSkip_Quitting, the Pose window's and KSEC in the
+  // streets' while the game quits (pose_spawn::Quitting: none tried again)
+  enum { SpawnSkip_No = 0, SpawnSkip_PoolFull, SpawnSkip_PoolUnread, SpawnSkip_PoseBits, SpawnSkip_PoseWorld,
+    SpawnSkip_Quitting };
+  int SpawnSkipNow(SpawnBefore const& before)
+  {
+    if (!before.PoolRead)
+      return SpawnSkip_No;
+    return before.PoolRoom == 0 ? SpawnSkip_PoolFull : before.PoolRoom < 0 ? SpawnSkip_PoolUnread : SpawnSkip_No;
+  }
+
+  // The Pose window's Spawn read just before it (server thread, reads only): SpawnSkip_PoseBits on + 0x108 bits 3 or 4,
+  // or on its AutoSpawn on or not read the game's way but for route W's world spawner (its only fence 0x5057)
+  int PoseSendVerdict(bool read, BYTE flags, int autoSpawn, bool fromData, unsigned char fenceMask, char* why, size_t size)
+  {
+    char const* text = nullptr;
+    if (!read)
+      text = "its spawn state bits couldn't be read (+ 0x108; or the spawners' spawn state code isn't the code the tools "
+        "know)";
+    else if (flags & SpawnRequestedBit)
+      text = "a spawn of the game's is on its way (its SpawnRequested, + 0x108 bit 3, set: one bit for all, the first one it "
+        "makes would be taken from what asked for it)";
+    else if (flags & AutoSpawnCancelledBit)
+      text = "its auto-spawn is cancelled (its IsAutoSpawnCancelled, + 0x108 bit 4, set: the Spawn would clear it, a flag "
+        "the save keeps)";
+    else if (fenceMask != FenceWorldBit && autoSpawn > 0)
+      text = "its AutoSpawn is on (it would spawn by itself after each one it makes)";
+    else if (fenceMask != FenceWorldBit && (autoSpawn < 0 || fromData))
+      text = "its AutoSpawn couldn't be read the game's way (only its data's byte, which a property connection may "
+        "override, or not at all)";
+    if (!text)
+    {
+      if (size)
+        why[0] = 0;
+      return SpawnSkip_No;
+    }
+    strncpy_s(why, size, text, _TRUNCATE);
+    return SpawnSkip_PoseBits;
+  }
+  int PoseSendSkip(__int64 spawner, unsigned char fenceMask, char* why, size_t size)
+  {
+    BYTE flags = 0;
+    bool read = g_SpawnRequestCode && ReadSpawnFlags(spawner, flags);
+    bool fromData = false;
+    int autoSpawn = read ? ReadAutoSpawn(spawner, fromData) : -1;
+    return PoseSendVerdict(read, flags, autoSpawn, fromData, fenceMask, why, size);
+  }
+  // The send loop's one call for the Pose window's Spawn (server thread, no tools lock held): none while the game quits; a
+  // route W ask (askMask) only while route W's fence holds it and PoseWorldSendCheck reads 0 (else SpawnSkip_PoseWorld);
+  // then PoseSendSkip
+  int PoseSendDecision(bool live, __int64 spawner, unsigned char fenceMask, unsigned char askMask, char* why, size_t size)
+  {
+    if (size)
+      why[0] = 0;
+    if (!live)
+      return SpawnSkip_No;
+    if (pose_spawn::Quitting())
+    {
+      strncpy_s(why, size, "the game is quitting (no Spawn of the Pose window's is sent from then)", _TRUNCATE);
+      return SpawnSkip_Quitting;
+    }
+    if (askMask & FenceWorldBit)
+    {
+      if (!util::hooks::IsInFence(0x5057, spawner))
+      {
+        strncpy_s(why, size, "it was asked in route W's mission world, whose spawner fence no longer holds it (its mission "
+          "seen starting or running, or the world let go, since the ask)", _TRUNCATE);
+        return SpawnSkip_PoseWorld;
+      }
+      char world[400] = "";
+      if (replay_assetlog::PoseWorldSendCheck(world, sizeof(world)) != 0)
+      {
+        _snprintf_s(why, size, _TRUNCATE, "it was asked in route W's mission world, and now %s", world);
+        return SpawnSkip_PoseWorld;
+      }
+    }
+    return PoseSendSkip(spawner, fenceMask, why, size);
+  }
+  // A Pose Spawn sent: a route W one's spawner and its + 0xF4 noted for replay_assetlog's warning
+  void PoseSent(__int64 spawner, unsigned char askMask, char const* name)
+  {
+    if (askMask & FenceWorldBit)
+      replay_assetlog::PoseWorldAskedOf(spawner, name);
+  }
+
+  // The "Spawn not sent" line's words for it
+  void SkipText(int skip, SpawnBefore const& before, char* out, size_t size)
+  {
+    char const* asks = before.PoolAsked == 1 ? "its handler asks the pool for it (0x143386A40 gives non-zero, read just "
+      "before it)" : "whether its handler asks the pool for it couldn't be read (0x143386A40: another vtable, or a fault)";
+    if (skip == SpawnSkip_PoolFull)
+      _snprintf_s(out, size, _TRUNCATE, "its group's AI pool is full (%d of %d, read just before it as the pool's gate counts "
+        "it%s), and %s: the pool's gate would first try to take one of the pool's AIs out for it (0x14392D3F0; seen so in "
+        "game, 11-16), else let it through by its ForceAllowSpawn, hold it on the AI manager's "
+        "list, or drop it", before.PoolCount, before.PoolMax, before.Read && (before.Flags & SpawnRequestedBit) ?
+        "; a spawn of its own on its way, counted in it" : "", asks);
+    else
+      _snprintf_s(out, size, _TRUNCATE, "its group's AI pool couldn't be read (a fault, a list out of bounds, or a member "
+        "that isn't of the game's image), and %s: whether the pool's gate would take one of its AIs out for it can't be "
+        "told", asks);
+  }
+
+  // And what came of it, read just after it (server thread, no lock): How (SentHow_...), FromData (its AutoSpawn read
+  // from its data's byte), WasCancelled (its IsAutoSpawnCancelled set before it), ListedBefore (on the manager's list
+  // before it already: 1 yes, 0 no, -1 not read; 2026-11-29 fix-up), the pool's numbers before it, PoolNotAsked (its
+  // handler doesn't ask the pool: 0x143386A40 gave 0 before it; round 3)
+  struct SentRead
+  {
+    int How;
+    bool FromData, WasCancelled, PoolNotAsked;
+    int ListedBefore;
+    int PoolRoom, PoolCount, PoolMax;
+  };
+  void SentHowNow(__int64 spawner, SpawnBefore const& before, SentRead& sent)
+  {
+    sent = {};
+    sent.How = SentHow_Unread;
+    sent.PoolRoom = before.PoolRoom;
+    sent.PoolCount = before.PoolCount;
+    sent.PoolMax = before.PoolMax;
+    sent.PoolNotAsked = before.PoolAsked == 0;
+    BYTE flagsAfter = 0;
+    if (!before.Read || !ReadSpawnFlags(spawner, flagsAfter))
+      return;
+    sent.WasCancelled = (before.Flags & AutoSpawnCancelledBit) != 0;
+    if (before.Flags & SpawnRequestedBit)
+    {
+      sent.How = SentHow_OthersOnWay;
+      return;
+    }
+    if (!(flagsAfter & SpawnRequestedBit))
+    {
+      // (the pool's code not as known: neither the pool nor the list is read, 2026-11-29 fix-up: SentHow_NotSet)
+      int listed = before.PoolRead ? SpawnPoolListed(spawner) : -1;
+      sent.ListedBefore = before.Listed;
+      sent.How = listed == 1 ? SentHow_PoolQueued : listed == 0 && before.PoolRoom > 0 ? SentHow_Refused :
+        listed == 0 && before.PoolRoom == 0 ? SentHow_PoolFull : SentHow_NotSet;
+      return;
+    }
+    int autoSpawn = ReadAutoSpawn(spawner, sent.FromData);
+    sent.How = autoSpawn < 0 ? SentHow_SetNoAuto : autoSpawn ? SentHow_AutoSpawn : SentHow_Alone;
+  }
+
+  // The "Spawn sent" line's words for it (see "What came of the replay's Spawn")
+  void SentHowText(SentRead const& sent, char* out, size_t size)
+  {
+    char const* set = "its spawn request is set now (its SpawnRequested was clear before it)";
+    char const* cleared = sent.WasCancelled ? "; its IsAutoSpawnCancelled (+ 0x108 bit 4), set before it, is cleared by it" :
+      "";
+    char pool[64] = "";   // (" (12 of 12)", or none when not read)
+    if (sent.PoolCount >= 0 && sent.PoolMax >= 0)
+      sprintf_s(pool, " (%d of %d)", sent.PoolCount, sent.PoolMax);
+    double wait = SpawnWaitMs / 1000.0;
+    switch (sent.How)
+    {
+    case SentHow_Alone:
+      _snprintf_s(out, size, _TRUNCATE, "%s; its AutoSpawn off%s%s", set, sent.FromData ? " (its data's byte, + 0x17F: a "
+        "property connection isn't read)" : "", cleared);
+      break;
+    case SentHow_AutoSpawn:
+      if (sent.WasCancelled)
+        _snprintf_s(out, size, _TRUNCATE, "%s; it spawns by itself again: its auto-spawn, cancelled before it (its "
+          "IsAutoSpawnCancelled, + 0x108 bit 4, was set, as a CancelAutoSpawn event, by its hash, sets it), is on again (its "
+          "AutoSpawn on%s: its SpawnRequested is set again after each one it makes, bit 4 not looked at there)", set,
+          sent.FromData ? ", its data's byte, + 0x17F" : "");
+      else
+        _snprintf_s(out, size, _TRUNCATE, "%s; it spawns by itself (its AutoSpawn on%s: its SpawnRequested is set again "
+          "after each one it makes)", set, sent.FromData ? ", its data's byte, + 0x17F" : "");
+      break;
+    case SentHow_SetNoAuto:
+      _snprintf_s(out, size, _TRUNCATE, "%s; its AutoSpawn couldn't be read%s", set, cleared);
+      break;
+    case SentHow_OthersOnWay:
+      strcpy_s(out, size, "its SpawnRequested was set already (a spawn on its way: the game's own, its AutoSpawn's, or one "
+        "given up earlier; one bit for all): the first one it makes is taken");
+      break;
+    case SentHow_Refused:
+      if (sent.PoolNotAsked)
+        strcpy_s(out, size, "turned down (its SpawnRequested isn't set, and the AI coordinator's pool isn't asked for it: its "
+          "handler's ask before it, 0x143386A40, gave 0, read just before it; its CanSpawn, with its listeners' say, or its "
+          "at-once limit said no; nothing is on its way)");
+      else if (sent.PoolRoom == INT_MAX)
+        strcpy_s(out, size, "turned down (its SpawnRequested isn't set, and the AI coordinator's pool doesn't hold it back: no "
+          "AI manager, no group for it, or no pool or no limit for its group; its CanSpawn, with its listeners' say, or its "
+          "at-once limit said no; nothing is on its way)");
+      else
+        _snprintf_s(out, size, _TRUNCATE, "turned down (its SpawnRequested isn't set, and its group's AI pool had room "
+          "before it%s: its CanSpawn, with its listeners' say, or its at-once limit said no; nothing is on its way)", pool);
+      break;
+    case SentHow_PoolQueued:
+      if (sent.ListedBefore == 1)
+        _snprintf_s(out, size, _TRUNCATE, "its SpawnRequested isn't set, and the AI manager's list holds it since before it "
+          "(a Spawn held by the AI coordinator's pool earlier, the game's own or one given up; one entry a spawner): the "
+          "manager sends it Spawn again when the pool has room (every 0.5 s, within the pool's SpawnRequestTimeout): the "
+          "first one it makes within %.0f s is taken", wait);
+      else if (sent.ListedBefore < 0)
+        _snprintf_s(out, size, _TRUNCATE, "its SpawnRequested isn't set, and the AI manager's list holds it (whether since "
+          "before it isn't read: the list couldn't be read then): the manager sends it Spawn again when the pool has room "
+          "(every 0.5 s, within the pool's SpawnRequestTimeout): the first one it makes within %.0f s is taken", wait);
+      else
+      {
+        // (the pool full before it only when read so: the pool lists a spawner only at its max, 0x14392D79E - 0x14392D7C5;
+        // not expected since the 2026-11-29 fix-up, no Spawn is sent then)
+        char full[96] = "";
+        if (sent.PoolRoom == 0)
+          sprintf_s(full, "; its group's pool was full before it%s", pool);
+        _snprintf_s(out, size, _TRUNCATE, "held by the AI coordinator's pool (its SpawnRequested isn't set, and the AI "
+          "manager's list holds it now%s): the manager sends it Spawn again when the pool has room (every 0.5 s, within the "
+          "pool's SpawnRequestTimeout): the first one it makes within %.0f s is taken", full, wait);
+      }
+      break;
+    case SentHow_PoolFull:
+      _snprintf_s(out, size, _TRUNCATE, "not set now, and not on the AI manager's list: its group's AI pool was full "
+        "before it%s, so the pool dropped it (its QueueSpawnRequests off), or it went on (the pool not asked, one of the "
+        "pool's AIs taken out, or its ForceAllowSpawn) and its CanSpawn or its at-once limit said no: not told apart, it "
+        "waits %.0f s as one not made", pool, wait);
+      break;
+    case SentHow_NotSet:
+      _snprintf_s(out, size, _TRUNCATE, "not set now (its SpawnRequested isn't set): turned down, or held or dropped by the "
+        "AI coordinator's pool (%s): it waits %.0f s as one not made", g_SpawnPoolCode ? "the AI manager's list couldn't "
+        "be read after it" : "the pool's code isn't the code the tools know: neither is read", wait);
+      break;
+    default:
+      strcpy_s(out, size, g_SpawnRequestCode ? "what came of it isn't read (its spawn state couldn't be read)" :
+        "what came of it isn't read (the spawners' spawn state code isn't the code the tools know)");
+    }
+  }
+}
+
+// 0x143386A40's value for the spawner, called as SpawnPoolAsked calls it (g_SpawnPoolCode); -1 not read. Server thread
+int util::hooks::SpawnAiKind(__int64 spawner)
+{
+  if (!g_SpawnPoolCode || spawner < 0x10000)
+    return -1;
+  __int64 base = (__int64)g_gameHandle;
+  __try
+  {
+    if (*(__int64 const*)spawner != base + SpawnerVTableRva)
+      return -1;
+    return ((tSpawnPoolAsk)(base + SpawnPoolAskRva))(spawner);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return -1;
   }
 }
 
@@ -4753,27 +6462,692 @@ static bool IsSpawnerLimitCode(BYTE const* pBase)
     calls(SpawnHandlerRva + 0x93, SpawnerCanSpawnRva) && calls(SpawnHandlerRva + 0xA3, SpawnerAtLimitRva);
 }
 
+// The spawn state code as the replay's choice and its "Spawn sent" lines read it (2026-11-29, F5 and the round 2
+// fix-up; read in GameImage_2026-11-15, none of it hooked by the tools: see "What came of the replay's Spawn",
+// AutoCancelNow)
+static bool IsSpawnRequestCode(BYTE const* pBase)
+{
+  // ServerSpawnEntity's handler + 0x93 / + 0xA3: its CanSpawn and its at-once limit; + 0xB0: movzx eax, byte [rsi +
+  // 0x108]; and al, 0xEF; or al, 8; mov [rsi + 0x108], al
+  static const BYTE request[] = { 0x0F, 0xB6, 0x86, 0x08, 0x01, 0x00, 0x00, 0x24, 0xEF, 0x0C, 0x08, 0x88, 0x86, 0x08, 0x01,
+    0x00, 0x00 };
+  // The spawn step (slot 34) + 0x0F: test byte [rcx + 0x108], 8; + 0x2B: jne; xor al, al (nothing to make without it)
+  static const BYTE step[] = { 0xF6, 0x81, 0x08, 0x01, 0x00, 0x00, 0x08 };
+  static const BYTE stepNone[] = { 0x75, 0x15, 0x30, 0xC0 };
+  // After each one made (ServerSpawnEntity's slot 40, called by the KrugerSec spawners' at + 0x1A8) + 0xD2: movzx ecx,
+  // byte [rax]; shl cl, 3; xor cl, [rbx + 0x108]; and cl, 8; xor [rbx + 0x108], cl: the byte from the getter it calls
+  // at + 0xBE, whose + 0x14 is lea rax, [rcx + 0x17F] (the data's AutoSpawn)
+  static const BYTE after[] = { 0x0F, 0xB6, 0x08, 0xC0, 0xE1, 0x03, 0x32, 0x8B, 0x08, 0x01, 0x00, 0x00, 0x80, 0xE1, 0x08,
+    0x30, 0x8B, 0x08, 0x01, 0x00, 0x00 };
+  static const BYTE autoSpawn[] = { 0x48, 0x8D, 0x81, 0x7F, 0x01, 0x00, 0x00 };
+  // (2026-11-29, round 2 fix-up, what bit 4's meaning rests on: see AutoCancelNow) ServerSpawnEntity's handler + 0x29:
+  // cmp eax, 0x448B6017 (CancelAutoSpawn by its hash); jg; + 0x34: je to + 0x273: and byte [rsi + 0x108], 0xF7; or byte
+  // [rsi + 0x108], 0x10. The Pam spawner's slot 2 (0x14338D8E0) + 0x10 calls 0x14338DBE0, whose + 0x7B: test byte
+  // [rcx + 0x108], 0x10; jne (nothing done while it's set)
+  static const BYTE cancel[] = { 0x3D, 0x17, 0x60, 0x8B, 0x44, 0x0F, 0x8F };
+  static const BYTE cancelBits[] = { 0x80, 0xA6, 0x08, 0x01, 0x00, 0x00, 0xF7, 0x80, 0x8E, 0x08, 0x01, 0x00, 0x00, 0x10 };
+  static const BYTE gate[] = { 0xF6, 0x81, 0x08, 0x01, 0x00, 0x00, 0x10, 0x0F, 0x85 };
+  const __int64 slot2 = 0x338D8E0, property = 0x338DBE0;
+  auto calls = [pBase](__int64 at, __int64 target) {
+    return pBase[at] == 0xE8 && at + 5 + *(int const*)(pBase + at + 1) == target;
+  };
+  auto slot = [pBase](int index, __int64 rva) {
+    return *(__int64 const*)(pBase + SpawnerVTableRva + index * 8) == (__int64)pBase + rva;
+  };
+  __int64 handler = SpawnHandlerRva;
+  return calls(handler + 0x93, SpawnerCanSpawnRva) && calls(handler + 0xA3, SpawnerAtLimitRva) &&
+    !memcmp(pBase + handler + 0xB0, request, sizeof(request)) &&
+    slot(SpawnStepSlot, SpawnStepRva) && !memcmp(pBase + SpawnStepRva + 0x0F, step, sizeof(step)) &&
+    !memcmp(pBase + SpawnStepRva + 0x2B, stepNone, sizeof(stepNone)) &&
+    slot(SpawnerSpawnSlot, SpawnerSpawnRva) && calls(SpawnerSpawnRva + 0x1A8, SpawnedAfterRva) &&
+    calls(SpawnedAfterRva + 0xBE, AutoSpawnGetterRva) && !memcmp(pBase + SpawnedAfterRva + 0xD2, after, sizeof(after)) &&
+    !memcmp(pBase + AutoSpawnGetterRva + 0x14, autoSpawn, sizeof(autoSpawn)) &&
+    !memcmp(pBase + handler + 0x29, cancel, sizeof(cancel)) && pBase[handler + 0x34] == 0x0F && pBase[handler + 0x35] == 0x84 &&
+    handler + 0x3A + *(int const*)(pBase + handler + 0x36) == handler + 0x273 &&
+    !memcmp(pBase + handler + 0x273, cancelBits, sizeof(cancelBits)) &&
+    slot(2, slot2) && calls(slot2 + 0x10, property) && !memcmp(pBase + property + 0x7B, gate, sizeof(gate));
+}
+
+// The AI coordinator's pool in front of the spawners' spawn request, as the replay's sends and "Spawn sent" lines read
+// it (2026-11-29, F5; read in GameImage_2026-11-15, none of it hooked by the tools: see "What came of the replay's
+// Spawn"; its own check since the round 2 fix-up; with the ask before it, which SpawnPoolAsked calls, since round 3)
+static bool IsSpawnPoolCode(BYTE const* pBase)
+{
+  // The spawner's own handler (SpawnerHandlerRva; its start and its call of ServerCharacterSpawnEntity's at + 0x52 are
+  // IsStandInCode's) + 0x19 calls 0x143386A40; + 0x1E: test eax, eax; je (to the base handler's call); + 0x22: mov rax,
+  // [rip: the global]; + 0x29: test rax, rax; je; add rax, -0x30; je; mov rcx, [rax + 0x608]; test rcx, rcx; je; mov
+  // rdx, rbx; + 0x43 calls the pool; + 0x48: test al, al; je (past the base handler's call)
+  static const BYTE askFirst[] = { 0x85, 0xC0, 0x74, 0x2A };
+  static const BYTE manager[] = { 0x48, 0x85, 0xC0, 0x74, 0x1E, 0x48, 0x83, 0xC0, 0xD0, 0x74, 0x18, 0x48, 0x8B, 0x88, 0x08,
+    0x06, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x74, 0x0C, 0x48, 0x89, 0xDA };
+  static const BYTE poolSays[] = { 0x84, 0xC0, 0x74, 0x0B };
+  // The pool (SpawnPoolGateRva) + 0x20: mov rdi, rcx; call the group finder; test rax, rax; je (yes); mov rax, [rax +
+  // 0x28]; mov edx, [rax + 0x38] (its pool id); + 0x40: the pools, [[manager + 0x28] + 0x18], their count at - 4, the one
+  // whose + 0x10 is the id; + 0x77: mov rsi, rax; test; je (yes); mov ebx, [rax + 0x14]; mov rcx, rdi; call the count;
+  // + 0x8E: cmp eax, ebx; jb (yes); + 0xA9: cmp [rsi + 0x24], al; jne (yes); cmp [rsi + 0x25], al; je (no: dropped);
+  // + 0xD6: mov r8, [rdi + 0x40]; mov rax, [rdi + 0x38] (the list); + 0xEB: an entry's [[entry]] - 8; + 0x120: add rax,
+  // 0x18; + 0x18C: xor al, al (no); jmp; mov al, 1 (yes)
+  static const BYTE gateGroup[] = { 0x48, 0x89, 0xCF, 0xE8, 0x08, 0x3D, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x0F, 0x84, 0x5F, 0x01,
+    0x00, 0x00, 0x48, 0x8B, 0x40, 0x28, 0x8B, 0x50, 0x38 };
+  static const BYTE gatePools[] = { 0x48, 0x8B, 0x47, 0x28, 0x48, 0x83, 0xC0, 0x18, 0x48, 0x89, 0x44, 0x24, 0x60, 0x48, 0x8B,
+    0x08, 0x8B, 0x41, 0xFC, 0x4C, 0x8D, 0x04, 0xC1, 0x4C, 0x39, 0xC1, 0x0F, 0x84, 0x30, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x01,
+    0x39, 0x50, 0x10, 0x74 };
+  static const BYTE gateMax[] = { 0x48, 0x89, 0xC6, 0x48, 0x85, 0xC0, 0x0F, 0x84, 0x0D, 0x01, 0x00, 0x00, 0x8B, 0x58, 0x14,
+    0x48, 0x89, 0xF9, 0xE8, 0x32, 0x43, 0x00, 0x00, 0x39 };
+  static const BYTE gateRoom[] = { 0x39, 0xD8, 0x0F, 0x82, 0xFA, 0x00, 0x00, 0x00 };
+  static const BYTE gateQueue[] = { 0x38, 0x46, 0x24, 0x0F, 0x85, 0xDE, 0x00, 0x00, 0x00, 0x38, 0x46, 0x25, 0x0F, 0x84, 0xD1,
+    0x00, 0x00, 0x00 };
+  static const BYTE gateList[] = { 0x4C, 0x8B, 0x47, 0x40, 0x48, 0x8B, 0x47, 0x38 };
+  static const BYTE gateEntry[] = { 0x48, 0x8B, 0x08, 0x48, 0x85, 0xC9, 0x74, 0x0F, 0x48, 0x8B, 0x11, 0x48, 0x85, 0xD2, 0x74,
+    0x07, 0x48, 0x83, 0xC2, 0xF8 };
+  static const BYTE gateNext[] = { 0x48, 0x83, 0xC0, 0x18 };
+  static const BYTE gateSays[] = { 0x30, 0xC0, 0xEB, 0x02, 0xB0, 0x01 };
+  // The manager's update (SpawnPoolUpdateRva) + 0x2C: mov rbx, [rdi + 0x38]; cmp rbx, [rdi + 0x40]; + 0x73: an entry's
+  // [[entry]] - 8 (rsi); + 0x8F calls the pool; + 0xD3: mov qword [rsp + 0x30], 0x0DC320DE (Spawn); + 0xE7: call [rax +
+  // 0x20] (its slot 4)
+  static const BYTE updateList[] = { 0x48, 0x8B, 0x5F, 0x38, 0x48, 0x3B, 0x5F, 0x40 };
+  static const BYTE updateEntry[] = { 0x48, 0x8B, 0x03, 0x48, 0x85, 0xC0, 0x74, 0x7C, 0x48, 0x8B, 0x30, 0x48, 0x85, 0xF6, 0x74,
+    0x74, 0x48, 0x83, 0xC6, 0xF8 };
+  static const BYTE updateSpawn[] = { 0x48, 0xC7, 0x44, 0x24, 0x30, 0xDE, 0x20, 0xC3, 0x0D };
+  static const BYTE updateSlot4[] = { 0xFF, 0x50, 0x20 };
+  // The count, as SpawnPoolRoom reads it (the starts of the group finder, the count,
+  // its part for one group, the groups' vector getter, the spawn-on-its-way getter); the group finder + 0x35: a group's
+  // spawners, + 0x68 / + 0x70, 16 bytes each; the count + 0x43: mov rdx, [rcx + 0x28]; cmp ebp, [rdx + 0x38] (the pool
+  // id) and + 0x4C its call of the part; the part + 0x3F: mov rax, [rsi]; mov rcx, rsi; call [rax] (its type); + 0x47 /
+  // + 0x53: the class ids [0x1428577E8] / [0x1428577EA]; + 0x67 calls the spawn-on-its-way getter
+  static const BYTE finder[] = { 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x49, 0x30, 0x48, 0x89, 0xD3, 0xE8, 0xAF, 0x03,
+    0x36, 0xFF, 0x4C, 0x8B, 0x00, 0x4C, 0x8B, 0x48, 0x08 };
+  static const BYTE finderSpawners[] = { 0x48, 0x8B, 0x42, 0x68, 0x48, 0x8B, 0x4A, 0x70, 0x48, 0x39, 0xC8, 0x74, 0x0E, 0x48,
+    0x39, 0x18, 0x74, 0x1A, 0x48, 0x83, 0xC0, 0x10 };
+  static const BYTE count[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+    0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x49, 0x30 };
+  static const BYTE countId[] = { 0x48, 0x8B, 0x51, 0x28, 0x3B, 0x6A, 0x38 };
+  static const BYTE part[] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48,
+    0x8B, 0x69, 0x70, 0x48, 0x8B, 0x59, 0x68, 0x31 };
+  static const BYTE partType[] = { 0x48, 0x8B, 0x06, 0x48, 0x89, 0xF1, 0xFF, 0x10 };
+  static const BYTE groups[] = { 0x48, 0x8D, 0x81, 0x98, 0x02, 0x00, 0x00, 0xC3 };
+  static const BYTE pending[] = { 0x0F, 0xB6, 0x81, 0x08, 0x01, 0x00, 0x00, 0xC0, 0xE8, 0x03, 0x24, 0x01, 0xC3 };
+  // The ask before it (SpawnPoolAskRva, which SpawnPoolAsked calls; round 3): + 0x00: push rbx; sub rsp, 0xA0; + 0x11:
+  // mov rbx, rcx; mov rdx, [rcx + 0x28]; mov rax, [rcx + 0x30]; + 0x21: mov dword [rsp + 0x40], 0x84B9DE3F; + 0x46
+  // calls the lookup 0x143115190; + 0x4C: mov rcx, [rsp + 0x78]; test rcx, rcx; jne; mov rax, [rbx + 0x30]; mov rcx,
+  // [rax + 0x18]; test rcx, rcx; jne; xor ebx, ebx; + 0x68 calls 0x143427170 (mov rax, [rcx + 0x40]; ret); + 0x6D: mov
+  // ebx, [rax + 0xB8]; + 0x78 calls the lookup's end 0x143117890; + 0x7D: mov eax, ebx; add rsp, 0xA0; pop rbx; ret
+  static const BYTE askStart[] = { 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00 };
+  static const BYTE askSpawner[] = { 0x48, 0x89, 0xCB, 0x48, 0x8B, 0x51, 0x28, 0x48, 0x8B, 0x41, 0x30 };
+  static const BYTE askHash[] = { 0xC7, 0x44, 0x24, 0x40, 0x3F, 0xDE, 0xB9, 0x84 };
+  static const BYTE askFound[] = { 0x48, 0x8B, 0x4C, 0x24, 0x78, 0x48, 0x85, 0xC9, 0x75, 0x12, 0x48, 0x8B, 0x43, 0x30, 0x48,
+    0x8B, 0x48, 0x18, 0x48, 0x85, 0xC9, 0x75, 0x05, 0x31, 0xDB };
+  static const BYTE askValue[] = { 0x8B, 0x98, 0xB8, 0x00, 0x00, 0x00 };
+  static const BYTE askReturn[] = { 0x89, 0xD8, 0x48, 0x81, 0xC4, 0xA0, 0x00, 0x00, 0x00, 0x5B, 0xC3 };
+  static const BYTE askObject[] = { 0x48, 0x8B, 0x41, 0x40, 0xC3 };
+  const __int64 askLookupRva = 0x3115190, askObjectRva = 0x3427170, askEndRva = 0x3117890;
+  auto calls = [pBase](__int64 at, __int64 target) {
+    return pBase[at] == 0xE8 && at + 5 + *(int const*)(pBase + at + 1) == target;
+  };
+  auto rip = [pBase](__int64 at, __int64 target) { return at + 7 + *(int const*)(pBase + at + 3) == target; };
+  auto same = [pBase](__int64 at, BYTE const* bytes, size_t size) { return !memcmp(pBase + at, bytes, size); };
+  __int64 pam = SpawnerHandlerRva, gate = SpawnPoolGateRva, update = SpawnPoolUpdateRva;
+  bool pool = calls(pam + 0x19, SpawnPoolAskRva) && same(pam + 0x1E, askFirst, sizeof(askFirst)) &&
+    pBase[pam + 0x22] == 0x48 && pBase[pam + 0x23] == 0x8B && pBase[pam + 0x24] == 0x05 &&
+    rip(pam + 0x22, SpawnPoolGlobalRva) &&
+    same(pam + 0x29, manager, sizeof(manager)) && calls(pam + 0x43, gate) && same(pam + 0x48, poolSays, sizeof(poolSays)) &&
+    same(gate + 0x20, gateGroup, sizeof(gateGroup)) && calls(gate + 0x23, SpawnPoolGroupRva) &&
+    same(gate + 0x40, gatePools, sizeof(gatePools)) && same(gate + 0x77, gateMax, sizeof(gateMax)) &&
+    calls(gate + 0x89, SpawnPoolCountRva) && same(gate + 0x8E, gateRoom, sizeof(gateRoom)) &&
+    same(gate + 0xA9, gateQueue, sizeof(gateQueue)) && same(gate + 0xD6, gateList, sizeof(gateList)) &&
+    same(gate + 0xEB, gateEntry, sizeof(gateEntry)) && same(gate + 0x120, gateNext, sizeof(gateNext)) &&
+    same(gate + 0x18C, gateSays, sizeof(gateSays)) &&
+    same(update + 0x2C, updateList, sizeof(updateList)) && same(update + 0x73, updateEntry, sizeof(updateEntry)) &&
+    calls(update + 0x8F, gate) && same(update + 0xD3, updateSpawn, sizeof(updateSpawn)) &&
+    same(update + 0xE7, updateSlot4, sizeof(updateSlot4)) &&
+    same(SpawnPoolGroupRva, finder, sizeof(finder)) && calls(SpawnPoolGroupRva + 0x0C, SpawnPoolGroupsRva) &&
+    same(SpawnPoolGroupRva + 0x35, finderSpawners, sizeof(finderSpawners)) &&
+    same(SpawnPoolCountRva, count, sizeof(count)) && same(SpawnPoolCountRva + 0x43, countId, sizeof(countId)) &&
+    calls(SpawnPoolCountRva + 0x4C, SpawnPoolGroupCountRva) && same(SpawnPoolGroupCountRva, part, sizeof(part)) &&
+    same(SpawnPoolGroupCountRva + 0x3F, partType, sizeof(partType)) &&
+    pBase[SpawnPoolGroupCountRva + 0x47] == 0x0F && rip(SpawnPoolGroupCountRva + 0x47, SpawnPoolClassRangeRva) &&
+    pBase[SpawnPoolGroupCountRva + 0x53] == 0x0F && rip(SpawnPoolGroupCountRva + 0x53, SpawnPoolClassRangeRva + 2) &&
+    calls(SpawnPoolGroupCountRva + 0x67, SpawnPoolPendingRva) && same(SpawnPoolGroupsRva, groups, sizeof(groups)) &&
+    same(SpawnPoolPendingRva, pending, sizeof(pending)) &&
+    same(SpawnPoolAskRva, askStart, sizeof(askStart)) && same(SpawnPoolAskRva + 0x11, askSpawner, sizeof(askSpawner)) &&
+    same(SpawnPoolAskRva + 0x21, askHash, sizeof(askHash)) && calls(SpawnPoolAskRva + 0x46, askLookupRva) &&
+    same(SpawnPoolAskRva + 0x4C, askFound, sizeof(askFound)) && calls(SpawnPoolAskRva + 0x68, askObjectRva) &&
+    same(SpawnPoolAskRva + 0x6D, askValue, sizeof(askValue)) && calls(SpawnPoolAskRva + 0x78, askEndRva) &&
+    same(SpawnPoolAskRva + 0x7D, askReturn, sizeof(askReturn)) && same(askObjectRva, askObject, sizeof(askObject));
+  return pool;
+}
+
+// And its AutoSpawn read the way slot 40 reads it (ReadAutoSpawn): + 0xA2: mov rcx, [rbx + 0x28]; lea rdx, [rsp + 0x40];
+// call the context (+ 0xAB); the getter (+ 0xBE); the cell reader (+ 0xCD); the getter's and the context's code
+static bool IsAutoSpawnReadCode(BYTE const* pBase)
+{
+  static const BYTE context[] = { 0x48, 0x8B, 0x4B, 0x28, 0x48, 0x8D, 0x54, 0x24, 0x40 };
+  auto calls = [pBase](__int64 at, __int64 target) {
+    return pBase[at] == 0xE8 && at + 5 + *(int const*)(pBase + at + 1) == target;
+  };
+  return !memcmp(pBase + SpawnedAfterRva + 0xA2, context, sizeof(context)) && calls(SpawnedAfterRva + 0xAB, SpawnContextRva) &&
+    calls(SpawnedAfterRva + 0xBE, AutoSpawnGetterRva) && calls(SpawnedAfterRva + 0xCD, PropertyGetterRva) &&
+    !memcmp(pBase + AutoSpawnGetterRva, AutoSpawnGetterBytes, sizeof(AutoSpawnGetterBytes)) &&
+    !memcmp(pBase + SpawnContextRva, SpawnContextBytes, sizeof(SpawnContextBytes)) &&
+    pBase[PropertyGetterRva] == 0x48 && pBase[PropertyGetterRva + 1] == 0x8B && pBase[PropertyGetterRva + 2] == 0x01;
+}
+
+// The lines of stand-ins destroyed by the game: 4 a second at most, the rest counted for one line (DropsSaid)
+const int MaxDropLines = 4;
+static ULONGLONG g_DropLinesAt = 0;   // these three under g_StandInMutex
+static int g_DropLines = 0, g_DropsQuiet = 0;
+
+// The counted ones' line, once their second is over (server thread)
+static void DropsSaid(ULONGLONG now)
+{
+  int quiet = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_StandInMutex);
+    if (!g_DropsQuiet || now - g_DropLinesAt < 1000)
+      return;
+    quiet = g_DropsQuiet;
+    g_DropsQuiet = 0;
+  }
+  util::log::Write("%d more stand-ins and Pose characters were destroyed by the game", quiet);
+}
+
+// Under g_StandInMutex: a destroyed character's address out of a flood watch
+static void ForgetIn(FloodWatch& w, __int64 entity)
+{
+  w.Known.erase(std::remove(w.Known.begin(), w.Known.end(), entity), w.Known.end());
+  w.Extras.erase(std::remove(w.Extras.begin(), w.Extras.end(), entity), w.Extras.end());
+  if (w.Ours == entity)
+    w.Ours = 0;
+}
+
+// A character destroyed: the next one made at its address is a new one to the asks and the flood watches
+static void ForgetAddress(__int64 entity)
+{
+  if (!g_StandInWork.load(std::memory_order_seq_cst))
+    return;
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  for (StandIn& s : g_StandIns)
+  {
+    s.Before.erase(std::remove(s.Before.begin(), s.Before.end(), entity), s.Before.end());
+    s.SentBefore.erase(std::remove(s.SentBefore.begin(), s.SentBefore.end(), entity), s.SentBefore.end());
+  }
+  for (FloodWatch& w : g_FloodWatches)
+    ForgetIn(w, entity);
+  if (!g_FloodsServed)
+    return;
+  try
+  {
+    g_GoneMeanwhile.push_back(entity);
+  }
+  catch (std::bad_alloc const&)
+  {
+    g_GoneMissed = true;
+  }
+}
+
+// A Spawn of the tools' (any owner's) was sent to that spawner, its character not seen yet
+static bool StandInOnItsWay(__int64 spawner)
+{
+  if (!g_StandInWork.load(std::memory_order_seq_cst))
+    return false;
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  return std::any_of(g_StandIns.begin(), g_StandIns.end(), [spawner](StandIn const& s) {
+    return s.Spawner == spawner && (s.State == StandIn_Asked || s.State == StandIn_Cancelled); });
+}
+
 // A stand-in destroyed by the game (a level unloading, or killed and cleared)
 static void DropStandIn(__int64 entity)
 {
+  // (the Pose window's aren't listed in g_StandInEntities: kept from the auto-despawn checks only, by g_PoseKept)
+  bool posed = UnkeepPose(entity);
   {
     std::lock_guard<std::mutex> lock(g_KeptMutex);
     auto it = std::find(g_StandInEntities.begin(), g_StandInEntities.end(), entity);
-    if (it == g_StandInEntities.end())
+    if (it != g_StandInEntities.end())
+      g_StandInEntities.erase(it);
+    else if (!posed)
       return;
-    g_StandInEntities.erase(it);
   }
+  char line[300] = "";
+  {
+    ULONGLONG now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_StandInMutex);
+    for (StandIn& s : g_StandIns)
+      if (s.Entity == entity && (s.State == StandIn_Ready || s.State == StandIn_Removing))
+      {
+        NoteEnd(s.Id, s.State == StandIn_Removing ? util::hooks::StandInEnd_Removed : util::hooks::StandInEnd_Destroyed);
+        s.State = StandIn_Gone;
+        s.Entity = 0;
+        if (now - g_DropLinesAt >= 1000)
+        {
+          g_DropLinesAt = now;
+          g_DropLines = 0;
+        }
+        if (g_DropLines++ < MaxDropLines)
+          _snprintf_s(line, _TRUNCATE, "%s #%d (the %s 0x%I64X) was destroyed by the game", StandInWho(s.Owner), s.Id,
+            TemplateNameOf(s.Template), entity);
+        else
+          ++g_DropsQuiet;
+      }
+  }
+  if (line[0])
+    util::log::Write("%s", line);
+}
+
+// A spawner the game destroys (hSpawnerDtor, before its memory goes; 2026-11-29, F4 of Research_Replay_Spawners_
+// 2026-11-25.md): the replay's stand-ins asked of it give it up now. One waits up to SpawnWaitMs for the first new
+// character in the list of the spawner at that address, and the game often makes a new spawner where one went (7,629
+// times in the 2026-11-24 playthrough, 4,837 of them within 1 s): that one's own character was taken as the stand-in,
+// played on, and destroyed at the stop. An asked one goes back to wanted (the ask used one of its SpawnTries; a new
+// spawner at this address may be asked again, its own characters then its Before), asked again no sooner than
+// SpawnerGoneWaitMs from now: other spawners of the same sub-level may be on their way out too. A spawner's deinit (slot
+// 17, 0x14338B070) takes it off the spawners' update list, and a Spawn sent to it after that may put it back on (the
+// handler lists it at 0x143383E5A unless a context bit, meaning unknown, says no) [read in image]; whether its deinit
+// and its destruction come in the same frame isn't known. One on its way when the playback is over is forgotten. Nothing
+// more comes of its own Spawn: its deinit took it off the update list [inferred: the destructors, 0x1439548A0 to
+// 0x14337D620 and 0x14337DF10, don't, and the list's update calls each spawner on it]. The Pose window's ask a given
+// spawner, so one asked of it fails here, and the window tries another. Its flood watch ends with it, any owner's.
+static void StandInSpawnerGone(__int64 spawner)
+{
+  ForgetAiSpawner(spawner);
+  if (!g_StandInWork.load(std::memory_order_seq_cst))
+    return;   // (no stand-in at all: the flag is set under g_StandInMutex before one is asked)
+  ULONGLONG now = GetTickCount64();
   std::lock_guard<std::mutex> lock(g_StandInMutex);
+  g_FloodWatches.erase(std::remove_if(g_FloodWatches.begin(), g_FloodWatches.end(), [spawner](FloodWatch const& w) {
+    return w.Spawner == spawner; }), g_FloodWatches.end());
   for (StandIn& s : g_StandIns)
-    if (s.Entity == entity && s.State == StandIn_Ready)
+  {
+    // (KSEC in the streets' wait on)
+    if (s.Owner == util::hooks::StandInOwner_Streets || s.Spawner != spawner ||
+        (s.State != StandIn_Asked && s.State != StandIn_Cancelled))
+      continue;
+    if (s.State == StandIn_Cancelled)
     {
+      util::log::Write("%s #%d: its spawner 0x%I64X was destroyed by the game before it made one: forgotten (%s)",
+        StandInWho(s.Owner), s.Id, spawner, s.Owner == util::hooks::StandInOwner_Pose ? "removed meanwhile" :
+        "the playback is over");
       s.State = StandIn_Gone;
-      s.Entity = 0;
-      util::log::Write("Replay: stand-in #%d (the %s 0x%I64X) was destroyed by the game", s.Id, TemplateNameOf(s.Template), entity);
+      NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
+      continue;
     }
+    bool again = s.Tries < SpawnTries && !s.OnlySpawner;
+    char later[96] = "";
+    if (again)
+      sprintf_s(later, ": another is tried, at a server update %.0f s or more from now", SpawnerGoneWaitMs / 1000.0);
+    util::log::Write("%s #%d: its spawner 0x%I64X was destroyed by the game before it made one%s", StandInWho(s.Owner), s.Id,
+      spawner, again ? later : ": none is made");
+    s.Spawner = 0;
+    s.NotBefore = now + SpawnerGoneWaitMs;
+    s.State = again ? StandIn_Wanted : StandIn_Failed;
+    if (!again)
+      NoteEnd(s.Id, util::hooks::StandInEnd_NoSpawner);
+  }
 }
 
 static void ServeKeptWorlds();   // see "The recorded mission's world"
+
+// Diagnostics: how long the server's update held the stand-ins' lock in one pass; above 1 ms, a warning once a minute
+// at most, with the most since the last one (server thread)
+static void NoteStandInHold(LARGE_INTEGER from, LARGE_INTEGER to, int standIns, int notes, ULONGLONG now)
+{
+  static LARGE_INTEGER s_Frequency{};
+  static ULONGLONG s_WarnedAt = 0;
+  static double s_Most = 0.0;
+  if (!s_Frequency.QuadPart && !QueryPerformanceFrequency(&s_Frequency))
+    return;
+  if (s_Frequency.QuadPart <= 0)
+    return;
+  double ms = (double)(to.QuadPart - from.QuadPart) * 1000.0 / (double)s_Frequency.QuadPart;
+  if (ms > s_Most)
+    s_Most = ms;
+  if (ms <= 1.0 || (s_WarnedAt && now - s_WarnedAt < 60000))
+    return;
+  s_WarnedAt = now ? now : 1;
+  util::log::Warning("Replay: stand-ins (diagnostic): the server's update held the stand-ins' lock %.2f ms in one pass (%d "
+    "stand-ins, %d spawners noted; the most since the last such line %.2f ms; said once a minute at most)", ms, standIns,
+    notes, s_Most);
+  s_Most = 0.0;
+}
+
+// The replay's free-roam test (see "The free-roam test", below TypeInfoNamed)
+static char const* ReadFreeRoamWorlds(ULONGLONG now);
+static int SpawnerWhere(__int64 spawner, int* world, int* holder);
+static void FreeRoamWorldText(int world, __int64 spawner, char* out, size_t size);
+static void LogFreeRoam(char const* why, FreeRoamSummary const& found, ULONGLONG now);
+static bool FreeRoamCanTell();
+
+// ---- The spawners left asking (FloodWatch; see "The AI players' cap"), server thread
+const ULONGLONG FloodForgetMs = 60000;   // a game's own with no denial for this long isn't watched any more
+static std::atomic<unsigned> g_FloodExtrasTaken{ 0 };
+
+// Let go by its spawner (its + 0x138 zeroed); noPlayer: and with no AI player (its + 0x250)
+static bool IsLetGo(__int64 character, bool noPlayer)
+{
+  __try
+  {
+    return !*(__int64 const*)(character + 0x138) && (!noPlayer || !*(__int64 const*)(character + 0x250));
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// Someone's: kept by the Pose window, a stand-in, or one the replay keeps (no tools lock held)
+static bool IsToolsCharacter(__int64 entity)
+{
+  if (PoseKept(entity))
+    return true;
+  {
+    std::lock_guard<std::mutex> lock(g_KeptMutex);
+    if (std::find(g_StandInEntities.begin(), g_StandInEntities.end(), entity) != g_StandInEntities.end())
+      return true;
+    for (KeptRequest const& k : g_Kept)
+      if (k.Entity == entity)
+        return true;
+  }
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  for (StandIn const& s : g_StandIns)
+    if (s.Entity == entity)
+      return true;
+  return false;
+}
+
+// An extra taken out with the game's destroy request, all that made it one read again first
+static bool DestroyOrphanNow(__int64 spawner, __int64 entity)
+{
+  std::vector<__int64> now;
+  if (IsToolsCharacter(entity) || !IsLiveSpawner(spawner))
+    return false;
+  AddSpawned(spawner, false, now);
+  AddSpawned(spawner, true, now);
+  float place[3];
+  __int64 owner = EntityOwner(entity);
+  if (std::find(now.begin(), now.end(), entity) == now.end() || !ServerCharacterPlace(entity, place) || owner < 0x10000)
+    return false;
+  {
+    std::lock_guard<std::mutex> lock(g_StandInMutex);
+    if (!FloodWatched(spawner))
+      return false;
+  }
+  pose_lone::WatchOrphan(spawner, entity);
+  oDestroyRequest(entity, owner);
+  g_FloodExtrasTaken.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+// Its SpawnRequested cleared, as its own update does when nothing is left to make (0x143392155)
+static bool ClearSpawnRequested(__int64 spawner)
+{
+  __try
+  {
+    if (*(__int64 const*)spawner != (__int64)g_gameHandle + SpawnerVTableRva)
+      return false;
+    _InterlockedAnd8((char volatile*)(spawner + SpawnerFlagsOffset), (char)~SpawnRequestedBit);
+    return true;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// Under g_StandInMutex: a stand-in's spawner left asking; ours: the character it got (0 none)
+static void WatchFlood(StandIn const& s, __int64 ours, ULONGLONG now)
+{
+  if (FloodWatched(s.Spawner))
+    return;
+  FloodWatch w{};
+  w.Spawner = s.Spawner;
+  w.Owner = s.Owner;
+  w.Id = s.Id;
+  w.Ours = ours;
+  w.Known = s.Before;
+  w.Known.insert(w.Known.end(), s.SentBefore.begin(), s.SentBefore.end());
+  w.Denials = 1;
+  w.DeniedNow = true;
+  w.DeniedAt = now;
+  strncpy_s(w.Template, TemplateNameOf(s.Template), _TRUNCATE);
+  g_FloodWatches.push_back(w);
+}
+
+// What the AI player hooks noted since the last update: for a tools stand-in's spawner, its Denied; else the game's own,
+// watched
+static void NoteAiDenials(ULONGLONG now)
+{
+  std::vector<AiDenied> denied;
+  unsigned dropped = TakeAiDenied(denied);
+  if (dropped)
+    util::log::Warning("AI players: %u more requests than the tools note were turned down between two server updates", dropped);
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  for (FloodWatch& w : g_FloodWatches)
+    w.DeniedNow = false;
+  for (AiDenied const& d : denied)
+  {
+    bool tools = false;
+    for (StandIn& s : g_StandIns)
+      if (s.Spawner == d.Spawner && (s.State == StandIn_Asked || s.State == StandIn_Cancelled))
+      {
+        s.Denied = d.ByReserve ? util::hooks::StandInNoAi_Reserve : util::hooks::StandInNoAi_Cap;
+        s.DeniedNow = tools = true;
+      }
+    bool watched = false;
+    for (FloodWatch& w : g_FloodWatches)
+      if (w.Spawner == d.Spawner)
+      {
+        w.Denials += !w.DeniedNow;
+        w.DeniedNow = watched = true;
+        w.DeniedAt = now;
+      }
+    if (tools || watched)
+      continue;
+    FloodWatch w{};
+    w.Spawner = d.Spawner;
+    w.Owner = -1;
+    w.LeftAsking = true;
+    w.Denials = 1;
+    w.DeniedNow = true;
+    w.DeniedAt = now;
+    g_FloodWatches.push_back(w);
+  }
+  if (!denied.empty())
+    UpdateStandInWork();
+}
+
+// A watch's CT.log line: at its end, or 10 s after the last one
+static void SayFlood(FloodWatch& w, int maxCount, ULONGLONG now)
+{
+  w.SaidAt = now;
+  w.TakenSaid = w.Taken;
+  if (w.Owner < 0)
+    util::log::Write("The game's spawner 0x%I64X (%s, MaxCount %d) kept making characters with no AI at the player cap: its first "
+      "kept, %d later ones taken out (its request left as it is)", w.Spawner, w.Template[0] ? w.Template : "?", maxCount, w.Taken);
+  else if (w.LeftAsking)
+    util::log::Write("%s #%d: its spawner 0x%I64X keeps asking (AutoSpawn on or bit 4 set): its request left as it is; extras "
+      "with no AI taken out (%d)", StandInWho(w.Owner), w.Id, w.Spawner, w.Taken);
+  else
+    util::log::Write("%s #%d: its spawner 0x%I64X was left asking after a character with no AI: %s; %d extra made meanwhile, "
+      "taken out", StandInWho(w.Owner), w.Id, w.Spawner, w.Cleared ? "its spawn request cleared (the game's own write when "
+      "nothing is left to make)" : "its spawn request was clear again by itself", w.Taken);
+}
+
+// One watch, with no tools lock held; budget: the extras it may still take out in this update
+static void ServeFlood(FloodWatch& w, int& budget, ULONGLONG now)
+{
+  BYTE flags = 0;
+  bool live = IsLiveSpawner(w.Spawner) && g_SpawnRequestCode && ReadSpawnFlags(w.Spawner, flags);
+  bool requested = live && (flags & SpawnRequestedBit);
+  std::vector<__int64> listed, weak;
+  if (live && !w.Over)
+  {
+    AddSpawned(w.Spawner, false, listed);
+    AddSpawned(w.Spawner, true, weak);
+  }
+  int maxCount = MaxCountNotRead;
+  if (live)
+    SpawnerRoom(w.Spawner, (int)listed.size(), &maxCount);
+  SpawnerInfo info{};
+  if (live && !w.Template[0] && ReadSpawner(w.Spawner, info))
+    strncpy_s(w.Template, ShortTemplateName(info.Template), _TRUNCATE);
+  if (!w.Served && w.Owner >= 0 && requested)
+  {
+    // (AutoSpawn off read the game's way, bit 4 clear, not route W's: else its request may be the level's own too)
+    bool fromData = false, world = util::hooks::IsInFence(0x5057, w.Spawner);
+    int autoSpawn = ReadAutoSpawn(w.Spawner, fromData);
+    w.LeftAsking = autoSpawn != 0 || fromData || (flags & AutoSpawnCancelledBit) || world;
+  }
+  auto known = [&w](__int64 entity) {
+    return entity == w.Ours || std::find(w.Known.begin(), w.Known.end(), entity) != w.Known.end();
+  };
+  if (w.LeftAsking)
+  {
+    // The game's way: those of its list and its first stay; with no lifetime limit the later ones with no AI go, only
+    // from its second update without an AI player on
+    for (__int64 entity : listed)
+      if (!known(entity))
+        w.Known.push_back(entity);
+    bool first = !w.Served && (w.Owner < 0 || !w.Ours);
+    if (first)
+      w.Known.insert(w.Known.end(), weak.begin(), weak.end());
+    else if (w.DeniedNow && w.Denials >= 2 && maxCount < 0 && maxCount != MaxCountNotRead)
+      for (__int64 entity : weak)
+        if (!known(entity) && IsLetGo(entity, true) && !IsToolsCharacter(entity))
+        {
+          w.Extras.push_back(entity);
+          w.Known.push_back(entity);
+        }
+    if (w.DeniedNow && w.Denials == 2 && maxCount >= 0)
+    {
+      char who[64] = "The game's";
+      if (w.Owner >= 0)
+        _snprintf_s(who, sizeof(who), _TRUNCATE, "%s #%d: its", StandInWho(w.Owner), w.Id);
+      util::log::Write("%s spawner 0x%I64X (%s, MaxCount %d) makes characters with no AI at the player cap: it stops by itself "
+        "(logged only)", who, w.Spawner, w.Template[0] ? w.Template : "?", maxCount);
+    }
+    w.Over = w.Over || !requested || now - w.DeniedAt > FloodForgetMs;
+  }
+  else if (!w.Over)
+  {
+    // The tools' own ask: every new one but theirs goes, its request cleared
+    listed.insert(listed.end(), weak.begin(), weak.end());
+    for (__int64 entity : listed)
+      if (!known(entity) && !IsToolsCharacter(entity))
+      {
+        w.Extras.push_back(entity);
+        w.Known.push_back(entity);
+      }
+    w.Cleared = requested && ClearSpawnRequested(w.Spawner);
+    w.Over = !live || !ReadSpawnFlags(w.Spawner, flags) || !(flags & SpawnRequestedBit);
+  }
+  w.Served = true;
+  while (!w.Extras.empty() && budget > 0)
+  {
+    --budget;
+    w.Taken += DestroyOrphanNow(w.Spawner, w.Extras.front());
+    w.Extras.erase(w.Extras.begin());
+  }
+  bool ended = w.Over && w.Extras.empty();
+  if (ended ? (w.Taken != w.TakenSaid || (w.Owner >= 0 && !w.SaidAt)) : (w.Taken != w.TakenSaid && now - w.SaidAt >= 10000))
+    SayFlood(w, maxCount, now);
+}
+
+static void ServeFloods(ULONGLONG now)
+{
+  std::vector<FloodWatch> watches;
+  {
+    std::lock_guard<std::mutex> lock(g_StandInMutex);
+    if (g_FloodWatches.empty())
+      return;
+    watches = g_FloodWatches;
+    g_FloodsServed = true;
+  }
+  int budget = (std::max)(16, (int)watches.size());   // (each makes one an update)
+  for (FloodWatch& w : watches)
+    ServeFlood(w, budget, now);
+  // (one whose spawner went meanwhile is off the list already)
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  for (FloodWatch& w : watches)
+  {
+    for (__int64 entity : g_GoneMeanwhile)
+      ForgetIn(w, entity);
+    if (g_GoneMissed)
+      w.Extras.clear();
+  }
+  g_GoneMissed = false;
+  g_GoneMeanwhile.clear();
+  g_FloodsServed = false;
+  for (FloodWatch& w : watches)
+    for (size_t i = 0; i < g_FloodWatches.size(); ++i)
+      if (g_FloodWatches[i].Spawner == w.Spawner)
+      {
+        if (w.Over && w.Extras.empty())
+          g_FloodWatches.erase(g_FloodWatches.begin() + i);
+        else
+          g_FloodWatches[i] = w;
+        break;
+      }
+  UpdateStandInWork();
+}
+
+// The spawners a Spawn of the Pose window's is on its way at, for the AI player hook
+static void NotePoseAsks()
+{
+  std::vector<__int64> spawners;
+  {
+    std::lock_guard<std::mutex> lock(g_StandInMutex);
+    for (StandIn const& s : g_StandIns)
+      if (s.Owner == util::hooks::StandInOwner_Pose && (s.State == StandIn_Asked || s.State == StandIn_Cancelled))
+        spawners.push_back(s.Spawner);
+  }
+  SetPoseAsks(spawners);
+}
+
+// The game's own Spawn reaching a donor the Pose window has lent a template (its fence 0x5054), said once each time
+static void ServeLentDonors()
+{
+  static std::vector<__int64> s_Said;   // this thread's only
+  std::vector<__int64> lent;
+  {
+    std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+    for (SpawnerFence const& f : g_SpawnerFences)
+      if (f.Key == 0x5054)
+        lent.insert(lent.end(), f.Spawners.begin(), f.Spawners.end());
+  }
+  if (lent.empty())
+  {
+    s_Said.clear();
+    return;
+  }
+  for (__int64 spawner : lent)
+  {
+    BYTE flags = 0;
+    bool requested = g_SpawnRequestCode && IsLiveSpawner(spawner) && ReadSpawnFlags(spawner, flags) && (flags & SpawnRequestedBit);
+    if (requested)
+    {
+      std::lock_guard<std::mutex> lock(g_StandInMutex);
+      requested = !FloodWatched(spawner);
+      for (StandIn const& s : g_StandIns)
+        requested = requested && !(s.Spawner == spawner && (s.State == StandIn_Asked || s.State == StandIn_Cancelled));
+    }
+    auto said = std::find(s_Said.begin(), s_Said.end(), spawner);
+    if (!requested && said != s_Said.end())
+      s_Said.erase(said);
+    if (!requested || said != s_Said.end())
+      continue;
+    s_Said.push_back(spawner);
+    char made[160] = "?";
+    int index = 0;
+    __int64 asset = EffectiveCodeKnown() ? EffectiveTemplate(spawner, &index) : 0;
+    if (asset > 0x10000)
+      ReadAssetName(asset, made, sizeof(made));
+    util::log::Write("Pose: the game's own Spawn reached the lent heli donor 0x%I64X: it makes %s (the lent kind) while lent",
+      spawner, ShortTemplateName(made));
+  }
+}
+// ---- (the spawners left asking's end)
+
+static void UpdateStandIns(ULONGLONG now);
 
 // From the server's update (Server::update, hooked by faith_outfit), on its
 // thread, before its frame
@@ -4781,22 +7155,49 @@ void util::hooks::ReplayServerUpdate()
 {
   if (!g_shutdown)
     ServeKeptWorlds();
-  if (!g_StandInWork.load(std::memory_order_relaxed) || !g_StandInCode || g_shutdown)
+  // This thread's kept destroy requests go back from here (2026-11-29, R4: see HandBackKept; once the tools quit,
+  // g_shutdown, from hDestroyRequest at its next request, as before)
+  g_ServerUpdateThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+  if (!g_shutdown && g_HandBackKept.load(std::memory_order_relaxed))
+    HandBackKept("from the server's update");
+  if (!g_shutdown)
+    pose_limits::ServerUpdate();
+  if (!g_StandInCode || g_shutdown)
     return;
   ULONGLONG now = GetTickCount64();
+  DropsSaid(now);
+  NoteAiDenials(now);
+  UpdateStandIns(now);
+  ServeFloods(now);
+  NotePoseAsks();
+  ServeLentDonors();
+}
+
+// The stand-ins and the spawners' notes (every update while one is on its way, else once in SpawnedNoteMs)
+static void UpdateStandIns(ULONGLONG now)
+{
+  if (!g_StandInWork.load(std::memory_order_relaxed))
+    return;
   bool asked = false;
   {
     std::lock_guard<std::mutex> lock(g_StandInMutex);
     for (StandIn const& s : g_StandIns)
-      asked = asked || s.State == StandIn_Asked || s.State == StandIn_Wanted || s.State == StandIn_Cancelled;
-    if (!asked && !g_RemoveStandIns && g_SpawnedNotedAt && now - g_SpawnedNotedAt < SpawnedNoteMs)
+      asked = asked || s.State == StandIn_Asked || s.State == StandIn_Wanted || s.State == StandIn_Cancelled ||
+        s.State == StandIn_Removing;
+    // (a removal at once too: RemoveStandIn's, 2026-11-22)
+    if (!asked && !g_RemoveStandIns && g_RemoveIds.empty() && g_SpawnedNotedAt && now - g_SpawnedNotedAt < SpawnedNoteMs)
       return;
   }
-  // The spawners and their characters, read on this thread
+  // The spawners and their characters, read on this thread (and the fenced ones' keys, copied with them: the two
+  // locks are never held together)
   std::vector<__int64> spawners;
+  std::vector<std::pair<__int64, int>> fenced;
   {
     std::lock_guard<std::mutex> lock(g_SpawnersMutex);
     spawners = g_Spawners;
+    for (SpawnerFence const& f : g_SpawnerFences)
+      for (__int64 spawner : f.Spawners)
+        fenced.push_back(std::make_pair(spawner, f.Key));
   }
   struct Read
   {
@@ -4804,11 +7205,51 @@ void util::hooks::ReplayServerUpdate()
     bool Enabled;
     bool Room;
     char Template[128];
+    char Effective[128];   // (empty: not read)
+    int Index;
     int Count;
-    __int64 Spawned[MaxSpawnedRead];
+    int Fence;
+    int AutoCancel;   // AutoCancel_... (AutoCancelNow's; Read r{} leaves it not looked at)
+    int MaxCount;     // (SpawnerRoom's)
+    bool Unlimited;
+    int Where;        // SpawnerIn_... (the replay's: see "The free-roam test")
+    int World;        // SpawnerIn_Mission: its world in g_FreeRoamWorlds
+    int Holder;       // its innermost SubWorldData in g_SubWorldsSeen, -1 none
+    size_t First;     // its characters in spawnedAll, Count of them
+    unsigned char FenceMask;   // (every fence it's in: FenceBit)
   };
+  // The template each spawner really makes: only for the Pose window (while it watches or asks); real: for KSEC in the
+  // streets, the spawners with a Template2 or Template3 only (KSEC in the streets)
+  bool effective = false, real = false, forReplay = false;
+  {
+    std::lock_guard<std::mutex> lock(g_StandInMutex);
+    effective = (g_WatchOwners & (1u << util::hooks::StandInOwner_Pose)) != 0;
+    // (and while one of its stand-ins is on its way: the notes it asks another spawner from next are this update's)
+    for (StandIn const& s : g_StandIns)
+      effective = effective || (s.Owner == util::hooks::StandInOwner_Pose && (s.State == StandIn_Wanted ||
+        s.State == StandIn_Asked || s.State == StandIn_Cancelled));
+    // KSEC in the streets: its types by what the spawners with a Template2 / Template3 really make
+    real = (g_RealTemplateOwners & g_WatchOwners & (1u << util::hooks::StandInOwner_Streets)) != 0;
+    // The replay's free-roam test (see "The free-roam test"): while a playback with its stand-ins on watches (its notes
+    // then answer StandInPossible), and while one of its stand-ins is wanted or asked (one given up after SpawnWaitMs
+    // chooses again in this update); not while it only records, nor for KSEC in the streets or the Pose window
+    forReplay = (g_WatchOwners & (1u << util::hooks::StandInOwner_Replay)) != 0 &&
+      g_ReplayPlaying.load(std::memory_order_relaxed) && g_ReplayStandIns.load(std::memory_order_relaxed);
+    for (StandIn const& s : g_StandIns)
+      forReplay = forReplay || (s.Owner == util::hooks::StandInOwner_Replay && (s.State == StandIn_Wanted ||
+        s.State == StandIn_Asked));
+  }
+  bool forPose = effective;   // (the Pose window's notes even when its read isn't as known: its data templates then)
+  effective = effective && EffectiveCodeKnown();
+  real = real && !effective && EffectiveCodeKnown();
+  // (the missions' worlds, read again once a second with no tools lock held: replay_assetlog takes its own; the
+  // SubWorldDatas and the spawners looked at are made afresh then)
+  char const* freeRoamWhy = forReplay ? ReadFreeRoamWorlds(now) : nullptr;
   static std::vector<Read> reads;   // this thread's only
+  static std::vector<__int64> spawnedAll;
   reads.clear();
+  spawnedAll.clear();
+  __int64 faulted = 0;
   for (__int64 spawner : spawners)
   {
     SpawnerInfo info{};
@@ -4818,50 +7259,256 @@ void util::hooks::ReplayServerUpdate()
     r.Entity = spawner;
     r.Enabled = info.Enabled != 0;
     strncpy_s(r.Template, info.Template, _TRUNCATE);
-    r.Count = ReadSpawned(spawner, r.Spawned, MaxSpawnedRead);
-    r.Room = SpawnerRoom(spawner, r.Count);
+    if (effective || (real && HasOtherTemplates(spawner)))   // (KSEC in the streets: real)
+    {
+      __int64 t = EffectiveTemplate(spawner, &r.Index);
+      if (t == -1)
+        faulted = spawner;
+      else if (t > 0x10000)
+        ReadAssetName(t, r.Effective, sizeof(r.Effective));
+      else
+        strcpy_s(r.Effective, "(none)");
+    }
+    r.First = spawnedAll.size();
+    r.Count = AddSpawned(spawner, false, spawnedAll);
+    r.Room = SpawnerRoom(spawner, r.Count, &r.MaxCount, &r.Unlimited);
+    // (the replay's, 2026-11-29, round 2 and its fix-up: what a Spawn would do to its own spawning; for one on with
+    // room only, the only ones its choice and StandInPossible look at; no tools lock held. The free-roam layer, round
+    // 3: only while the replay's free-roam test runs, forReplay; its choice and StandInPossible look at it only for one
+    // the test found in free roam, and KSEC in the streets and the Pose window never do)
+    if (forReplay && r.Enabled && r.Room)
+      r.AutoCancel = AutoCancelNow(spawner);
+    for (auto const& f : fenced)
+      if (f.first == spawner)
+      {
+        r.Fence = f.second;
+        r.FenceMask |= FenceBit(f.second);
+      }
+    // (where it lives, for the replay's own asks: only a spawner it could ask, on with room, not fenced, of a template
+    // stand-ins are made of; see "The free-roam test". Read r{} leaves it not looked at)
+    r.World = r.Holder = -1;
+    if (forReplay && r.Enabled && r.Room && !r.Fence && !::IsNoStandInTemplate(r.Template))
+      r.Where = freeRoamWhy ? SpawnerIn_NotRead : SpawnerWhere(spawner, &r.World, &r.Holder);
     reads.push_back(r);
   }
-  std::vector<SpawnedNote> spawned;
-  for (Read const& r : reads)
-    for (int i = 0; i < r.Count; ++i)
+  if (faulted && !g_EffectiveFaultLogged)
+  {
+    g_EffectiveFaultLogged = true;
+    util::log::Warning("Pose: spawning: the spawner 0x%I64X's own template couldn't be read the game's way (its data's is "
+      "used; said once)", faulted);
+  }
+  // The free-roam test in CT.log (the replay's): what it found, when that changes
+  if (forReplay)
+  {
+    FreeRoamSummary found{};
+    found.FirstWorld = -1;
+    int firstHolder = -1, firstSubHolder = -1;
+    for (Read const& r : reads)
+      if (r.Where == SpawnerIn_FreeRoam)
+      {
+        bool level = r.Holder >= 0 && r.Holder < (int)g_SubWorldsSeen.size() && g_SubWorldsSeen[r.Holder].Level;
+        found.LevelHeld += level ? 1 : 0;
+        if (!found.Roaming++)
+          firstHolder = r.Holder;
+        if (!level && firstSubHolder < 0)
+          firstSubHolder = r.Holder;
+      }
+      else if (r.Where == SpawnerIn_Mission)
+      {
+        if (!found.InWorlds++)
+          found.FirstWorld = r.World;
+      }
+      else if (r.Where == SpawnerIn_NotRead)
+      {
+        if (!found.NotRead++)
+          found.FirstUnread = r.Entity;
+      }
+      else if (r.Where == SpawnerIn_PastCap)
+        ++found.PastCap;
+    found.FirstHolder = firstSubHolder >= 0 ? firstSubHolder : firstHolder;
+    LogFreeRoam(freeRoamWhy, found, now);
+  }
+  std::vector<SpawnedNote> spawned;   // (each one's Template its spawner's index in reads till the notes are made)
+  for (size_t at = 0; at < reads.size(); ++at)
+    for (int i = 0; i < reads[at].Count; ++i)
     {
-      SpawnedNote note{ r.Spawned[i], r.Entity, -1, {} };
+      SpawnedNote note{ spawnedAll[reads[at].First + i], reads[at].Entity, (int)at, {} };
       if (ServerCharacterPlace(note.Entity, note.Place))
         spawned.push_back(note);
     }
+  // The live characters let go by the spawners the Pose window's are asked of: one made with no AI player is there
+  struct LetGo
+  {
+    __int64 Entity;
+    __int64 Spawner;
+    float Place[3];
+  };
+  std::vector<LetGo> letGo;
+  {
+    std::vector<__int64> askedOf, weak;
+    {
+      std::lock_guard<std::mutex> lock(g_StandInMutex);
+      for (StandIn const& s : g_StandIns)
+        if (s.Owner == util::hooks::StandInOwner_Pose && (s.State == StandIn_Asked || s.State == StandIn_Cancelled))
+          askedOf.push_back(s.Spawner);
+    }
+    for (__int64 spawner : askedOf)
+    {
+      weak.clear();
+      if (IsLiveSpawner(spawner))
+        AddSpawned(spawner, true, weak);
+      for (__int64 entity : weak)
+      {
+        LetGo one{ entity, spawner, {} };
+        if (IsLetGo(entity, false) && ServerCharacterPlace(entity, one.Place) && !IsToolsCharacter(entity))
+          letGo.push_back(one);
+      }
+    }
+  }
+  // (without the AI player hooks: one of an AI kind that asks for a player let go while the count reads at the cap)
+  pose_limits::AiRead ai{};
+  bool capUnhooked = !letGo.empty() && !util::hooks::AiHooksOn() && pose_limits::AiPlayersNow(ai) && ai.Count >= ai.Cap;
 
   struct Send
   {
     int Id;
     __int64 Spawner;
+    int Owner;
+    int MaxCount;   // (its MaxCount then, for the replay's line)
+    unsigned char FenceMask;      // (its fences now)
+    unsigned char AskFenceMask;   // (its fences at the ask)
+    char Name[96];                // (its template's short name)
   };
   std::vector<Send> sends;
-  std::vector<std::pair<int, __int64>> removals, ready;
+  struct Made
+  {
+    int Id;
+    __int64 Entity;
+    int Owner;
+  };
+  std::vector<Made> removals, ready;
+  std::vector<__int64> unkept;   // the Pose window's that went another way (not live any more)
+  std::vector<std::pair<__int64, int>> givenBack;   // the Pose window's taken ones given back (entity, template)
+  // (Diagnostics: how long the block below holds the stand-ins' lock)
+  bool timeLock = util::DiagnosticsOn();
+  LARGE_INTEGER lockFrom{}, lockTo{};
+  int lockStandIns = 0, lockNotes = 0;
   {
     std::lock_guard<std::mutex> lock(g_StandInMutex);
+    if (timeLock)
+      QueryPerformanceCounter(&lockFrom);
     g_SpawnerNotes.clear();
+    g_NotesForPose = forPose;
     for (Read const& r : reads)
-      g_SpawnerNotes.push_back({ r.Entity, r.Enabled, r.Room, TemplateIndex(r.Template) });
-    for (SpawnedNote& note : spawned)
-      for (SpawnerNote const& s : g_SpawnerNotes)
-        if (s.Entity == note.Spawner)
-          note.Template = s.Template;
+    {
+      int data = TemplateIndex(r.Template);
+      int made = r.Effective[0] ? TemplateIndex(r.Effective) : -1;
+      // (each field by name, 2026-11-29: a merge can't swap them)
+      SpawnerNote note{};
+      note.Entity = r.Entity;
+      note.Enabled = r.Enabled;
+      note.Room = r.Room;
+      note.Template = data;
+      note.Effective = made;
+      note.Fence = r.Fence;
+      note.AutoCancel = r.AutoCancel;
+      note.MaxCount = r.MaxCount;
+      note.Unlimited = r.Unlimited;
+      note.Where = r.Where;
+      note.World = r.World;
+      note.FenceMask = r.FenceMask;
+      g_SpawnerNotes.push_back(note);
+      // (once per pair: a spawner that makes another template than its data's)
+      if (made >= 0 && data >= 0 && made != data && g_EffectivePairs.size() < 256 &&
+          std::find(g_EffectivePairs.begin(), g_EffectivePairs.end(), std::make_pair(data, made)) == g_EffectivePairs.end())
+      {
+        g_EffectivePairs.push_back(std::make_pair(data, made));
+        g_EffectivePairsNew.push_back(std::make_pair(data, made));
+      }
+    }
+    static std::unordered_map<__int64, size_t> s_NoteOf;   // a noted character's note
+    s_NoteOf.clear();
+    for (size_t i = 0; i < spawned.size(); ++i)
+    {
+      spawned[i].Template = g_SpawnerNotes[spawned[i].Template].Template;
+      s_NoteOf.emplace(spawned[i].Entity, i);
+    }
     g_SpawnedNotes.swap(spawned);
     g_SpawnedNotedAt = now;
+    // (one made of a lent template is noted as that one: its spawner may make another kind by now)
+    for (StandIn const& s : g_StandIns)
+    {
+      auto noted = s.Lent && s.State == StandIn_Ready && s.Entity ? s_NoteOf.find(s.Entity) : s_NoteOf.end();
+      if (noted != s_NoteOf.end())
+        g_SpawnedNotes[noted->second].Template = s.Template;
+    }
 
+    // One by one (RemoveStandIn's): a made one goes now, one on its way once made, a wanted one is
+    // forgotten
+    if (!g_RemoveIds.empty())
+    {
+      for (StandIn& s : g_StandIns)
+        if (std::find(g_RemoveIds.begin(), g_RemoveIds.end(), s.Id) != g_RemoveIds.end())
+        {
+          if (s.State == StandIn_Ready && s.Entity && s.Taken)
+          {
+            // (the game's own, taken by the Pose window: given back to the game as it is, never taken out)
+            unkept.push_back(s.Entity);
+            givenBack.push_back(std::make_pair(s.Entity, s.Template));
+            util::log::Write("%s #%d (the game's own %s 0x%I64X): given back to the game (kept no more; not taken out)",
+              StandInWho(s.Owner), s.Id, TemplateNameOf(s.Template), s.Entity);
+            s.State = StandIn_Gone;
+            NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
+          }
+          else if (s.State == StandIn_Ready && s.Entity && s.Owner == util::hooks::StandInOwner_Pose)
+            s.State = StandIn_Removing;
+          else if (s.State == StandIn_Ready && s.Entity)
+          {
+            removals.push_back({ s.Id, s.Entity, s.Owner });
+            s.State = StandIn_Gone;
+            NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
+          }
+          else if (s.State == StandIn_Asked)
+            s.State = StandIn_Cancelled;
+          else if (s.State == StandIn_Wanted)
+          {
+            s.State = StandIn_Failed;
+            NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
+          }
+        }
+      g_RemoveIds.clear();
+    }
+    // (the Pose window's a few an update, all at once while the game quits)
+    int removing = 0;
+    bool quitting = pose_spawn::Quitting();
+    for (StandIn& s : g_StandIns)
+      if (s.State == StandIn_Removing && (quitting || removing < MaxPoseRemovals))
+      {
+        ++removing;
+        removals.push_back({ s.Id, s.Entity, s.Owner });
+        s.State = StandIn_Gone;
+        NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
+      }
     if (g_RemoveStandIns)
     {
-      // The made ones go now, the ones on their way once made
+      // The replay's (2026-11-22: only theirs; KSEC streets' and the Pose window's stay): the made ones go now, the ones
+      // on their way once made
       std::vector<StandIn> left;
       for (StandIn& s : g_StandIns)
-        if (s.State == StandIn_Ready && s.Entity)
-          removals.push_back({ s.Id, s.Entity });
+        if (s.Owner != util::hooks::StandInOwner_Replay)
+          left.push_back(std::move(s));
+        else if (s.State == StandIn_Ready && s.Entity)
+        {
+          removals.push_back({ s.Id, s.Entity, s.Owner });
+          NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
+        }
         else if (s.State == StandIn_Asked || s.State == StandIn_Cancelled)
         {
           s.State = StandIn_Cancelled;
           left.push_back(std::move(s));
         }
+        else if (s.State == StandIn_Wanted)
+          NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
       g_StandIns.swap(left);
       g_RemoveStandIns = false;
     }
@@ -4871,12 +7518,13 @@ void util::hooks::ReplayServerUpdate()
           return true;
       return false;
     };
-    auto busy = [](__int64 spawner) {
+    auto askedOf = [](__int64 spawner) {
       for (StandIn const& s : g_StandIns)
         if ((s.State == StandIn_Asked || s.State == StandIn_Cancelled) && s.Spawner == spawner)
           return true;
       return false;
     };
+    auto busy = [&askedOf](__int64 spawner) { return askedOf(spawner) || FloodWatched(spawner); };
     for (StandIn& s : g_StandIns)
     {
       if (s.State == StandIn_Asked || s.State == StandIn_Cancelled)
@@ -4891,31 +7539,84 @@ void util::hooks::ReplayServerUpdate()
             s.Entity = cancelled ? 0 : note.Entity;
             memcpy(s.Place, note.Place, sizeof(s.Place));
             if (cancelled)
-              removals.push_back({ s.Id, note.Entity });
+            {
+              removals.push_back({ s.Id, note.Entity, s.Owner });
+              NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
+            }
             else
-              ready.push_back({ s.Id, s.Entity });
-            util::log::Write("Replay: stand-in #%d: the spawner 0x%I64X made the %s 0x%I64X (server) at %.1f %.1f %.1f, %.1f s after "
-              "it was asked%s", s.Id, s.Spawner, TemplateNameOf(note.Template), note.Entity, s.Place[0], s.Place[1], s.Place[2],
-              (now - s.AskedAt) / 1000.0, cancelled ? " (the playback is over: taken out again)" : "");
+              ready.push_back({ s.Id, s.Entity, s.Owner });
+            // (the Pose window's: the template its spawner really makes, when that was read)
+            int madeTemplate = note.Template;
+            if (s.Owner == util::hooks::StandInOwner_Pose || s.Owner == util::hooks::StandInOwner_Streets)   // (KSEC in the streets too)
+              for (SpawnerNote const& sn : g_SpawnerNotes)
+                if (sn.Entity == s.Spawner && sn.Effective >= 0)
+                  madeTemplate = sn.Effective;
+            util::log::Write("%s #%d: the spawner 0x%I64X made the %s 0x%I64X (server) at %.1f %.1f %.1f, %.1f s after it was "
+              "asked%s", StandInWho(s.Owner), s.Id, s.Spawner, TemplateNameOf(madeTemplate), note.Entity, s.Place[0], s.Place[1],
+              s.Place[2], (now - s.AskedAt) / 1000.0, !cancelled ? "" : s.Owner == util::hooks::StandInOwner_Replay ?
+              " (the playback is over: taken out again)" : " (removed meanwhile: taken out again)");
+            if (s.DeniedNow)
+              WatchFlood(s, note.Entity, now);
             break;
           }
+        // The Pose window's made with no AI player: the first new one its spawner let go, once an AI player was turned
+        // down for it, or of AI kind 0
+        bool asksPlayer = s.AiKind > 0 && s.AiKind != 2 && s.AiKind != 3;
+        int noAi = s.Denied ? s.Denied : s.AiKind == 0 ? util::hooks::StandInNoAi_Kind0 : capUnhooked && asksPlayer ?
+          util::hooks::StandInNoAi_Cap : 0;
+        if (s.Owner == util::hooks::StandInOwner_Pose && noAi && (s.State == StandIn_Asked || s.State == StandIn_Cancelled))
+          for (LetGo const& one : letGo)
+            if (one.Spawner == s.Spawner && !owned(one.Entity) &&
+                std::find(s.Before.begin(), s.Before.end(), one.Entity) == s.Before.end() &&
+                std::find(s.SentBefore.begin(), s.SentBefore.end(), one.Entity) == s.SentBefore.end())
+            {
+              bool cancelled = s.State == StandIn_Cancelled;
+              s.State = cancelled ? StandIn_Gone : StandIn_Ready;
+              s.Entity = cancelled ? 0 : one.Entity;
+              s.NoAi = noAi;
+              memcpy(s.Place, one.Place, sizeof(s.Place));
+              if (cancelled)
+              {
+                removals.push_back({ s.Id, one.Entity, s.Owner });
+                NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
+              }
+              else
+                ready.push_back({ s.Id, s.Entity, s.Owner });
+              util::log::Write("%s #%d: the spawner 0x%I64X made the %s 0x%I64X (server) with no AI player at %.1f %.1f %.1f, "
+                "%.1f s after it was asked%s", StandInWho(s.Owner), s.Id, s.Spawner, TemplateNameOf(s.Template), one.Entity,
+                s.Place[0], s.Place[1], s.Place[2], (now - s.AskedAt) / 1000.0, cancelled ? " (removed meanwhile: taken out "
+                "again)" : "");
+              WatchFlood(s, one.Entity, now);
+              break;
+            }
+        // (one turned down with none to take, or none whose place reads yet: its spawner is left asking all the same)
+        if (s.DeniedNow && (s.State == StandIn_Asked || s.State == StandIn_Cancelled))
+          WatchFlood(s, 0, now);
+        s.DeniedNow = false;
         if (s.State == StandIn_Cancelled && now - s.AskedAt > SpawnWaitMs)
         {
-          util::log::Write("Replay: stand-in #%d: its spawner 0x%I64X made none in %.0f s, forgotten", s.Id, s.Spawner,
+          util::log::Write("%s #%d: its spawner 0x%I64X made none in %.0f s, forgotten", StandInWho(s.Owner), s.Id, s.Spawner,
             SpawnWaitMs / 1000.0);
           s.State = StandIn_Gone;
+          NoteEnd(s.Id, util::hooks::StandInEnd_Removed);
         }
         if (s.State == StandIn_Asked && now - s.AskedAt > SpawnWaitMs)
         {
-          util::log::Write("Replay: stand-in #%d: the spawner 0x%I64X made no %s in %.0f s (at its limit, waiting to spawn out of "
-            "sight, or turned down by the AI's pool)%s", s.Id, s.Spawner, TemplateNameOf(s.Template), SpawnWaitMs / 1000.0,
-            s.Tries < SpawnTries ? ": another is tried" : "");
+          // (one asked of a given spawner only isn't asked of another; its Spawn isn't taken back, nor the AI manager's
+          // list written, so one may still come of it later: see "What came of the replay's Spawn")
+          bool again = s.Tries < SpawnTries && !s.OnlySpawner;
+          util::log::Write("%s #%d: the spawner 0x%I64X made no %s in %.0f s (at its limit, waiting to spawn out of sight, or "
+            "turned down by the AI's pool)%s", StandInWho(s.Owner), s.Id, s.Spawner, TemplateNameOf(s.Template),
+            SpawnWaitMs / 1000.0, again ? ": another is tried" : "");
           s.Tried.push_back(s.Spawner);
           s.Spawner = 0;
-          s.State = s.Tries < SpawnTries ? StandIn_Wanted : StandIn_Failed;
+          s.State = again ? StandIn_Wanted : StandIn_Failed;
+          if (!again)
+            NoteEnd(s.Id, util::hooks::StandInEnd_NoneMade);
         }
       }
-      if (s.State == StandIn_Wanted)
+      // (2026-11-29, F4: not before its NotBefore, set when its spawner was destroyed: see StandInSpawnerGone)
+      if (s.State == StandIn_Wanted && now >= s.NotBefore)
       {
         // An enabled spawner of its own template only (2026-10-27 16:39: one of
         // its folder and kind gave another body, a Sentinel for a Protector;
@@ -4923,53 +7624,211 @@ void util::hooks::ReplayServerUpdate()
         char const* wanted = s.Template >= 0 && s.Template < (int)g_TemplateNames.size() ? g_TemplateNames[s.Template].Name : "";
         SpawnerNote const* best = nullptr;
         bool anyMatch = false;
+        int otherTemplate = -1;   // (the Pose window's chosen spawner, on with room, making another template now)
+        int limited = 0, unsure = 0;   // (the replay's: those of its template on with room it may not ask, ReplayAskRefusal)
+        // (the replay's: those of its template on with room its free-roam test left out, see below)
+        int inWorlds = 0, notRead = 0, pastCap = 0, notLooked = 0, leftWorld = -1;
+        __int64 leftSpawner = 0;
+        int cancelled = 0, autoIdle = 0, onWay = 0, cancelUnknown = 0;   // (the replay's: for what a Spawn would do, the same)
         for (SpawnerNote const& n : g_SpawnerNotes)
         {
+          // (a Pose ask of a given spawner: matched by the template it really makes, read in this update (its data's
+          // when that isn't read), as SpawnersOfTemplate chose it)
+          bool chosen = (s.Owner == util::hooks::StandInOwner_Pose || s.Owner == util::hooks::StandInOwner_Streets) &&
+            s.OnlySpawner;   // (KSEC in the streets too: its asks are of a given spawner, chosen by what it really makes)
+          // (a fenced spawner only when asked of it by name: see "The spawner fence")
           if (!n.Enabled || !n.Room || n.Template < 0 || IsNoStandInTemplate(g_TemplateNames[n.Template].Name) ||
-              TemplateMatch(wanted, g_TemplateNames[n.Template].Name) < 2)
+              (s.OnlySpawner && n.Entity != s.OnlySpawner) || (n.Fence && !s.OnlySpawner))
             continue;
+          int makes = chosen && n.Effective >= 0 && n.Effective < (int)g_TemplateNames.size() ? n.Effective : n.Template;
+          if (IsNoStandInTemplate(g_TemplateNames[makes].Name) || TemplateMatch(wanted, g_TemplateNames[makes].Name) < 2)
+          {
+            if (chosen)
+              otherTemplate = makes;
+            continue;
+          }
+          // The replay's only from a free-roam spawner (2026-11-29), never one of a mission's world or approach world,
+          // its mission running or not, nor one whose place isn't known: its Spawn sets off the spawner's outputs, which
+          // there go to the mission's logic (see "The free-roam test"). Before the lifetime limit's test: one left out
+          // here isn't counted there
+          if (s.Owner == util::hooks::StandInOwner_Replay && n.Where != SpawnerIn_FreeRoam)
+          {
+            if (n.Where == SpawnerIn_Mission)
+            {
+              if (!inWorlds++)
+              {
+                leftWorld = n.World;
+                leftSpawner = n.Entity;
+              }
+            }
+            else if (n.Where == SpawnerIn_NotRead)
+              ++notRead;
+            else if (n.Where == SpawnerIn_PastCap)
+              ++pastCap;
+            else
+              ++notLooked;
+            continue;
+          }
+          // The replay's only from a spawner with no lifetime limit (2026-11-29: see ReplayAskRefusal; KSEC in the
+          // streets and the Pose window ask a given spawner, as before)
+          int refusal = s.Owner == util::hooks::StandInOwner_Replay ? ReplayAskRefusal(n) : ReplayAsk_Yes;
+          if (refusal != ReplayAsk_Yes)
+          {
+            // (round 4: a spawn on its way with its AutoSpawn off at a spawner one of the tools' own stand-ins, any
+            // owner's, is asked or cancelled of: busy, waited on as before round 3, not left to the game; that spawn may
+            // be the stand-in's own, one bit for all. A given-up Spawn's, s.Spawner 0 then, or the level's own is left
+            // to the game, as ReplayAsk_OnWay says)
+            if (refusal == ReplayAsk_OnWay && askedOf(n.Entity))
+            {
+              anyMatch = true;
+              continue;
+            }
+            if (refusal == ReplayAsk_Limit)
+              ++limited;
+            else if (refusal == ReplayAsk_Cancelled)
+              ++cancelled;
+            else if (refusal == ReplayAsk_CancelUnknown)
+              ++cancelUnknown;
+            else if (refusal == ReplayAsk_AutoIdle)
+              ++autoIdle;
+            else if (refusal == ReplayAsk_OnWay)
+              ++onWay;
+            else
+              ++unsure;
+            continue;
+          }
           anyMatch = true;
           if (busy(n.Entity) || std::find(s.Tried.begin(), s.Tried.end(), n.Entity) != s.Tried.end())
             continue;
-          best = &n;
-          break;
+          if (!best)
+            best = &n;
+          // (the replay's goes on through the notes, its choice the first it may ask, so the free-roam test's counts
+          // above are of all of its template's, for its line below; 2026-11-29)
+          if (s.Owner != util::hooks::StandInOwner_Replay)
+            break;
         }
+        // (the replay's: its wait on unknown places lasts only while it waits on them, from its first update doing so;
+        // 2026-11-29)
+        if (anyMatch || notLooked + notRead + pastCap == 0)
+          s.WhereWaitSince = 0;
         if (best)
         {
           s.State = StandIn_Asked;
           s.Spawner = best->Entity;
+          s.Denied = 0;
+          s.Lent = (best->FenceMask & FenceLendBit) != 0;
+          s.DeniedNow = false;
+          s.AiKind = -1;
+          s.SentBefore.clear();
           s.AskedAt = now;
           ++s.Tries;
           s.Before.clear();
           for (SpawnedNote const& note : g_SpawnedNotes)
             if (note.Spawner == best->Entity)
               s.Before.push_back(note.Entity);
-          sends.push_back({ s.Id, best->Entity });
+          sends.push_back({ s.Id, best->Entity, s.Owner, best->MaxCount, best->FenceMask, s.AskFenceMask, "" });
+          strncpy_s(sends.back().Name, TemplateNameOf(s.Template), _TRUNCATE);
+          // (the replay's: those of its template its free-roam test left out, said once a stand-in)
+          if (inWorlds + notRead + pastCap > 0 && !s.FreeRoamLogged)
+          {
+            s.FreeRoamLogged = true;
+            char where[300];
+            FreeRoamWorldText(leftWorld, leftSpawner, where, sizeof(where));
+            util::log::Write("%s #%d: of its template's spawners on with room, %d in a mission's world or approach world%s, "
+              "%d whose place couldn't be told (no SubWorldData reached, a fault, a name not read, or the missions' worlds "
+              "not read) and %d past the SubWorldDatas looked at were left out (the replay's stand-ins come from free-roam "
+              "spawners only): asked of the free-roam spawner 0x%I64X", StandInWho(s.Owner), s.Id, inWorlds, where, notRead,
+              pastCap, best->Entity);
+          }
+        }
+        else if (!anyMatch && otherTemplate >= 0)
+        {
+          util::log::Write("%s #%d: its spawner 0x%I64X makes the %s now, not the %s: none is made", StandInWho(s.Owner), s.Id,
+            s.OnlySpawner, TemplateNameOf(otherTemplate), wanted);
+          s.State = StandIn_Failed;
+          NoteEnd(s.Id, util::hooks::StandInEnd_OtherTemplate);
+        }
+        else if (!anyMatch && notLooked + notRead + pastCap > 0 && (!s.WhereWaitSince || now - s.WhereWaitSince <= SpawnWaitMs))
+        {
+          // (the replay's: some of its template's spawners on with room aren't known to be in free roam or not (not
+          // looked at in this update's notes, their place not told, past the SubWorldDatas looked at): it waits, with
+          // no line, SpawnWaitMs at most from the first update it waited on them; the summary line says why. Its own
+          // timer: WantedAt isn't set again when a stand-in comes back to wanted)
+          if (!s.WhereWaitSince)
+            s.WhereWaitSince = now ? now : 1;
+        }
+        else if (!anyMatch && inWorlds + notRead + pastCap + notLooked > 0)
+        {
+          // (the replay's: none of its template on with room is in free roam, or known to be; those in free roam left
+          // to the game for a lifetime limit or for what a Spawn would do to their own spawning are said too)
+          char where[300], limits[1600] = "", waited[64] = "";
+          FreeRoamWorldText(leftWorld, leftSpawner, where, sizeof(where));
+          if (limited + unsure + cancelled + autoIdle + onWay + cancelUnknown > 0)
+          {
+            char cancels[1600];
+            CancelsText(cancelled, autoIdle, onWay, cancelUnknown, cancels, sizeof(cancels));
+            _snprintf_s(limits, sizeof(limits), _TRUNCATE, "; %d in free roam left to the game (%d with a lifetime limit, "
+              "MaxCount 0 or more: a stand-in would use up one of its spawns for good; %d whose MaxCount has a property "
+              "connection, set or not yet, or can't be read%s)", limited + unsure + cancelled + autoIdle + onWay +
+              cancelUnknown, limited, unsure, cancels);
+          }
+          if (s.WhereWaitSince)
+            sprintf_s(waited, ", %.0f s waited on those not known", (now - s.WhereWaitSince) / 1000.0);
+          util::log::Write("%s #%d: none is made: of its template's spawners on with room, %d in a mission's world or "
+            "approach world%s, %d whose place couldn't be told (no SubWorldData reached, a fault, a name not read, or the "
+            "missions' worlds not read), %d past the SubWorldDatas looked at and %d not looked at (the replay's stand-ins "
+            "come from free-roam spawners only%s)%s", StandInWho(s.Owner), s.Id, inWorlds, where, notRead, pastCap,
+            notLooked, waited, limits);
+          s.State = StandIn_Failed;
+          NoteEnd(s.Id, util::hooks::StandInEnd_NoSpawner);
+        }
+        else if (!anyMatch && limited + unsure + cancelled + autoIdle + onWay + cancelUnknown > 0)
+        {
+          // (the replay's: the game's own spawns from them are left to the game, see ReplayAskRefusal)
+          int left = limited + unsure + cancelled + autoIdle + onWay + cancelUnknown;
+          char cancels[1600];
+          CancelsText(cancelled, autoIdle, onWay, cancelUnknown, cancels, sizeof(cancels));
+          util::log::Write("%s #%d: none is made: the %d spawner%s of its template on with room for one more %s left to the "
+            "game (%d with a lifetime limit, MaxCount 0 or more: a stand-in would use up one of its spawns for good; %d whose "
+            "MaxCount has a property connection, set or not yet, or can't be read%s)", StandInWho(s.Owner), s.Id, left,
+            left == 1 ? "" : "s", left == 1 ? "is" : "are", limited, unsure, cancels);
+          s.State = StandIn_Failed;
+          NoteEnd(s.Id, util::hooks::StandInEnd_NoSpawner);
         }
         else if (!anyMatch || now - s.WantedAt > SpawnWaitMs)
         {
-          // None of its template (the notes are this update's), or all busy or tried for a while
-          util::log::Write("Replay: stand-in #%d: %s", s.Id, anyMatch ? "every spawner of its template was tried or is busy: none is "
-            "made" : "no spawner of its template is on in the level with room for one more: none is made");
+          // None of its template (the notes are this update's), or all busy or tried for a while; the replay's, those of
+          // its template it left to the game said too (2026-11-29, round 2 fix-up: none when none matched, see above)
+          char left[200] = "", refused[640];   // (the replay's: those its free-roam test left out, 2026-11-29; and those
+                                               // of the free-roam ones it left to the game, the round 2 fix-up)
+          if (anyMatch && inWorlds + notRead + pastCap + notLooked > 0)
+            sprintf_s(left, " (%d more of its template on with room aren't asked: in a mission's world or approach world, or "
+              "not known to be in free roam)", inWorlds + notRead + pastCap + notLooked);
+          LeftToGameText(limited, unsure, cancelled, autoIdle, onWay, cancelUnknown, " in free roam", refused,
+            sizeof(refused));
+          util::log::Write("%s #%d: %s%s%s", StandInWho(s.Owner), s.Id, anyMatch ? (s.OnlySpawner ? "its spawner was tried or "
+            "is busy: none is made" : "every spawner of its template was tried or is busy: none is made") : s.OnlySpawner ?
+            "its spawner isn't on in the level with room for one more now: none is made" :
+            "no spawner of its template is on in the level with room for one more: none is made", left, refused);
           s.State = StandIn_Failed;
+          NoteEnd(s.Id, anyMatch ? util::hooks::StandInEnd_AllTried : util::hooks::StandInEnd_NoSpawner);
         }
       }
       if (s.State == StandIn_Ready)
       {
-        bool found = false;
-        for (SpawnedNote const& note : g_SpawnedNotes)
-          if (note.Entity == s.Entity)
-          {
-            memcpy(s.Place, note.Place, sizeof(s.Place));
-            found = true;
-            break;
-          }
+        auto noted = s_NoteOf.find(s.Entity);
+        bool found = noted != s_NoteOf.end();
+        if (found)
+          memcpy(s.Place, g_SpawnedNotes[noted->second].Place, sizeof(s.Place));
         // Out of its spawner's list (dead?): where it is, while it's still a live character
         if (!found && !ServerCharacterPlace(s.Entity, s.Place))
         {
-          util::log::Write("Replay: stand-in #%d (the %s 0x%I64X) isn't a live character any more", s.Id, TemplateNameOf(s.Template),
-            s.Entity);
+          util::log::Write("%s #%d (the %s 0x%I64X) isn't a live character any more", StandInWho(s.Owner), s.Id,
+            TemplateNameOf(s.Template), s.Entity);
+          if (s.Owner == util::hooks::StandInOwner_Pose)
+            unkept.push_back(s.Entity);
           s.State = StandIn_Gone;
+          NoteEnd(s.Id, util::hooks::StandInEnd_NotLive);
         }
       }
     }
@@ -4977,39 +7836,190 @@ void util::hooks::ReplayServerUpdate()
     g_StandIns.erase(std::remove_if(g_StandIns.begin(), g_StandIns.end(),
       [](StandIn const& s) { return s.State == StandIn_Failed || s.State == StandIn_Gone; }), g_StandIns.end());
     UpdateStandInWork();
+    if (timeLock)
+    {
+      lockStandIns = (int)g_StandIns.size();
+      lockNotes = (int)g_SpawnerNotes.size();
+      QueryPerformanceCounter(&lockTo);
+    }
   }
+  if (timeLock)
+    NoteStandInHold(lockFrom, lockTo, lockStandIns, lockNotes, now);
 
-  // Kept by who they are while the replay holds people
+  // Kept by who they are while the replay holds people; the Pose window's from the auto-despawn checks (g_PoseKept)
   if (!ready.empty())
   {
     std::lock_guard<std::mutex> lock(g_KeptMutex);
     for (auto const& r : ready)
-      if (std::find(g_StandInEntities.begin(), g_StandInEntities.end(), r.second) == g_StandInEntities.end())
-        g_StandInEntities.push_back(r.second);
+      if (r.Owner != util::hooks::StandInOwner_Pose &&
+          std::find(g_StandInEntities.begin(), g_StandInEntities.end(), r.Entity) == g_StandInEntities.end())
+        g_StandInEntities.push_back(r.Entity);
+  }
+  {
+    std::vector<std::pair<int, int>> pairs;
+    std::vector<std::pair<std::string, std::string>> names;
+    {
+      std::lock_guard<std::mutex> lock(g_StandInMutex);
+      pairs.swap(g_EffectivePairsNew);
+      for (auto const& pair : pairs)
+        names.push_back(std::make_pair(std::string(TemplateNameOf(pair.first)), std::string(TemplateNameOf(pair.second))));
+    }
+    for (auto const& n : names)
+      util::log::Write("Spawners whose data names %s make %s (the game's own read: their index or a "
+        "property connection)", n.first.c_str(), n.second.c_str());   // (the Pose window's or KSEC in the streets' read)
+  }
+  for (auto const& r : ready)
+    if (r.Owner == util::hooks::StandInOwner_Pose && !KeepPose(r.Entity))
+      util::log::Warning("%s #%d (0x%I64X): the Pose window's characters couldn't be kept (out of memory): the game may take "
+        "this one out", StandInWho(r.Owner), r.Id, r.Entity);
+  for (__int64 entity : unkept)
+    UnkeepPose(entity);
+  if (!givenBack.empty())
+  {
+    std::vector<std::pair<__int64, std::string>> named;
+    {
+      std::lock_guard<std::mutex> lock(g_StandInMutex);
+      for (auto const& g : givenBack)
+        named.push_back(std::make_pair(g.first, std::string(TemplateNameOf(g.second))));
+    }
+    for (auto const& g : named)
+      NoteGivenBack(g.first, g.second.c_str());
+    for (auto const& g : givenBack)
+      place_hold::Release(g.first);   // (given back: the game's own animation may place it again)
   }
   // The game's code, outside the tools' locks
   for (Send const& send : sends)
   {
-    if (!IsLiveSpawner(send.Spawner) || !SendSpawn(send.Spawner))
+    bool live = IsLiveSpawner(send.Spawner);
+    // (2026-11-29, F5, the replay's: its spawn state bits, and its AI pool, just before Spawn, to tell what came of it:
+    // see "What came of the replay's Spawn")
+    SpawnBefore before{};
+    if (send.Owner == util::hooks::StandInOwner_Replay && live)
+      ReadSpawnBefore(send.Spawner, before);
+    // (2026-11-29, round 2 fix-up, the replay's: not sent while its group's AI pool reads full, or can't be read, and
+    // its handler asks the pool (round 3: SpawnPoolAsked, in ReadSpawnBefore): the pool's gate would take one of its AIs
+    // out for it, see "What came of the replay's Spawn"; another spawner may be tried at once, as for one turned down.
+    // KSEC in the streets and the Pose window send as before)
+    int skip = send.Owner == util::hooks::StandInOwner_Replay && live ? SpawnSkipNow(before) : SpawnSkip_No;
+    // (the Pose window's: read again just before it)
+    char poseWhy[600] = "";
+    if (send.Owner == util::hooks::StandInOwner_Pose)
+      skip = PoseSendDecision(live, send.Spawner, send.FenceMask, send.AskFenceMask, poseWhy, sizeof(poseWhy));
+    if (skip != SpawnSkip_No)
     {
-      util::log::Warning("Replay: stand-in #%d: Spawn couldn't be sent to the spawner 0x%I64X (gone, or turned off)", send.Id,
-        send.Spawner);
+      int ended = 0;   // (1 another may be tried, 2 none is made; 0 it went another way meanwhile)
+      {
+        std::lock_guard<std::mutex> lock(g_StandInMutex);
+        for (StandIn& s : g_StandIns)
+          if (s.Id == send.Id && s.State == StandIn_Asked && s.Spawner == send.Spawner)
+          {
+            s.Tried.push_back(s.Spawner);
+            s.Spawner = 0;
+            bool again = skip != SpawnSkip_Quitting && s.Tries < SpawnTries && !s.OnlySpawner;
+            s.State = again ? StandIn_Wanted : StandIn_Failed;
+            if (!again)
+              NoteEnd(s.Id, skip == SpawnSkip_Quitting ? util::hooks::StandInEnd_Quitting : util::hooks::StandInEnd_NotSent);
+            ended = again ? 1 : 2;
+          }
+      }
+      char why[640];
+      bool pose = skip == SpawnSkip_PoseBits || skip == SpawnSkip_PoseWorld || skip == SpawnSkip_Quitting;
+      if (pose)
+        strncpy_s(why, poseWhy, _TRUNCATE);
+      else
+        SkipText(skip, before, why, sizeof(why));
+      util::log::Write("%s #%d: Spawn not sent to the spawner 0x%I64X: %s%s (%sserver update thread %u)", StandInWho(send.Owner),
+        send.Id, send.Spawner, why, ended == 1 ? ": another may be tried" : ended == 2 ? ": none is made" : "",
+        pose ? "read just before it; " : "", GetCurrentThreadId());
+      continue;
+    }
+    // (what its spawner has now, and the AI kind its spawn goes by: for a character made with no AI player)
+    if (live)
+    {
+      int kind = util::hooks::SpawnAiKind(send.Spawner);
+      std::vector<__int64> sentBefore;
+      AddSpawned(send.Spawner, false, sentBefore);
+      AddSpawned(send.Spawner, true, sentBefore);
       std::lock_guard<std::mutex> lock(g_StandInMutex);
+      StandIn* s = StandInOf(send.Id);
+      if (s && s->Spawner == send.Spawner)
+      {
+        s->AiKind = kind;
+        s->SentBefore.swap(sentBefore);
+      }
+    }
+    if (!live || !SendSpawn(send.Spawner))
+    {
+      std::lock_guard<std::mutex> lock(g_StandInMutex);
+      int owner = util::hooks::StandInOwner_Replay;
       for (StandIn& s : g_StandIns)
         if (s.Id == send.Id && s.State == StandIn_Asked)
         {
+          owner = s.Owner;
           s.Tried.push_back(s.Spawner);
           s.Spawner = 0;
-          s.State = s.Tries < SpawnTries ? StandIn_Wanted : StandIn_Failed;
+          bool again = s.Tries < SpawnTries && !s.OnlySpawner;
+          s.State = again ? StandIn_Wanted : StandIn_Failed;
+          if (!again)
+            NoteEnd(s.Id, util::hooks::StandInEnd_NotSent);
         }
+      util::log::Warning("%s #%d: Spawn couldn't be sent to the spawner 0x%I64X (gone, or turned off)", StandInWho(owner), send.Id,
+        send.Spawner);
       continue;
     }
-    util::log::Write("Replay: stand-in #%d: Spawn sent to the spawner 0x%I64X (server update thread %u)", send.Id, send.Spawner,
-      GetCurrentThreadId());
+    if (send.Owner == util::hooks::StandInOwner_Pose)
+      PoseSent(send.Spawner, send.AskFenceMask, send.Name);
+    if (send.Owner == util::hooks::StandInOwner_Replay)
+    {
+      // (2026-11-29: its MaxCount as its CanSpawn read it in this update's notes, worded by its value. The cell's own
+      // value, its + 8, is the data's MaxCount, + 0x144 [read in image: the MaxCount getter 0x1446BEB40 gives its filler
+      // 0x142A46F80 the data's + 0x144 at 0x1446BEB54, and the filler stores it at the cell's + 8 at 0x142A46FA5])
+      char maxCount[160];
+      MaxCountText(send.MaxCount, maxCount, sizeof(maxCount));
+      // (F5: what came of it, read just after it; see "What came of the replay's Spawn")
+      SentRead sent{};
+      SentHowNow(send.Spawner, before, sent);
+      char how[800];
+      SentHowText(sent, how, sizeof(how));
+      if (sent.How == SentHow_Refused)
+      {
+        // Turned down with its pool known to let it through: nothing on its way, another spawner may be tried at once,
+        // as when Spawn can't be sent (held, or maybe held, by the pool: it waits as one not made, see above)
+        int ended = 0;   // (1 another may be tried, 2 none is made; 0 it went another way meanwhile)
+        {
+          std::lock_guard<std::mutex> lock(g_StandInMutex);
+          for (StandIn& s : g_StandIns)
+            if (s.Id == send.Id && s.State == StandIn_Asked && s.Spawner == send.Spawner)
+            {
+              s.Tried.push_back(s.Spawner);
+              s.Spawner = 0;
+              bool again = s.Tries < SpawnTries && !s.OnlySpawner;
+              s.State = again ? StandIn_Wanted : StandIn_Failed;
+              if (!again)
+                NoteEnd(s.Id, util::hooks::StandInEnd_NotSent);
+              ended = again ? 1 : 2;
+            }
+        }
+        util::log::Write("%s #%d: Spawn sent to the spawner 0x%I64X, MaxCount %s: %s%s (server update thread %u)",
+          StandInWho(send.Owner), send.Id, send.Spawner, maxCount, how, ended == 1 ?
+          ": another may be tried" : ended == 2 ? ": none is made" : "", GetCurrentThreadId());
+        continue;
+      }
+      util::log::Write("%s #%d: Spawn sent to the spawner 0x%I64X, MaxCount %s; %s (server update thread %u)",
+        StandInWho(send.Owner), send.Id, send.Spawner, maxCount, how, GetCurrentThreadId());
+    }
+    else
+      util::log::Write("%s #%d: Spawn sent to the spawner 0x%I64X (server update thread %u)", StandInWho(send.Owner), send.Id,
+        send.Spawner, GetCurrentThreadId());
   }
+  int posesOut = 0;
+  for (auto const& removal : removals)
+    posesOut += removal.Owner == util::hooks::StandInOwner_Pose;
+  bool few = posesOut <= 4;   // (more than that: one line for them)
+  posesOut = 0;
   for (auto const& removal : removals)
   {
-    __int64 entity = removal.second;
+    __int64 entity = removal.Entity;
     {
       std::lock_guard<std::mutex> lock(g_KeptMutex);
       g_StandInEntities.erase(std::remove(g_StandInEntities.begin(), g_StandInEntities.end(), entity), g_StandInEntities.end());
@@ -5017,17 +8027,27 @@ void util::hooks::ReplayServerUpdate()
       g_Kept.erase(std::remove_if(g_Kept.begin(), g_Kept.end(), [entity](KeptRequest const& k) { return k.Entity == entity; }),
         g_Kept.end());
     }
+    UnkeepPose(entity);
     float place[3];
     __int64 owner = EntityOwner(entity);
     if (!ServerCharacterPlace(entity, place) || owner < 0x10000)
     {
-      util::log::Write("Replay: stand-in #%d (0x%I64X) was already going or gone", removal.first, entity);
+      util::log::Write("%s #%d (0x%I64X) was already going or gone", StandInWho(removal.Owner), removal.Id, entity);
       continue;
     }
     oDestroyRequest(entity, owner);
-    util::log::Write("Replay: stand-in #%d, the KrugerSec 0x%I64X (server) at %.1f %.1f %.1f, taken out of the level (the game's "
-      "destroy request, server update thread %u)", removal.first, entity, place[0], place[1], place[2], GetCurrentThreadId());
+    if (!few && removal.Owner == util::hooks::StandInOwner_Pose)
+    {
+      ++posesOut;
+      continue;
+    }
+    util::log::Write("%s #%d, the %s 0x%I64X (server) at %.1f %.1f %.1f, taken out of the level (the game's destroy request, "
+      "server update thread %u)", StandInWho(removal.Owner), removal.Id, removal.Owner == util::hooks::StandInOwner_Pose ?
+      "character" : "KrugerSec", entity, place[0], place[1], place[2], GetCurrentThreadId());
   }
+  if (posesOut)
+    util::log::Write("%s: %d characters taken out of the level in one update (the game's destroy request)",
+      StandInWho(util::hooks::StandInOwner_Pose), posesOut);
 }
 
 bool util::hooks::StandInsKnown()
@@ -5035,17 +8055,500 @@ bool util::hooks::StandInsKnown()
   return g_StandInCode && oSpawnerCtor && oDestroyRequest;
 }
 
+// The replay's (and, till it asks as its own, KSEC streets')
 void util::hooks::WatchSpawners(bool on)
 {
+  WatchSpawnersFor(StandInOwner_Replay, on);
+}
+
+// KSEC in the streets: the real templates read for that owner's sake (see the server update's 'real')
+void util::hooks::WantRealTemplates(int owner, bool on)
+{
+  if (owner < 0 || owner > 31)
+    return;
   std::lock_guard<std::mutex> lock(g_StandInMutex);
-  g_WatchSpawners = on && StandInsKnown();
-  if (!on)
+  unsigned bit = 1u << owner;
+  g_RealTemplateOwners = on ? (g_RealTemplateOwners | bit) : (g_RealTemplateOwners & ~bit);
+}
+
+// While any owner watches (2026-11-22: the replay's WatchSpawners(false) no longer clears the notes for the others)
+void util::hooks::WatchSpawnersFor(int owner, bool on)
+{
+  if (owner < 0 || owner > 31)
+    return;
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  unsigned bit = 1u << owner;
+  // (the Pose window starting to watch while others' notes stand: rebuilt at the next update, with its template read)
+  if (on && owner == StandInOwner_Pose && !(g_WatchOwners & bit) && !g_NotesForPose)
+    g_SpawnedNotedAt = 0;
+  g_WatchOwners = on ? (g_WatchOwners | bit) : (g_WatchOwners & ~bit);
+  g_WatchSpawners = g_WatchOwners != 0 && StandInsKnown();
+  if (!g_WatchOwners)
   {
     g_SpawnerNotes.clear();
     g_SpawnedNotes.clear();
     g_SpawnedNotedAt = 0;
+    g_NotesForPose = false;
   }
   UpdateStandInWork();
+}
+
+bool util::hooks::SpawnerNotesForPose()
+{
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  return g_NotesForPose;
+}
+
+// The noted spawners' templates (not Faith's nor the projections'), one entry each, in the notes' order
+int util::hooks::ListSpawnTemplates(SpawnTemplateInfo* out, int most)
+{
+  if (!out || most <= 0 || !StandInsKnown())
+    return 0;
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  int count = 0;
+  int indexOf[MaxTemplates];
+  for (SpawnerNote const& n : g_SpawnerNotes)
+  {
+    // (the template it really makes, when read; else its data's; a fenced one isn't listed: see "The spawner fence")
+    int t = n.Effective >= 0 ? n.Effective : n.Template;
+    if (t < 0 || t >= (int)g_TemplateNames.size() || n.Fence)
+      continue;
+    char const* name = g_TemplateNames[t].Name;
+    if (IsPlaceholderTemplate(name) || ::IsNoStandInTemplate(name) ||
+        (n.Template >= 0 && ::IsNoStandInTemplate(g_TemplateNames[n.Template].Name)))
+      continue;
+    int at = -1;
+    for (int i = 0; i < count && at < 0; ++i)
+      if (indexOf[i] == t)
+        at = i;
+    if (at < 0)
+    {
+      if (count >= most || count >= MaxTemplates)
+        continue;
+      at = count++;
+      indexOf[at] = t;
+      out[at] = SpawnTemplateInfo{};
+      strncpy_s(out[at].Name, name, _TRUNCATE);
+    }
+    ++out[at].Spawners;
+    out[at].On += n.Enabled ? 1 : 0;
+    out[at].WithRoom += n.Enabled && n.Room ? 1 : 0;
+  }
+  return count;
+}
+
+// ListSpawnTemplates' list for the Pose window: those a plain Pose spawn may ask (Unlimited: on with room, MaxCount below 0,
+// the cell's own, no property connection), those on with room it never asks (Limited, Unsure), UnlimitedFull: on, no room;
+// UnlimitedOff: switched off
+int util::hooks::ListPoseSpawnTemplates(PoseTemplateRoom* out, int most)
+{
+  if (!out || most <= 0 || !StandInsKnown())
+    return 0;
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  int count = 0;
+  int indexOf[MaxTemplates];
+  for (SpawnerNote const& n : g_SpawnerNotes)
+  {
+    // (as ListSpawnTemplates: the template it really makes, when read; else its data's; a fenced one isn't listed)
+    int t = n.Effective >= 0 ? n.Effective : n.Template;
+    if (t < 0 || t >= (int)g_TemplateNames.size() || n.Fence)
+      continue;
+    char const* name = g_TemplateNames[t].Name;
+    if (IsPlaceholderTemplate(name) || ::IsNoStandInTemplate(name) ||
+        (n.Template >= 0 && ::IsNoStandInTemplate(g_TemplateNames[n.Template].Name)))
+      continue;
+    int at = -1;
+    for (int i = 0; i < count && at < 0; ++i)
+      if (indexOf[i] == t)
+        at = i;
+    if (at < 0)
+    {
+      if (count >= most || count >= MaxTemplates)
+        continue;
+      at = count++;
+      indexOf[at] = t;
+      out[at] = PoseTemplateRoom{};
+      strncpy_s(out[at].Name, name, _TRUNCATE);
+    }
+    ++out[at].Spawners;
+    out[at].On += n.Enabled ? 1 : 0;
+    out[at].WithRoom += n.Enabled && n.Room ? 1 : 0;
+    out[at].Unlimited += n.Enabled && n.Room && n.Unlimited ? 1 : 0;
+    out[at].Limited += n.Enabled && n.Room && !n.Unlimited && n.MaxCount >= 0 ? 1 : 0;
+    out[at].Unsure += n.Enabled && n.Room && !n.Unlimited && n.MaxCount < 0 ? 1 : 0;
+    out[at].UnlimitedFull += n.Enabled && !n.Room && n.Unlimited ? 1 : 0;
+    out[at].UnlimitedOff += !n.Enabled && n.Unlimited ? 1 : 0;
+  }
+  return count;
+}
+
+// The noted spawners of that very template that are on with room for one more and that no stand-in is asked of now;
+// busy (if given): how many more were left out only for a stand-in asked of them; busyOut (if given, room for most):
+// those spawners. unlimitedOnly: only those with no lifetime limit (the note's Unlimited); those left out counted in
+// limited (a MaxCount of 0 or more) and unsure (a property connection, or not read)
+static int SpawnersOfTemplateFor(char const* templateName, __int64* out, int most, int* busy, __int64* busyOut,
+  bool effective, bool unlimitedOnly, int* limited, int* unsure)
+{
+  if (busy)
+    *busy = 0;
+  if (limited)
+    *limited = 0;
+  if (unsure)
+    *unsure = 0;
+  if (!out || most <= 0 || !util::hooks::StandInsKnown() || IsPlaceholderTemplate(templateName) ||
+      ::IsNoStandInTemplate(templateName))
+    return 0;
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  int count = 0;
+  for (SpawnerNote const& n : g_SpawnerNotes)
+  {
+    // (effective: by the template it really makes, when read; never one whose data is Faith's or a projection's, nor a
+    // fenced one: see "The spawner fence")
+    int t = effective && n.Effective >= 0 ? n.Effective : n.Template;
+    if (!n.Enabled || !n.Room || n.Fence || t < 0 || t >= (int)g_TemplateNames.size() ||
+        IsPlaceholderTemplate(g_TemplateNames[t].Name) || TemplateMatch(templateName, g_TemplateNames[t].Name) < 2 ||
+        (effective && n.Template >= 0 && ::IsNoStandInTemplate(g_TemplateNames[n.Template].Name)))
+      continue;
+    if (unlimitedOnly && !n.Unlimited)
+    {
+      if (n.MaxCount >= 0)
+      {
+        if (limited)
+          ++*limited;
+      }
+      else if (unsure)
+        ++*unsure;
+      continue;
+    }
+    if (count >= most)
+      continue;
+    bool taken = FloodWatched(n.Entity);
+    for (StandIn const& s : g_StandIns)
+      taken = taken || ((s.State == StandIn_Asked || s.State == StandIn_Cancelled) && s.Spawner == n.Entity) ||
+        (s.State == StandIn_Wanted && s.OnlySpawner == n.Entity);
+    if (!taken)
+      out[count++] = n.Entity;
+    else if (busy)
+    {
+      if (busyOut && *busy < most)
+        busyOut[*busy] = n.Entity;
+      ++*busy;
+    }
+  }
+  return count;
+}
+
+int util::hooks::SpawnersOfTemplate(char const* templateName, __int64* out, int most, int* busy, __int64* busyOut,
+  bool effective)
+{
+  return SpawnersOfTemplateFor(templateName, out, most, busy, busyOut, effective, false, nullptr, nullptr);
+}
+
+int util::hooks::PoseSpawnersOfTemplate(char const* templateName, __int64* out, int most, int* busy, __int64* busyOut,
+  int* limited, int* unsure)
+{
+  return SpawnersOfTemplateFor(templateName, out, most, busy, busyOut, true, true, limited, unsure);
+}
+
+// The spawner fence (see "The spawner fence" by hSpawnerCtor; ReplayAssetLog.h declares these): opened (again: empty)
+// under its key; closed to the spawners whose data template is one of templates and whose place (their data's
+// BlueprintTransform, ReadSpawner's BlueprintPlace) is within reach of centre, and to the known ones (the same data
+// template, the place within KnownPlaceSlack on each axis), their data read on the caller's thread, the server's (one
+// whose data can't be read stays fenced, as does one of templates whose place reads exactly 0 0 0 or isn't a number: a
+// choice taken away, no more; unread: how many of those), how many kept, dropped: how many let go; dropped.
+// SpawnerFenceSize: how many it holds now (-1 no such fence)
+namespace
+{
+  const float KnownPlaceSlack = 0.1f;   // m (make_catalog.py checks the catalog's places against the data's
+                                        // BlueprintTransforms: 0.051 m)
+  const int MaxFenceLetGoLogs = 8;      // the world's templates' spawners let go by their place at a close, logged
+}
+
+void util::hooks::OpenSpawnerFence(int key)
+{
+  if (!key)
+    return;
+  std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+  for (SpawnerFence& f : g_SpawnerFences)
+    if (f.Key == key)
+    {
+      f.Open = true;
+      f.Spawners.clear();
+      return;
+    }
+  if (g_SpawnerFences.size() < 8)
+    g_SpawnerFences.push_back({ key, true, {} });
+}
+
+int util::hooks::CloseSpawnerFence(int key, char const* const* templates, int count, float const* centre, float reach,
+  FenceSpawner const* known, int knownCount, int* dropped, int* unread)
+{
+  if (dropped)
+    *dropped = 0;
+  if (unread)
+    *unread = 0;
+  std::vector<__int64> spawners;
+  {
+    std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+    for (SpawnerFence& f : g_SpawnerFences)
+      if (f.Key == key)
+      {
+        f.Open = false;   // (none fenced from now on)
+        spawners = f.Spawners;
+      }
+  }
+  std::vector<__int64> others, notRead;
+  int placeLetGo = 0;
+  for (__int64 spawner : spawners)
+  {
+    SpawnerInfo info{};
+    if (!ReadSpawner(spawner, info))
+    {
+      notRead.push_back(spawner);
+      continue;
+    }
+    bool theirs = false;
+    for (int i = 0; i < count && !theirs; ++i)
+      theirs = templates && templates[i] && TemplateMatch(templates[i], info.Template) == 2;
+    // (its place: its data's BlueprintTransform's; one exactly 0 0 0, as the ControllableTransform's reads, or not a
+    // number isn't taken as read)
+    float const* place = info.BlueprintPlace;
+    bool placed = std::isfinite(place[0]) && std::isfinite(place[1]) && std::isfinite(place[2]) &&
+      !(place[0] == 0.f && place[1] == 0.f && place[2] == 0.f);
+    bool keep = false;
+    for (int i = 0; placed && i < knownCount && !keep; ++i)
+      keep = known && known[i].Template && TemplateMatch(known[i].Template, info.Template) == 2 &&
+        fabsf(place[0] - known[i].Place[0]) <= KnownPlaceSlack && fabsf(place[1] - known[i].Place[1]) <= KnownPlaceSlack &&
+        fabsf(place[2] - known[i].Place[2]) <= KnownPlaceSlack;
+    if (!keep && theirs && placed && centre)
+    {
+      float dx = place[0] - centre[0], dy = place[1] - centre[1], dz = place[2] - centre[2];
+      float d = sqrtf(dx * dx + dy * dy + dz * dz);
+      keep = d <= reach;
+      // (no CT.log has listed the BlueprintTransform places as the tools read them yet: each spawner of the world's
+      // templates let go by its place is logged with it, the first MaxFenceLetGoLogs)
+      if (!keep && ++placeLetGo <= MaxFenceLetGoLogs)
+        util::log::Write("Pose: mission world fence: spawner 0x%I64X (%s) let go at the close: its place (its data's "
+          "BlueprintTransform) %.1f %.1f %.1f is %.0f m from the world's streaming sphere's centre (%.0f m kept) and isn't "
+          "one of its known spawners'", spawner, ShortTemplateName(info.Template), place[0], place[1], place[2], d, reach);
+    }
+    if (!keep && theirs && !placed)
+    {
+      keep = true;
+      notRead.push_back(spawner);
+    }
+    if (!keep)
+      others.push_back(spawner);
+  }
+  std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+  for (SpawnerFence& f : g_SpawnerFences)
+    if (f.Key == key)
+    {
+      size_t before = f.Spawners.size();
+      for (__int64 spawner : others)
+        f.Spawners.erase(std::remove(f.Spawners.begin(), f.Spawners.end(), spawner), f.Spawners.end());
+      if (dropped)
+        *dropped = (int)(before - f.Spawners.size());
+      // (those kept unread that are still in it: one destroyed meanwhile has left it)
+      f.Unread.clear();
+      for (__int64 spawner : notRead)
+        if (std::find(f.Spawners.begin(), f.Spawners.end(), spawner) != f.Spawners.end())
+          f.Unread.push_back(spawner);
+      if (unread)
+        *unread = (int)f.Unread.size();
+      return (int)f.Spawners.size();
+    }
+  return 0;
+}
+
+void util::hooks::DropSpawnerFence(int key)
+{
+  std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+  g_SpawnerFences.erase(std::remove_if(g_SpawnerFences.begin(), g_SpawnerFences.end(), [key](SpawnerFence const& f) {
+    return f.Key == key; }), g_SpawnerFences.end());
+}
+
+// The Pose window's lone-bundle route (2026-11-29; Camera/PoseLone.h declares it): one live spawner fenced under key
+// (the fence made, closed, if it isn't there), and how many live spawners share its data object, itself counted;
+// -1: not a live spawner, or no room for another fence
+static __int64 SpawnerDataOf(__int64 spawner)
+{
+  __try { return *(__int64 const*)(spawner + 0x30); }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+// Under g_SpawnersMutex: the live spawners that share its data object, itself counted; -1 not a live spawner
+static int SharingData(__int64 spawner)
+{
+  if (spawner < 0x10000 || std::find(g_Spawners.begin(), g_Spawners.end(), spawner) == g_Spawners.end())
+    return -1;
+  __int64 data = SpawnerDataOf(spawner);
+  if (data < 0x10000)
+    return -1;
+  int sharing = 0;
+  for (__int64 s : g_Spawners)
+    sharing += SpawnerDataOf(s) == data ? 1 : 0;
+  return sharing;
+}
+
+int util::hooks::SpawnersSharingData(__int64 spawner)
+{
+  std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+  return SharingData(spawner);
+}
+
+int util::hooks::FenceOneSpawner(int key, __int64 spawner)
+{
+  if (!key)
+    return -1;
+  std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+  int sharing = SharingData(spawner);
+  if (sharing < 0)
+    return -1;
+  SpawnerFence* fence = nullptr;
+  for (SpawnerFence& f : g_SpawnerFences)
+    if (f.Key == key)
+      fence = &f;
+  if (!fence)
+  {
+    if (g_SpawnerFences.size() >= 8)
+      return -1;
+    g_SpawnerFences.push_back({ key, false, {} });
+    fence = &g_SpawnerFences.back();
+  }
+  if (std::find(fence->Spawners.begin(), fence->Spawners.end(), spawner) == fence->Spawners.end())
+    fence->Spawners.push_back(spawner);
+  return sharing;
+}
+
+void util::hooks::UnfenceOneSpawner(int key, __int64 spawner)
+{
+  std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+  for (size_t i = 0; i < g_SpawnerFences.size(); ++i)
+  {
+    SpawnerFence& f = g_SpawnerFences[i];
+    if (f.Key != key)
+      continue;
+    f.Spawners.erase(std::remove(f.Spawners.begin(), f.Spawners.end(), spawner), f.Spawners.end());
+    if (f.Spawners.empty() && !f.Open)
+      g_SpawnerFences.erase(g_SpawnerFences.begin() + i);
+    return;
+  }
+}
+
+int util::hooks::SpawnerFenceSize(int key)
+{
+  std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+  for (SpawnerFence const& f : g_SpawnerFences)
+    if (f.Key == key)
+      return (int)f.Spawners.size();
+  return -1;
+}
+
+// Whether the spawner is in that key's fence now, read from the fences themselves (a spawner may be in two)
+bool util::hooks::IsInFence(int key, __int64 spawner)
+{
+  if (!key || !spawner)
+    return false;
+  std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+  for (SpawnerFence const& f : g_SpawnerFences)
+    if (f.Key == key && std::find(f.Spawners.begin(), f.Spawners.end(), spawner) != f.Spawners.end())
+      return true;
+  return false;
+}
+
+bool util::hooks::IsInFenceRead(int key, __int64 spawner)
+{
+  if (!key || !spawner)
+    return false;
+  std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+  for (SpawnerFence const& f : g_SpawnerFences)
+    if (f.Key == key && std::find(f.Spawners.begin(), f.Spawners.end(), spawner) != f.Spawners.end() &&
+        std::find(f.Unread.begin(), f.Unread.end(), spawner) == f.Unread.end())
+      return true;
+  return false;
+}
+
+// The noted spawners in that fence (by the latest notes) whose template (the one each really makes, when read; else its
+// data's) is that very one, on with room for one more, that no stand-in is asked of now; how many written
+int util::hooks::FencedSpawnersOfTemplate(int key, char const* templateName, __int64* out, int most)
+{
+  if (!key || !out || most <= 0 || !StandInsKnown() || IsPlaceholderTemplate(templateName) ||
+      ::IsNoStandInTemplate(templateName))
+    return 0;
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  int count = 0;
+  for (SpawnerNote const& n : g_SpawnerNotes)
+  {
+    if (count >= most)
+      break;
+    int t = n.Effective >= 0 ? n.Effective : n.Template;
+    // (in that fence and in no other, by its FenceMask; a key of no bit of its own told by Fence alone)
+    unsigned char bit = FenceBit(key);
+    bool inKey = n.Fence == key || ((n.FenceMask & bit) && bit != FenceOtherBit);
+    if (!inKey || (n.FenceMask & ~bit) || !n.Enabled || !n.Room || t < 0 || t >= (int)g_TemplateNames.size() ||
+        IsPlaceholderTemplate(g_TemplateNames[t].Name) || TemplateMatch(templateName, g_TemplateNames[t].Name) < 2)
+      continue;
+    bool taken = FloodWatched(n.Entity);
+    for (StandIn const& s : g_StandIns)
+      taken = taken || ((s.State == StandIn_Asked || s.State == StandIn_Cancelled) && s.Spawner == n.Entity) ||
+        (s.State == StandIn_Wanted && s.OnlySpawner == n.Entity);
+    if (!taken)
+      out[count++] = n.Entity;
+  }
+  return count;
+}
+
+// Whether the spawners' limits (MaxCount, how many at once) are read as the tools know them: if not, every spawner
+// that's on counts as having room (SpawnerRoom) and the game's own checks decide
+bool util::hooks::SpawnerLimitsKnown()
+{
+  return g_SpawnerLimitsCode;
+}
+
+// Whether the spawners' spawn state code is as the tools know it (2026-11-29, round 2 fix-up): if not, the replay asks
+// no spawner for a stand-in (see AutoCancelNow)
+bool util::hooks::SpawnRequestKnown()
+{
+  return g_SpawnRequestCode;
+}
+
+// Whether the spawners' AutoSpawn is read the game's way (2026-11-29, round 3): if not, the replay asks no spawner for
+// a stand-in (see AutoCancelNow)
+bool util::hooks::AutoSpawnReadKnown()
+{
+  return g_AutoSpawnReadCode;
+}
+
+// Why a stand-in that's gone ended (StandInEnd_Unknown when it isn't among the last MaxEnds, or still there)
+int util::hooks::StandInEnded(int id)
+{
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  for (int k = 1; k <= MaxEnds; ++k)
+  {
+    StandInEnd const& e = g_Ends[(g_NextEnd - k + MaxEnds) % MaxEnds];
+    if (e.Id == id && id != 0)
+      return e.Why;
+  }
+  return StandInEnd_Unknown;
+}
+
+// A server character the Pose window had made, kept from the auto-despawn checks (lock-free, any thread)
+bool util::hooks::IsPoseStandIn(__int64 serverCharacter)
+{
+  return g_PoseKeptCount.load(std::memory_order_relaxed) > 0 && PoseKept(serverCharacter);
+}
+
+// The Pose window's kept from the auto-despawn checks: whether both checks are hooked; the times they were held back
+// since the last call
+bool util::hooks::PoseKeepHooked()
+{
+  return oAIAutoDespawnPam && oAIAutoDespawnBase;
+}
+
+int util::hooks::TakePoseDespawnsHeld()
+{
+  return g_PoseDespawnsHeld.exchange(0, std::memory_order_relaxed);
 }
 
 // The template of the spawner whose character is nearest the place, within
@@ -5072,18 +8575,97 @@ bool util::hooks::SpawnTemplateNear(float const* place, float radius, char* out,
   return true;
 }
 
-// 2: an enabled spawner of that template has room for one more (in the
-// server's latest notes); 0: none (one of its folder and kind isn't asked any
-// more: its body is another, see ReplayServerUpdate)
-int util::hooks::StandInPossible(char const* templateName)
+// 2: an enabled free-roam spawner of that template has room for one more and
+// the replay may ask it (in the server's latest notes; 2026-11-29: no lifetime
+// limit, nor one whose own spawning a Spawn would change, see
+// ReplayAskRefusal; free roam, never one of a mission's world or approach
+// world, see "The free-roam test"), or one of that template on with room isn't
+// known yet to be in free roam or not (not looked at by the test in the latest
+// notes, its place not told, past the SubWorldDatas looked at): the replay may
+// ask then too, and the server's update waits SpawnWaitMs at most for their
+// places, then asks or says why none is made (2026-11-29: the start of a
+// playback is held for it, and no "isn't shown" line is written that a second
+// later may be false); 0: none (one of its folder and kind isn't asked any
+// more: its body is another, see ReplayServerUpdate), or only ones whose place
+// the test can't tell at all (FreeRoamCanTell). The replay's only. limited,
+// unsure, cancelled, cancelUnknown, inMissions, unread (if given): when 0 comes
+// back, how many of that template on with room were left out: in free roam,
+// for a lifetime limit, for a MaxCount with a property connection (set or not
+// yet) or not read, for what a Spawn would do to their own spawning (cancelled:
+// its auto-spawn cancelled, its AutoSpawn on with no spawn on its way, or a
+// spawn on its way with its AutoSpawn off) and for a spawn state not told; in a
+// mission's world or approach world; whose place the test can't tell (the
+// free-roam test first, as the choice has it). Round 4: a free-roam one with a
+// spawn on its way and its AutoSpawn off that one of the tools' own stand-ins
+// is asked or cancelled of is busy, not left out: 2, the choice waits on it
+int util::hooks::StandInPossible(char const* templateName, int* limited, int* unsure, int* cancelled, int* cancelUnknown,
+  int* inMissions, int* unread)
 {
+  if (limited)
+    *limited = 0;
+  if (unsure)
+    *unsure = 0;
+  if (cancelled)
+    *cancelled = 0;
+  if (cancelUnknown)
+    *cancelUnknown = 0;
+  if (inMissions)
+    *inMissions = 0;
+  if (unread)
+    *unread = 0;
   if (!StandInsKnown() || !templateName || !templateName[0] || IsNoStandInTemplate(templateName))
     return 0;
   std::lock_guard<std::mutex> lock(g_StandInMutex);
+  int leftLimited = 0, leftUnsure = 0, leftCancelled = 0, leftCancelUnknown = 0, leftMissions = 0, leftUnread = 0;
+  int notLooked = 0;
+  bool canTell = FreeRoamCanTell();   // (Init's: its code as read and the missions hooked)
   for (SpawnerNote const& n : g_SpawnerNotes)
-    if (n.Enabled && n.Room && n.Template >= 0 && !IsNoStandInTemplate(g_TemplateNames[n.Template].Name) &&
-        TemplateMatch(templateName, g_TemplateNames[n.Template].Name) == 2)
-      return 2;
+    if (n.Enabled && n.Room && !n.Fence && n.Template >= 0 && !IsNoStandInTemplate(g_TemplateNames[n.Template].Name) &&
+        TemplateMatch(templateName, g_TemplateNames[n.Template].Name) == 2)   // (a fenced one: see "The spawner fence")
+    {
+      if (n.Where != SpawnerIn_FreeRoam)
+      {
+        if (n.Where == SpawnerIn_Mission)
+          ++leftMissions;
+        else if (n.Where == SpawnerIn_NotLooked)
+          ++notLooked;
+        else
+          ++leftUnread;   // (its place not told, or past the SubWorldDatas looked at)
+        continue;
+      }
+      int refusal = ReplayAskRefusal(n);
+      if (refusal == ReplayAsk_Yes)
+        return 2;
+      // (round 4: one on its way that one of the tools' own stand-ins, any owner's, is asked or cancelled of is busy,
+      // as in the replay's choice: it waits on it, so 2, as before round 3; g_StandIns is under g_StandInMutex, held)
+      if (refusal == ReplayAsk_OnWay)
+        for (StandIn const& s : g_StandIns)
+          if ((s.State == StandIn_Asked || s.State == StandIn_Cancelled) && s.Spawner == n.Entity)
+            return 2;
+      if (refusal == ReplayAsk_Limit)
+        ++leftLimited;
+      else if (refusal == ReplayAsk_Cancelled || refusal == ReplayAsk_AutoIdle || refusal == ReplayAsk_OnWay)
+        ++leftCancelled;
+      else if (refusal == ReplayAsk_CancelUnknown)
+        ++leftCancelUnknown;
+      else
+        ++leftUnsure;
+    }
+  if (limited)
+    *limited = leftLimited;
+  if (unsure)
+    *unsure = leftUnsure;
+  if (cancelled)
+    *cancelled = leftCancelled;
+  if (cancelUnknown)
+    *cancelUnknown = leftCancelUnknown;
+  if (inMissions)
+    *inMissions = leftMissions;
+  // (not known yet: asked, the update waits for their places; the test not running at all: they stay not known)
+  if (notLooked || (leftUnread && canTell))
+    return 2;
+  if (unread)
+    *unread = leftUnread;
   return 0;
 }
 
@@ -5099,26 +8681,184 @@ int util::hooks::SpawnTemplatesMatch(char const* a, char const* b)
   return a && b && a[0] && b[0] ? TemplateMatch(a, b) : 0;
 }
 
+// The replay's (and, till it asks as its own, KSEC streets')
 int util::hooks::AskStandIn(char const* templateName)
 {
-  if (!StandInsKnown() || !templateName || !templateName[0] || ::IsNoStandInTemplate(templateName))
+  return AskStandInFor(templateName, StandInOwner_Replay);
+}
+
+// For an owner (2026-11-22); spawner non-zero: only that spawner is asked, once. refused: why 0 came back
+int util::hooks::AskStandInFor(char const* templateName, int owner, __int64 spawner, int* refused)
+{
+  int why = StandInRefused_No, id = 0;
+  if (!StandInsKnown())
+    why = StandInRefused_Unknown;
+  else if (!templateName || !templateName[0] || ::IsNoStandInTemplate(templateName) ||
+           (owner == StandInOwner_Pose && IsPlaceholderTemplate(templateName)))
+    why = StandInRefused_Template;
+  else
+  {
+    std::lock_guard<std::mutex> lock(g_StandInMutex);
+    int live = 0;
+    for (StandIn const& s : g_StandIns)
+      live += s.Owner == StandInOwner_Replay && s.State != StandIn_Failed && s.State != StandIn_Gone;
+    if (owner == StandInOwner_Replay && live >= MaxReplayStandIns)
+      why = StandInRefused_Full;
+    else if (owner == StandInOwner_Replay && g_RemoveStandIns)   // (the replay's stopping: the others' asks go on)
+      why = StandInRefused_Stopping;
+    else
+    {
+      StandIn s{};
+      s.Template = TemplateIndex(templateName);
+      if (s.Template < 0)
+        why = StandInRefused_Names;
+      else
+      {
+        s.Id = g_NextStandIn++;
+        s.Owner = owner;
+        s.OnlySpawner = spawner;
+        // (its spawner's fences now, by the notes the asker chose it from: PoseSendDecision)
+        for (SpawnerNote const& n : g_SpawnerNotes)
+          if (spawner && n.Entity == spawner)
+            s.AskFenceMask |= n.FenceMask;
+        s.State = StandIn_Wanted;
+        s.WantedAt = GetTickCount64();
+        g_StandIns.push_back(s);
+        UpdateStandInWork();
+        id = s.Id;
+      }
+    }
+  }
+  if (refused)
+    *refused = why;
+  return id;
+}
+
+// The Pose window's "take the game's own": the game's own characters of a template in the latest notes (server thread)
+int util::hooks::GameCharactersOfTemplate(char const* templateName, GameCharacter* out, int most, GameSpawner* idle,
+  int mostIdle, int* excluded)
+{
+  if (excluded)
+    *excluded = 0;
+  if (!templateName || !templateName[0] || !out || most <= 0 || !StandInsKnown() || ::IsNoStandInTemplate(templateName))
     return 0;
+  // (the replay's stand-ins and kept people: copied first, the two locks never held together)
+  std::vector<__int64> others;
+  {
+    std::lock_guard<std::mutex> lock(g_KeptMutex);
+    others = g_StandInEntities;
+    for (KeptRequest const& k : g_Kept)
+      others.push_back(k.Entity);
+  }
   std::lock_guard<std::mutex> lock(g_StandInMutex);
-  int live = 0;
-  for (StandIn const& s : g_StandIns)
-    live += s.State != StandIn_Failed && s.State != StandIn_Gone;
-  if (live >= MaxStandIns || g_RemoveStandIns)
+  int n = 0, nIdle = 0, left = 0;
+  for (SpawnerNote const& sn : g_SpawnerNotes)
+  {
+    // (a fenced spawner's characters aren't the game's own to take: see "The spawner fence")
+    int t = sn.Effective >= 0 && sn.Effective < (int)g_TemplateNames.size() ? sn.Effective : sn.Template;
+    if (sn.Fence || sn.Template < 0 || sn.Template >= (int)g_TemplateNames.size() || t < 0 ||
+        ::IsNoStandInTemplate(g_TemplateNames[sn.Template].Name) || ::IsNoStandInTemplate(g_TemplateNames[t].Name) ||
+        TemplateMatch(templateName, g_TemplateNames[t].Name) < 2)
+      continue;
+    bool asked = FloodWatched(sn.Entity);
+    for (StandIn const& s : g_StandIns)
+      asked = asked || ((s.State == StandIn_Asked || s.State == StandIn_Cancelled) && s.Spawner == sn.Entity) ||
+        (s.State == StandIn_Wanted && s.OnlySpawner == sn.Entity);
+    int characters = 0;
+    for (SpawnedNote const& note : g_SpawnedNotes)
+    {
+      if (note.Spawner != sn.Entity)
+        continue;
+      ++characters;
+      bool theirs = asked || PoseKept(note.Entity) ||
+        std::find(others.begin(), others.end(), note.Entity) != others.end();
+      for (StandIn const& s : g_StandIns)
+        theirs = theirs || s.Entity == note.Entity;
+      if (theirs)
+      {
+        ++left;
+        continue;
+      }
+      if (n < most)
+      {
+        GameCharacter& c = out[n++];
+        c.Entity = note.Entity;
+        c.Spawner = sn.Entity;
+        memcpy(c.Place, note.Place, sizeof(c.Place));
+        c.SpawnerOn = sn.Enabled;
+      }
+    }
+    if (!characters && idle && nIdle < mostIdle)
+      idle[nIdle++] = { sn.Entity, sn.Enabled, sn.Room };
+  }
+  if (excluded)
+    *excluded = left;
+  return n;
+}
+
+// That one taken (server thread): checked live now, not anyone's, then a Pose stand-in the tools never take out
+int util::hooks::TakeGameCharacter(char const* templateName, __int64 entity, __int64 spawner, int* refused)
+{
+  auto refuse = [&](int why) {
+    if (refused)
+      *refused = why;
     return 0;
-  StandIn s{};
-  s.Id = g_NextStandIn++;
-  s.Template = TemplateIndex(templateName);
-  if (s.Template < 0)
-    return 0;
-  s.State = StandIn_Wanted;
-  s.WantedAt = GetTickCount64();
-  g_StandIns.push_back(s);
-  UpdateStandInWork();
-  return s.Id;
+  };
+  if (!StandInsKnown())
+    return refuse(StandInRefused_Unknown);
+  if (!templateName || !templateName[0] || ::IsNoStandInTemplate(templateName) || entity < 0x10000)
+    return refuse(StandInRefused_Template);
+  // (the notes are up to a second old: its spawner and its list read now, its place too)
+  float place[3];
+  if (!IsLiveSpawner(spawner) || !ServerCharacterPlace(entity, place))
+    return refuse(StandInRefused_NotThere);
+  {
+    std::vector<__int64> list;
+    AddSpawned(spawner, false, list);
+    if (std::find(list.begin(), list.end(), entity) == list.end())
+      return refuse(StandInRefused_NotThere);
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_KeptMutex);
+    bool theirs = std::find(g_StandInEntities.begin(), g_StandInEntities.end(), entity) != g_StandInEntities.end();
+    for (KeptRequest const& k : g_Kept)
+      theirs = theirs || k.Entity == entity;
+    if (theirs)
+      return refuse(StandInRefused_Owned);
+  }
+  if (PoseKept(entity))
+    return refuse(StandInRefused_Owned);
+  int id = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_StandInMutex);
+    for (StandIn const& s : g_StandIns)
+      if (s.Entity == entity && s.State != StandIn_Failed && s.State != StandIn_Gone)
+        return refuse(StandInRefused_Owned);
+    StandIn s{};
+    s.Template = TemplateIndex(templateName);
+    if (s.Template < 0)
+      return refuse(StandInRefused_Names);
+    if (!KeepPose(entity))
+      return refuse(StandInRefused_Kept);
+    s.Id = g_NextStandIn++;
+    s.Owner = StandInOwner_Pose;
+    s.State = StandIn_Ready;
+    s.Spawner = spawner;
+    s.Entity = entity;
+    memcpy(s.Place, place, sizeof(s.Place));
+    s.AskedAt = s.WantedAt = GetTickCount64();
+    s.Taken = true;
+    g_StandIns.push_back(s);
+    UpdateStandInWork();
+    id = s.Id;
+  }
+  ForgetGivenBack(entity);
+  util::log::Write("Pose: take, stand-in #%d: the game's own %s 0x%I64X (its spawner 0x%I64X) at %.1f %.1f %.1f taken: kept "
+    "from the auto-despawn checks; the tools never take it out (it's given back)", id, templateName, entity, spawner, place[0],
+    place[1], place[2]);
+  if (refused)
+    *refused = StandInRefused_No;
+  return id;
 }
 
 int util::hooks::StandInState(int id, float* place)
@@ -5138,18 +8878,143 @@ int util::hooks::StandInState(int id, float* place)
   return StandInNone;
 }
 
-// The playback stopped: the stand-ins go at the server's next update
+// The made stand-in's server character, 0 if it isn't made (yet) or is gone
+__int64 util::hooks::StandInCharacter(int id)
+{
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  StandIn const* s = StandInOf(id);
+  return s && s->State == StandIn_Ready ? s->Entity : 0;
+}
+
+// That stand-in still the hooks' (PoseSpawn.h): wanted, asked, made, being taken out, or cancelled with its spawn on its
+// way
+bool util::hooks::StandInLeft(int id)
+{
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  StandIn const* s = StandInOf(id);
+  return s && s->State != StandIn_Failed && s->State != StandIn_Gone;
+}
+
+// Why that made stand-in has no AI player (StandInNoAi_..., PoseSpawn.h)
+int util::hooks::StandInNoAi(int id)
+{
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  StandIn const* s = StandInOf(id);
+  return s ? s->NoAi : StandInNoAi_No;
+}
+
+void util::hooks::PoolPicksHeld(unsigned* held)
+{
+  for (int i = 0; i < 3; ++i)
+    held[i] = g_PoolPicksHeld[i].load(std::memory_order_relaxed);
+}
+
+void util::hooks::CharactersNow(CharacterCounts& out)
+{
+  out = {};
+  out.Extras = (int)g_FloodExtrasTaken.load(std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  out.NotedAt = g_SpawnedNotedAt;
+  out.Listed = (int)g_SpawnedNotes.size();
+  for (StandIn const& s : g_StandIns)
+    if (s.State == StandIn_Ready || s.State == StandIn_Removing)
+    {
+      out.NoAi += s.NoAi != 0;
+      out.PoseWithAi += s.Owner == StandInOwner_Pose && !s.NoAi;
+    }
+  for (FloodWatch const& w : g_FloodWatches)
+    out.GameFloods += w.Owner < 0 && w.Denials >= 2;
+}
+
+// A character's index among its spawner's (IndexUsedByUniqueId), as the save reads it (0x14338F582: its [[+ 0x28] + 8]'s
+// id, 0x14314C020, less 0x1FFFF80): 0 to 127, -1 not read or not of that range
+static int CharacterIndex(__int64 character)
+{
+  __try
+  {
+    __int64 object = *(__int64 const*)(*(__int64 const*)(character + 0x28) + 8);
+    unsigned int id = 0;
+    if (*(unsigned int const*)(object + 0x34) & (1u << 27))
+      id = *(unsigned int const*)(object + 0x58);
+    else
+    {
+      __int64 at = *(__int64 const*)(object + 0x58) & ~3ll;
+      if (!at)
+        return -1;
+      id = *(unsigned int const*)(at + 0x10);
+    }
+    int index = (int)(id & 0x1FFFFFF) - 0x1FFFF80;
+    return index >= 0 && index <= 127 ? index : -1;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return -1;
+  }
+}
+
+static bool SpawnCountNow(__int64 spawner, int& count)
+{
+  __try
+  {
+    count = *(int const*)(spawner + SpawnedTotalOffset);
+    return true;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// Whether the index the spawner's next one gets (+ 0xF4 & 0x7F) is one of its live characters' (PoseSpawn.h)
+int util::hooks::SpawnerIndexNow(__int64 spawner, int* next, int* unread)
+{
+  int count = 0, notRead = 0, taken = IndexNow_Free;
+  if (!IsLiveSpawner(spawner) || !SpawnCountNow(spawner, count))
+    return IndexNow_NotRead;
+  std::vector<__int64> characters;
+  AddSpawned(spawner, false, characters);
+  AddSpawned(spawner, true, characters);
+  for (__int64 character : characters)
+  {
+    int index = CharacterIndex(character);
+    float place[3];
+    if (index == (count & 0x7F))
+      taken = IndexNow_Taken;
+    else if (index < 0 && ServerCharacterPlace(character, place))
+      ++notRead;
+  }
+  if (next)
+    *next = count & 0x7F;
+  if (unread)
+    *unread = notRead;
+  return taken == IndexNow_Free && notRead ? IndexNow_Unsure : taken;
+}
+
+// That one stand-in out of the level at the server's next update (the replay's others are left)
+void util::hooks::RemoveStandIn(int id)
+{
+  std::lock_guard<std::mutex> lock(g_StandInMutex);
+  g_RemoveIds.push_back(id);
+  UpdateStandInWork();
+}
+
+// The playback stopped: the replay's stand-ins go at the server's next update (2026-11-22: only the replay's; KSEC
+// streets' and the Pose window's stay)
 void util::hooks::RemoveStandIns()
 {
   std::lock_guard<std::mutex> lock(g_StandInMutex);
-  if (g_StandIns.empty())
+  bool any = false;
+  for (StandIn const& s : g_StandIns)
+    any = any || s.Owner == StandInOwner_Replay;
+  if (!any)
     return;
   g_RemoveStandIns = true;
   UpdateStandInWork();
 }
 
 // The replay let go of its people: the kept requests go back to the game
-// (HandBackKept, from the hook), and nothing new is matched
+// (HandBackKept: from the server's update, or from the hook for another
+// thread's), and nothing new is matched
 void HandBackKeptLater()
 {
   std::lock_guard<std::mutex> lock(g_KeptMutex);
@@ -5157,8 +9022,10 @@ void HandBackKeptLater()
   if (g_Kept.empty())
     return;
   g_HandBackKept = true;
-  util::log::Write("Replay: %d characters kept in the level go back to the game (each the next time the game's thread that "
-    "asked for it asks for a character to be destroyed)", (int)g_Kept.size());
+  util::log::Write("Replay: %d characters kept in the level go back to the game (%s)", (int)g_Kept.size(),
+    g_ServerUpdateThread.load(std::memory_order_relaxed) ? "those the server's thread asked for at its next update, another "
+    "thread's the next time that thread asks for a character to be destroyed" : "each the next time the game's thread that "
+    "asked for it asks for a character to be destroyed");
 }
 
 // Held again before all went back: those still kept stay kept, and go back
@@ -5188,20 +9055,32 @@ void KeepKept()
 // - A sub-level a mission sends a stream event to (the call's return address
 //   is one of the 21), or that 0x143A7A200's mission has, is noted as a
 //   mission's world.
+// - The recording's missions' worlds (2026-11-29, Research_Replay_Spawners
+//   W1: before, a StreamOut to any noted world was kept, from any code, and
+//   those worlds kept their spawners and triggers): the world and approach
+//   world (+ 0xD0, + 0xD8) of a mission seen running (+ 0x11F) while the
+//   replay records (ReplayAssetLog's ServerUpdate, once a second, on the
+//   server's thread: NoteRecordedMissionWorlds), and those of a mission
+//   whose end (0x143A7A200) comes while it records and while it runs (its
+//   update writes + 0x11F after that call, at 0x143A773F9). Forgotten when a
+//   new recording starts or none is kept.
 // - While the replay records, or keeps a recording and the world wasn't
-//   streamed in again after it was stopped, a StreamOut to a mission's world
-//   that has something in (+ 0x58, the handler's own test) is kept instead of
-//   passed on; so are the stream events sent to it after that in the same
-//   server frame (the mission's update re-reads its state at once and may ask
-//   for it in again: StreamIn, or Preload 0xCE6D3F44).
+//   streamed in again after it was stopped, a StreamOut from the mission's
+//   code (the call is one of the 21) to one of the recording's missions'
+//   worlds that has something in (+ 0x58, the handler's own test) is kept
+//   instead of passed on; so are the stream events the mission's code sends
+//   it after that in the same server frame (the mission's update re-reads
+//   its state at once and may ask for it in again: StreamIn, or Preload
+//   0xCE6D3F44). Every other StreamOut goes straight to the game.
 // - They go to the game, in their order, as the game made them (an
 //   EntityEvent, vtable 0x141A4A8B0, 16 bytes: its id at + 8 and + 0xC, all
 //   the handler's copy 0x143144F90 takes) on the server's thread, when a
 //   loading screen shows (a load waits for the sub-levels it unloads, see
 //   LoadScreenWaitMs), the recording is forgotten or a new one starts, the
 //   option is turned off or the menu's button pressed (the server's next
-//   update), or the game sends that world a stream event in a later frame
-//   (it wants it again: the kept ones first, then that one).
+//   update), or the game sends that world a stream event in a later frame,
+//   or one from other code than the mission's in the same frame (it wants
+//   it again: the kept ones first, then that one).
 // - A kept world the game destroys (the level it's in unloading) is forgotten
 //   (ServerSubLevelEntity's deleting destructor, slot 7, 0x14335D790).
 // The mission itself goes on as if its world had gone. The option is REPLAY
@@ -5237,6 +9116,7 @@ namespace
     ULONGLONG KeptAt;
     unsigned __int64 KeptFrame;     // the server frame it was kept in
     std::vector<WorldEvent> Events; // kept, in their order
+    bool Recorded;                  // one of the recording's missions' worlds (see above)
   };
   std::mutex g_WorldsMutex;
   std::vector<MissionWorld> g_Worlds;
@@ -5311,7 +9191,7 @@ namespace
   {
     if (MissionWorld* world = FindWorld(entity))
       return *world;
-    g_Worlds.push_back({ entity, 0, false, 0, 0, {} });
+    g_Worlds.push_back({ entity, 0, false, 0, 0, {}, false });
     return g_Worlds.back();
   }
 
@@ -5363,10 +9243,12 @@ void __fastcall hSubLevelEvent(__int64 entity, __int64 event)
     return;
   }
   bool fromMission = IsMissionWorldCall((__int64)_ReturnAddress());
+  playlog::SubLevelEvent(entity, e.Id, fromMission, (__int64)_ReturnAddress());
   bool plain = vtable == (__int64)g_gameHandle + EntityEventVTableRva;
   ULONGLONG now = GetTickCount64();
   unsigned __int64 frame = g_ServerFrame.load();
-  enum { WorldEvent_Passed, WorldEvent_Kept, WorldEvent_KeptToo, WorldEvent_NotKept } what = WorldEvent_Passed;
+  enum { WorldEvent_Passed, WorldEvent_Kept, WorldEvent_KeptToo, WorldEvent_NotKept, WorldEvent_NotRecorded,
+    WorldEvent_NotMission } what = WorldEvent_Passed;
   std::vector<WorldEvent> letGo;
   ULONGLONG keptFor = 0;
   int kept = 0;
@@ -5375,7 +9257,8 @@ void __fastcall hSubLevelEvent(__int64 entity, __int64 event)
     MissionWorld* world = fromMission ? &NoteWorld(entity) : FindWorld(entity);
     if (world && world->Kept)
     {
-      if (frame == world->KeptFrame && plain && world->Events.size() < MaxWorldEvents)
+      // (the mission's own events in the frame it was kept wait too; another code's lets the kept ones go first)
+      if (frame == world->KeptFrame && plain && fromMission && world->Events.size() < MaxWorldEvents)
       {
         world->Events.push_back(e);
         what = WorldEvent_KeptToo;
@@ -5389,7 +9272,12 @@ void __fastcall hSubLevelEvent(__int64 entity, __int64 event)
     }
     else if (world && e.Id == StreamOutId && KeepsWorldNow(*world) && WorldHasSomethingIn(entity))
     {
-      if (plain && CountKeptWorlds() < (int)MaxKeptWorlds)
+      // (W1: only the mission's code's StreamOut to one of the recording's missions' worlds is kept)
+      if (!world->Recorded)
+        what = WorldEvent_NotRecorded;
+      else if (!fromMission)
+        what = WorldEvent_NotMission;
+      else if (plain && CountKeptWorlds() < (int)MaxKeptWorlds)
       {
         world->Kept = true;
         world->KeptAt = now;
@@ -5415,6 +9303,13 @@ void __fastcall hSubLevelEvent(__int64 entity, __int64 event)
   else if (what == WorldEvent_NotKept)
     util::log::Write("Replay: the mission's world 0x%I64X streams out (its StreamOut from 0x%I64X): %s", entity, from,
       plain ? "already as many kept as the tools keep" : "the event isn't the plain one the tools know");
+  else if (what == WorldEvent_NotRecorded)
+    util::log::Write("Replay: the mission's world 0x%I64X streams out (its StreamOut from 0x%I64X%s): not kept, it isn't a "
+      "world of the recording's missions (those seen running while it records)", entity, from,
+      fromMission ? ", the mission's code" : "");
+  else if (what == WorldEvent_NotMission)
+    util::log::Write("Replay: the recorded mission's world 0x%I64X streams out (its StreamOut from 0x%I64X): not kept, the "
+      "StreamOut isn't the mission's code's", entity, from);
   if (!letGo.empty())
   {
     util::log::Write("Replay: the kept mission world 0x%I64X goes: the game sent it %s (from 0x%I64X) %.0f s after; its %d kept "
@@ -5427,6 +9322,7 @@ void __fastcall hSubLevelEvent(__int64 entity, __int64 event)
 
 __int64 __fastcall hSubLevelDtor(__int64 entity, unsigned int flags)
 {
+  playlog::SubLevelGone(entity);
   bool kept = false;
   size_t events = 0;
   {
@@ -5455,6 +9351,7 @@ namespace
     float Radius, CompletedDelay, AbortedDelay;
     float At;      // + 0x118, the game's time it's sent at
     BYTE WaitFar;  // + 0x120
+    BYTE Running;  // + 0x11F (its update writes it after its call of 0x143A7A200, at 0x143A773F9)
   };
 
   __int64 MissionWorldAt(__int64 mission, int offset)
@@ -5474,6 +9371,7 @@ namespace
       end.AbortedDelay = *(float const*)(data + 0x38);
       end.At = *(float const*)(mission + 0x118);
       end.WaitFar = *(BYTE const*)(mission + 0x120);
+      end.Running = *(BYTE const*)(mission + 0x11F);
       end.World = MissionWorldAt(mission, 0xD0);
       end.OtherWorld = MissionWorldAt(mission, 0xD8);
       return true;
@@ -5491,15 +9389,24 @@ void __fastcall hMissionStreamOut(__int64 mission, bool completed, bool aborted)
   MissionEnd before{};
   bool read = ReadMissionEnd(mission, before);
   int recording = 0;
+  bool recorded = false;
   if (read && !g_shutdown)
   {
     std::lock_guard<std::mutex> lock(g_WorldsMutex);
     for (__int64 world : { before.World, before.OtherWorld })
       if (world)
-        NoteWorld(world);
+      {
+        // (its end while the replay records it running: its worlds are the recording's, see "The recorded mission's
+        // world")
+        MissionWorld& noted = NoteWorld(world);
+        if (g_WorldsRecording == 1 && before.Running)
+          noted.Recorded = true;
+        recorded = recorded || noted.Recorded;
+      }
     recording = g_WorldsRecording;
   }
   oMissionStreamOut(mission, completed, aborted);
+  playlog::Note(playlog::K_MissionOver, mission, completed, aborted);
   MissionEnd after{};
   if (g_shutdown || !read || !ReadMissionEnd(mission, after))
     return;
@@ -5513,8 +9420,10 @@ void __fastcall hMissionStreamOut(__int64 mission, bool completed, bool aborted)
       "aborted)", when[0] ? ", and " : "", after.At, after.CompletedDelay, after.AbortedDelay);
   util::log::Write("Replay: the mission 0x%I64X is over (%s): its world 0x%I64X (the other 0x%I64X) streams out %s; the replay "
     "%s", mission, completed ? "completed" : aborted ? "aborted" : "neither completed nor aborted", after.World, after.OtherWorld,
-    when[0] ? when : "now (the lines before say if it was kept) or not at all", g_HoldWorlds.load() ? (recording ?
-    "keeps it when it does (if it has something in)" : "has no recording: it isn't kept") : "doesn't keep it (the option is off)");
+    when[0] ? when : "now (the lines before say if it was kept) or not at all", !g_HoldWorlds.load() ?
+    "doesn't keep it (the option is off)" : !recording ? "has no recording: it isn't kept" : !before.World &&
+    !before.OtherWorld ? "keeps nothing (its world links read none)" : recorded ?
+    "keeps it when it does (if it has something in)" : "doesn't keep it: the mission wasn't seen running while it recorded");
 }
 
 static bool IsMissionWorldCode(BYTE const* pBase)
@@ -5625,6 +9534,31 @@ bool util::hooks::MissionWorldsKnown()
   return g_WorldsCode;
 }
 
+// The Pose window's mission world (2026-11-23, route W; ReplayAssetLog.h declares it): a ServerSubLevelEntity sent the
+// plain StreamIn or StreamOut event, as 0x143A7A0A0 builds it, through SendWorldEvents (so the keep above never sees
+// it: t_SendingWorldEvents) - the event alone, no mission field written (0x143A7A0A0(entity, 0)'s out-path writes + 0x120,
+// + 0x11E and + 0x118 [read in image, Spawn_All_2026-11-22\decompile_design section 3.1 (a)]). Server thread only;
+// false (nothing sent) when the worlds' code isn't as known, at the tools' shutdown, or when it isn't one
+static bool IsSubLevelEntity(__int64 entity)
+{
+  __try
+  {
+    return entity >= 0x10000 && *(__int64 const*)entity == (__int64)g_gameHandle + SubLevelVTableRva;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+bool util::hooks::SendSubLevelStream(__int64 subEntity, bool in)
+{
+  if (!g_WorldsCode || !oSubLevelEvent || g_shutdown || !IsSubLevelEntity(subEntity))
+    return false;
+  SendWorldEvents(subEntity, { { in ? StreamInId : StreamOutId, 0u } });
+  return true;
+}
+
 void util::hooks::HoldMissionWorlds(bool hold)
 {
   if (g_HoldWorlds.exchange(hold) == hold || !g_WorldsCode)
@@ -5644,6 +9578,12 @@ void util::hooks::MissionWorldsRecording(int state)
     g_WorldsRecording = state;
     if (state == 2)
       g_WorldsStoppedAt = GetTickCount64();
+    else
+    {
+      // (a new recording, or none kept: the last one's missions' worlds aren't the recording's any more)
+      for (MissionWorld& world : g_Worlds)
+        world.Recorded = false;
+    }
   }
   // None kept from a recording that went on (LetMissionWorldsGo: only if any are)
   if (state != 2)
@@ -5664,6 +9604,53 @@ void util::hooks::LetMissionWorldsGo(char const* why)
 int util::hooks::KeptMissionWorlds()
 {
   return g_KeptWorlds.load();
+}
+
+// The recording's missions' worlds (2026-11-29, W1): from ReplayAssetLog's ServerUpdate (the server's thread, once a
+// second while the replay records), a mission running (+ 0x11F): its world and approach world (its + 0xD0 / + 0xD8
+// links' entities, 0 none) are the recording's, kept when its code streams them out. Nothing unless it records
+void util::hooks::NoteRecordedMissionWorlds(__int64 world, __int64 approach, char const* mission)
+{
+  if (!g_WorldsCode || g_shutdown)
+    return;
+  __int64 const entities[2] = { IsSubLevelEntity(world) ? world : 0, IsSubLevelEntity(approach) ? approach : 0 };
+  int noted = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_WorldsMutex);
+    if (g_WorldsRecording != 1)
+      return;
+    for (__int64 entity : entities)
+      if (entity)
+      {
+        MissionWorld& w = NoteWorld(entity);
+        noted += w.Recorded ? 0 : 1;
+        w.Recorded = true;
+      }
+  }
+  if (noted && entities[0] && entities[1])
+    util::log::Write("Replay: '%s' runs while it records: its world 0x%I64X and approach world 0x%I64X are the recording's "
+      "(kept if its code streams them out)", mission ? mission : "?", entities[0], entities[1]);
+  else if (noted)
+    util::log::Write("Replay: '%s' runs while it records: its %s 0x%I64X is the recording's (kept if its code streams it "
+      "out; its %s link reads none, or not a sub-level the tools know)", mission ? mission : "?", entities[0] ? "world" :
+      "approach world", entities[0] ? entities[0] : entities[1], entities[0] ? "approach world" : "world");
+}
+
+// The replay's playback ask (ReplayAssetLog's mission's world, W2; the server's thread): a ServerSubLevelEntity as the
+// stream events see it, kept for the replay (its StreamOut waits) and requested (+ 0x58 not 0: the handler's own test,
+// which drops a StreamIn while it's set unless a Preload waits, and a StreamOut while it isn't [read in image:
+// 0x14335F0EF - 0x14335F0FD, 0x14335F01C]). False (neither read) when the worlds' code isn't as the tools know it or it
+// isn't one
+bool util::hooks::MissionWorldNow(__int64 subEntity, bool& kept, bool& requested)
+{
+  kept = requested = false;
+  if (!g_WorldsCode || g_shutdown || !IsSubLevelEntity(subEntity))
+    return false;
+  requested = WorldHasSomethingIn(subEntity);
+  std::lock_guard<std::mutex> lock(g_WorldsMutex);
+  MissionWorld const* world = FindWorld(subEntity);
+  kept = world && world->Kept;
+  return true;
 }
 
 // Diagnostic (temporary): what takes the replay's people out of the level in
@@ -5960,8 +9947,36 @@ static void NoteCharacterDtor(__int64 entity)
 tCharacterDtor oClientCharacterDtor = nullptr;
 static void DropCullBox(__int64 character);   // see util::hooks::SetCullBox
 
+static std::atomic<bool> g_ClientGoneKept{ false };
+static std::mutex g_ClientGoneMutex;
+static std::vector<__int64> g_ClientGone;     // under g_ClientGoneMutex
+
+void util::hooks::ClientCharactersGone(bool keep, std::vector<__int64>& out)
+{
+  out.clear();
+  if (!keep && !g_ClientGoneKept.load(std::memory_order_relaxed))
+    return;
+  std::lock_guard<std::mutex> lock(g_ClientGoneMutex);
+  g_ClientGoneKept = keep;
+  out.swap(g_ClientGone);
+}
+
 __int64 __fastcall hClientCharacterDtor(__int64 entity, unsigned int flags)
 {
+  if (g_ClientGoneKept.load(std::memory_order_relaxed))
+  {
+    std::lock_guard<std::mutex> lock(g_ClientGoneMutex);
+    try
+    {
+      g_ClientGone.push_back(entity);
+    }
+    catch (std::bad_alloc const&)
+    {
+      // (not noted: a spawn's client copy made at its address isn't found)
+    }
+  }
+  playlog::CharGone(entity, playlog::K_ClientCharGone);
+  place_hold::Forget(entity);   // (a taken one's client copy held in place: let go before its memory goes)
   if (util::DiagnosticsOn() && g_HoldAIDespawn.load(std::memory_order_relaxed))
     NoteCharacterDtor(entity);
   DropCullBox(entity);
@@ -6059,6 +10074,587 @@ static bool TypeInfoNamed(__int64 typeInfo, char const* name)
   }
 }
 
+// The free-roam test (2026-11-29; Research_Replay_Spawners_2026-11-25.md, finding F3, its mission-owned part only):
+// the replay's own stand-ins come from free-roam spawners only. A stand-in's Spawn is the game's normal spawn, so the
+// spawner's outputs go off as for one of its own, and in a mission's world they go to that mission's logic: there its
+// spawners' OnKilled and other outputs are linked, in the free-roam sub-levels only OnSpawned [read in data: each
+// sub-level's own links]. Not fixed: a free-roam spawner's own links still fire on a stand-in's Spawn, as before (the
+// heli land-and-deploy's OnSpawned, the ambush groups', the citizen switch logic's [read in data]). Each spawner the
+// replay could ask (ReplayServerUpdate: on, with room, not fenced, of a template stand-ins are made of) is looked at
+// where it lives:
+// - its containers, as ContainerHolds walks them: [[spawner + 0x28]] (the owner each entity takes from its creation
+//   info, 0x1431702B9), then each one's + 0x18 up (its parent, 0x14315FF45), MaxHoldersWalked at most. A sub-level's
+//   own container has its SubWorldData at + 0x60: the game's sub-level unload tests it there (0x143340038: the class
+//   id at its getType's TypeInfo + 0x28 within SubWorldData's, [0x1427EC358] - [0x1427EC35A], 1847 - 1849; WorldData's
+//   are 1848 - 1849, the level's LevelData's 1849 alone) [read in image]. The characters' chains reach their
+//   sub-level's SubWorldData there (the replay's sub-level hold, and the 'Pose: take' lines' chains in CT.log) [seen
+//   in game]; that a spawner's do too is inferred, not read: a spawner takes its owner as any entity does;
+// - each SubWorldData's Name (+ 0x10, an Asset's) against the bundles of the missions' worlds and approach worlds: each
+//   mission entity's SubLevel and PreMissionSubLevel (replay_assetlog::MissionsNow), a ServerSubLevelEntity's bundle
+//   at [[e + 0x28] + 0x90] as story_reads reads it (the 2026-11-24 playthrough log has each of those links' bundles,
+//   177 a load [seen in game]). Every sub-level's SubWorldData is named as its bundle, case aside [read in data].
+// In a mission's world or approach world (its mission running or not, the world kept or brought in by the replay or
+// not, the Pose window's; an open-world opportunity's, a security hub's and a delivery's too: mission entities to the
+// game): not asked by the replay. Its place not known (none of its containers has a SubWorldData, a fault, its name
+// unreadable, the missions' worlds not read, past MaxSubWorldsSeen SubWorldDatas looked at): not asked either, and a
+// stand-in held up only by such ones waits SpawnWaitMs at most for them. The test can fail both ways: closed (no
+// SubWorldData reached: no stand-in is made; the summary line's "whose place couldn't be told" count says so) and
+// open (a chain that reached only the level's own LevelData would read free roam: the summary line counts those
+// apart, and a recording in a mission whose summary never names a mission's world hasn't proved the test). Each
+// spawner is looked at once a second at most (g_SpawnerWheres, made afresh with each read of the worlds). Reads only,
+// on the server's thread; KSEC in the streets and the Pose window ask as before.
+namespace
+{
+  const int MaxHoldersWalked = 16;                  // containers walked up (ContainerHolds' 16)
+  const int MaxSubWorldsRead = MaxHoldersWalked;    // SubWorldDatas taken from them: every one (a character's chain in
+                                                    // a zone streamer had 4 under the level's LevelData [seen in game:
+                                                    // a 'Pose: take' line])
+  const size_t MaxSubWorldsSeen = 256;              // SubWorldDatas looked at between two reads of the worlds
+  const int MissionsRead = 256;                     // (replay_assetlog notes 256 at most)
+  const ULONGLONG FreeRoamWorldsEveryMs = 1000;
+  const ULONGLONG FreeRoamLogEveryMs = 10000;
+  const __int64 SubWorldTypeInfoRva = 0x27EC330, SubWorldIdFirstRva = 0x27EC358, SubWorldIdLastRva = 0x27EC35A;
+  const __int64 LevelDataTypeInfoRva = 0x280BC30;   // LevelData's TypeInfo [read in image]
+  const int SeenNameUnread = -2;                    // a SubWorldSeen's World: its name couldn't be read
+  bool g_FreeRoamCode = false;                      // (Init: IsSubWorldClassCode)
+  bool g_LevelDataCode = false;                     // (Init: IsLevelDataClass; the summary's LevelData count)
+  bool g_FreeRoamCapLogged = false;                 // (MaxSubWorldsSeen reached: said once)
+}
+
+// The game's own test of a sub-level's container as the tools read it: in the sub-level unload (0x143340000, hooked as
+// SubLevelUnload: only its first 5 bytes are the tools'), 0x14334001E mov rsi, [rdx + 0x10] (the request's container);
+// 0x143340038 mov rcx, [rsi + 0x60]; mov rax, [rcx]; call [rax] (getType); movzx edx, word [rax + 0x28]; movzx ecx, word
+// [SubWorldData's first id]; sub edx, ecx; movzx eax, word [its last]; sub eax, ecx; cmp edx, eax; setbe al; and the
+// TypeInfo at 0x1427EC330 named SubWorldData, its ids at + 0x28 / + 0x2A [read in image]
+static bool IsSubWorldClassCode(BYTE const* pBase)
+{
+  static const BYTE container[] = { 0x48, 0x8B, 0x72, 0x10 };
+  static const BYTE classId[] = { 0x48, 0x8B, 0x4E, 0x60, 0x48, 0x8B, 0x01, 0xFF, 0x10, 0x0F, 0xB7, 0x50, 0x28, 0x0F, 0xB7,
+    0x0D };
+  static const BYTE between[] = { 0x29, 0xCA, 0x0F, 0xB7, 0x05 };
+  static const BYTE compare[] = { 0x29, 0xC8, 0x39, 0xC2, 0x0F, 0x96, 0xD0 };
+  auto ripWord = [pBase](__int64 at, __int64 target) { return at + 7 + *(int const*)(pBase + at + 3) == target; };
+  return !memcmp(pBase + 0x334001E, container, sizeof(container)) && !memcmp(pBase + 0x3340038, classId, sizeof(classId)) &&
+    ripWord(0x3340045, SubWorldIdFirstRva) && !memcmp(pBase + 0x334004C, between, sizeof(between)) &&
+    ripWord(0x334004E, SubWorldIdLastRva) && !memcmp(pBase + 0x3340055, compare, sizeof(compare)) &&
+    SubWorldIdFirstRva == SubWorldTypeInfoRva + 0x28 && SubWorldIdLastRva == SubWorldTypeInfoRva + 0x2A &&
+    TypeInfoNamed((__int64)pBase + SubWorldTypeInfoRva, "SubWorldData");
+}
+
+// The level's own LevelData as the summary line tells it (by its TypeInfo, 0x14280BC30): named so, its class ids 1849 -
+// 1849, SubWorldData's last [read in image]
+static bool IsLevelDataClass(BYTE const* pBase)
+{
+  __int64 at = (__int64)pBase + LevelDataTypeInfoRva;
+  WORD last = *(WORD const*)(pBase + SubWorldIdLastRva);
+  return TypeInfoNamed(at, "LevelData") && *(WORD const*)(at + 0x28) == last && *(WORD const*)(at + 0x2A) == last;
+}
+
+// The SubWorldData (or one of its kind: WorldData, LevelData) of each container that holds an entity, innermost first,
+// up to most, with its TypeInfo; how many: 0 when none of its containers has one, -1 when not even its own container
+// could be read (a fault later, or a stop at a cap with a container left, keeps those found before it, whole false).
+// Reads only
+static int SubWorldsHolding(__int64 entity, __int64* out, __int64* typeInfos, int most, bool* whole = nullptr)
+{
+  if (whole)
+    *whole = false;
+  __int64 base = (__int64)g_gameHandle;
+  int count = 0;
+  bool ended = false;   // the chain walked to its end
+  __try
+  {
+    __int64 handle = entity >= 0x10000 ? *(__int64 const*)(entity + 0x28) : 0;
+    __int64 c = handle >= 0x10000 ? *(__int64 const*)handle : 0;
+    if (c < 0x10000)
+      return -1;
+    unsigned first = *(WORD const*)(base + SubWorldIdFirstRva), last = *(WORD const*)(base + SubWorldIdLastRva);
+    for (int depth = 0; c >= 0x10000 && depth < MaxHoldersWalked && count < most; ++depth)
+    {
+      __int64 data = *(__int64 const*)(c + 0x60);
+      __int64 typeInfo = 0;
+      if (data >= 0x10000)
+        ClassNameOf(data, &typeInfo);
+      // (as the game compares it: unsigned, so an id under the first is out too)
+      if (typeInfo && (unsigned)*(WORD const*)(typeInfo + 0x28) - first <= last - first)
+      {
+        typeInfos[count] = typeInfo;
+        out[count++] = data;
+      }
+      c = *(__int64 const*)(c + 0x18);
+    }
+    ended = c < 0x10000;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return count ? count : -1;
+  }
+  if (whole)
+    *whole = ended;
+  return count;
+}
+
+// A ServerSubLevelEntity's bundle (its data's + 0x90, as story_reads reads it); false: not one, or no whole printable
+// name read (one longer than out isn't taken: it could match a shorter one)
+static bool SubLevelBundleName(__int64 subEntity, char* out, size_t size)
+{
+  out[0] = 0;
+  if (!IsSubLevelEntity(subEntity))
+    return false;
+  __try
+  {
+    __int64 data = *(__int64 const*)(subEntity + 0x28);
+    char const* name = data >= 0x10000 ? *(char const* const*)(data + 0x90) : nullptr;
+    if ((__int64)name < 0x10000)
+      return false;
+    size_t i = 0;
+    for (; i + 1 < size && name[i]; ++i)
+    {
+      if (name[i] < 0x20 || name[i] > 0x7E)
+      {
+        out[0] = 0;
+        return false;
+      }
+      out[i] = name[i];
+    }
+    out[i] = 0;
+    if (name[i])
+      out[0] = 0;
+    return out[0] != 0;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    out[0] = 0;
+    return false;
+  }
+}
+
+// FNV-1a of a name, its letters folded to lower case (the bundles' compare: the hash first, then _stricmp)
+static unsigned FoldedHash(char const* name)
+{
+  unsigned h = 2166136261u;
+  for (; *name; ++name)
+    h = (h ^ (unsigned)tolower((unsigned char)*name)) * 16777619u;
+  return h;
+}
+
+// The missions' worlds and approach worlds into g_FreeRoamWorlds (server thread), read again every
+// FreeRoamWorldsEveryMs, the SubWorldDatas and the spawners looked at since made afresh with them (each is looked at
+// once between two reads): null when read, else why they couldn't be (every spawner the replay could ask then counts
+// as not read: none is asked)
+static char const* ReadFreeRoamWorlds(ULONGLONG now)
+{
+  static ULONGLONG s_ReadAt = 0;
+  static char s_Why[256] = "not read yet";
+  static replay_assetlog::MissionNow s_Missions[MissionsRead];
+  if (s_ReadAt && now - s_ReadAt < FreeRoamWorldsEveryMs)
+    return s_Why[0] ? s_Why : nullptr;
+  s_ReadAt = now ? now : 1;
+  g_FreeRoamWorlds.clear();
+  g_SubWorldsSeen.clear();
+  g_SubWorldsSeenAt.clear();
+  g_SpawnerWheres.clear();
+  s_Why[0] = 0;
+  if (!g_FreeRoamCode)
+    strcpy_s(s_Why, "the game's sub-level class test isn't as the tools know it");
+  else if (!replay_assetlog::MissionsHooked())
+    strcpy_s(s_Why, "the game's missions aren't hooked");
+  else
+  {
+    int n = replay_assetlog::MissionsNow(s_Missions, MissionsRead);
+    if (n <= 0)
+      strcpy_s(s_Why, "no mission entity is known in this level");
+    for (int i = 0; i < n && !s_Why[0]; ++i)
+      for (int k = 0; k < 2 && !s_Why[0]; ++k)
+      {
+        __int64 sub = k ? s_Missions[i].PreSubLevel : s_Missions[i].SubLevel;
+        if (!sub)
+          continue;
+        FreeRoamWorld w{};
+        if (!SubLevelBundleName(sub, w.Bundle, sizeof(w.Bundle)))
+        {
+          _snprintf_s(s_Why, sizeof(s_Why), _TRUNCATE, "the %s of the mission '%s' (0x%I64X) couldn't be read",
+            k ? "approach world" : "world", s_Missions[i].Name, sub);
+          break;
+        }
+        strncpy_s(w.Mission, s_Missions[i].Name, _TRUNCATE);
+        w.Approach = k == 1;
+        w.Hash = FoldedHash(w.Bundle);
+        g_FreeRoamWorlds.push_back(w);
+      }
+  }
+  if (s_Why[0])
+    g_FreeRoamWorlds.clear();
+  return s_Why[0] ? s_Why : nullptr;
+}
+
+// Whether the free-roam test can run at all (StandInPossible's, 2026-11-29): its code as read (Init) and the game's
+// missions hooked; when not, every spawner the replay could ask reads not read and none is asked (ReadFreeRoamWorlds)
+static bool FreeRoamCanTell()
+{
+  return g_FreeRoamCode && replay_assetlog::MissionsHooked();
+}
+
+// Where a spawner lives now, walked (SpawnerWhere's, the missions' worlds read)
+static int SpawnerWhereNow(__int64 spawner, int* world, int* holder)
+{
+  *world = *holder = -1;
+  __int64 subWorlds[MaxSubWorldsRead], typeInfos[MaxSubWorldsRead];
+  bool whole = false;
+  int n = SubWorldsHolding(spawner, subWorlds, typeInfos, MaxSubWorldsRead, &whole);
+  if (n <= 0)
+    return SpawnerIn_NotRead;
+  for (int i = 0; i < n; ++i)
+  {
+    int at = -1;
+    auto found = g_SubWorldsSeenAt.find(subWorlds[i]);
+    if (found != g_SubWorldsSeenAt.end())
+      at = found->second;
+    else
+    {
+      if (g_SubWorldsSeen.size() >= MaxSubWorldsSeen)
+      {
+        if (!g_FreeRoamCapLogged)
+        {
+          g_FreeRoamCapLogged = true;
+          util::log::Warning("Replay: stand-ins: more than %d SubWorldDatas holding spawners were met between two reads of "
+            "the missions' worlds (%.0f s), %d looked at: a spawner past them isn't asked for the replay's stand-ins, its "
+            "place not looked at (said once)", (int)MaxSubWorldsSeen, FreeRoamWorldsEveryMs / 1000.0, (int)MaxSubWorldsSeen);
+        }
+        return SpawnerIn_PastCap;
+      }
+      SubWorldSeen seen{};
+      seen.Data = subWorlds[i];
+      seen.Level = g_LevelDataCode && typeInfos[i] == (__int64)g_gameHandle + LevelDataTypeInfoRva;
+      ReadAssetName(subWorlds[i], seen.Name, sizeof(seen.Name));
+      seen.World = !seen.Name[0] || !strcmp(seen.Name, "?") ? SeenNameUnread : -1;
+      unsigned hash = FoldedHash(seen.Name);
+      for (size_t w = 0; w < g_FreeRoamWorlds.size() && seen.World == -1; ++w)
+        if (g_FreeRoamWorlds[w].Hash == hash && !_stricmp(g_FreeRoamWorlds[w].Bundle, seen.Name))
+          seen.World = (int)w;
+      at = (int)g_SubWorldsSeen.size();
+      g_SubWorldsSeen.push_back(seen);
+      g_SubWorldsSeenAt[seen.Data] = at;
+    }
+    if (i == 0)
+      *holder = at;
+    if (g_SubWorldsSeen[at].World == SeenNameUnread)
+      return SpawnerIn_NotRead;
+    if (g_SubWorldsSeen[at].World >= 0)
+    {
+      *world = g_SubWorldsSeen[at].World;
+      return SpawnerIn_Mission;
+    }
+  }
+  // (a fault or the cap further out: a mission world there isn't seen)
+  return whole ? SpawnerIn_FreeRoam : SpawnerIn_NotRead;
+}
+
+// Where a noted spawner lives (SpawnerIn_..., server thread, with the missions' worlds read): world, its mission
+// world's index in g_FreeRoamWorlds (SpawnerIn_Mission); holder, its innermost SubWorldData's in g_SubWorldsSeen (-1
+// none). Walked once between two reads of the worlds: then what was found, while its [+ 0x28] is the same
+static int SpawnerWhere(__int64 spawner, int* world, int* holder)
+{
+  __int64 owner = EntityOwner(spawner);
+  auto cached = g_SpawnerWheres.find(spawner);
+  if (cached != g_SpawnerWheres.end() && cached->second.Owner == owner)
+  {
+    *world = cached->second.World;
+    *holder = cached->second.Holder;
+    return cached->second.Where;
+  }
+  int where = SpawnerWhereNow(spawner, world, holder);
+  SpawnerWhereSeen& seen = g_SpawnerWheres[spawner];
+  seen.Owner = owner;
+  seen.Where = where;
+  seen.World = *world;
+  seen.Holder = *holder;
+  return where;
+}
+
+// The spawn rules (PoseSpawn.h): no lifetime limit, bits 3 and 4 clear, AutoSpawn off, in free roam, in no story place,
+// so a Spawn comes out net on bits 3 and 4 [read in image]. The refusals' order on what was read
+int util::hooks::SpawnerRulesVerdict(SpawnerRules const& r)
+{
+  if (!r.Live)
+    return Rules_NotLive;
+  if (!r.Unlimited)
+    return r.MaxCount >= 0 ? Rules_Limit : Rules_Unsure;
+  if (r.AutoCancel == AutoCancel_NotRead || r.AutoCancel == AutoCancel_NotLooked || r.Flags < 0 || r.Listed < 0)
+    return Rules_NotRead;
+  if (r.AutoCancel == AutoCancel_On)
+    return Rules_Cancelled;
+  // (AutoCancel_Idle: AutoSpawn on, nothing on its way; AutoCancel_No with bit 3 set: AutoSpawn on, spawning by itself;
+  // AutoCancel_OnWay: AutoSpawn off, a spawn on its way; AutoCancel_No with bit 3 clear: off, none)
+  if (r.AutoCancel == AutoCancel_Idle || (r.AutoCancel == AutoCancel_No && (r.Flags & SpawnRequestedBit)))
+    return Rules_AutoOn;
+  if (r.AutoCancel != AutoCancel_No)
+    return Rules_OnWay;
+  if (r.Where == SpawnerIn_Mission)
+    return Rules_Mission;
+  if (r.Where != SpawnerIn_FreeRoam)
+    return Rules_PlaceUnknown;
+  if (r.Story)
+    return Rules_Story;
+  return Rules_Yes;
+}
+
+// SpawnerRulesNow's guarded reads: its list's size (at most 4096, compared unsigned; -1 not read), + 0xF4, its
+// [+ 0x18] bit 9
+static void ReadRulesFields(__int64 spawner, util::hooks::SpawnerRules& r)
+{
+  __try
+  {
+    unsigned __int64 begin = *(unsigned __int64 const*)(spawner + SpawnedListOffset),
+      end = *(unsigned __int64 const*)(spawner + SpawnedListOffset + 8);
+    if (end >= begin && !((end - begin) & 7) && (end - begin) / 8 <= 4096 && (begin != 0) == (end != 0))
+      r.Listed = (int)((end - begin) / 8);
+    r.SpawnCount = *(int const*)(spawner + SpawnedTotalOffset);
+    r.Bit9 = (*(unsigned const*)(spawner + 0x18) >> 9) & 1;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    r.Listed = -1;
+  }
+}
+
+// SpawnerRulesNow's holders (rule (f)), innermost first: the innermost's name its Holder ("" not read), Story when any of
+// them is one of story[] (case-blind); for one taken as in free roam, its place not known when none was read (n <= 0),
+// the walk faulted or stopped at its cap (whole false) or a holder's name wasn't read
+static void RulesHolders(__int64 const* subs, int n, bool whole, char const* const* story, int storyCount,
+  util::hooks::SpawnerRules& r)
+{
+  if ((n <= 0 || !whole) && r.Where == SpawnerIn_FreeRoam)
+  {
+    r.Where = SpawnerIn_NotRead;
+    strncpy_s(r.WhereWhy, "its holders couldn't be read", _TRUNCATE);
+  }
+  for (int i = 0; i < n; ++i)
+  {
+    char name[160];
+    ReadAssetName(subs[i], name, sizeof(name));
+    if (i == 0 && strcmp(name, "?"))
+      strncpy_s(r.Holder, name, _TRUNCATE);
+    if ((!name[0] || !strcmp(name, "?")) && r.Where == SpawnerIn_FreeRoam)
+    {
+      r.Where = SpawnerIn_NotRead;
+      strncpy_s(r.WhereWhy, "a holder's name couldn't be read", _TRUNCATE);
+    }
+    for (int k = 0; k < storyCount && story && !r.Story; ++k)
+      r.Story = story[k] && !_stricmp(name, story[k]);
+  }
+}
+
+// AutoCancelNow's answer on its bits and AutoSpawn read already
+static int AutoCancelOf(BYTE flags, int autoSpawn, bool fromData)
+{
+  if (!g_SpawnRequestCode)
+    return AutoCancel_NotRead;
+  if (flags & AutoSpawnCancelledBit)
+    return AutoCancel_On;
+  if (autoSpawn < 0 || fromData)
+    return AutoCancel_NotRead;
+  if (flags & SpawnRequestedBit)
+    return autoSpawn ? AutoCancel_No : AutoCancel_OnWay;
+  return autoSpawn ? AutoCancel_Idle : AutoCancel_No;
+}
+
+// What the rules read of a spawner now, and their verdict (server thread, no tools lock held): guarded reads plus one
+// call of the game's AutoSpawn getter chain, as the replay's AutoCancelNow calls it
+int util::hooks::SpawnerRulesNow(__int64 spawner, char const* const* story, int storyCount, SpawnerRules* out)
+{
+  SpawnerRules r{};
+  r.MaxCount = MaxCountNotRead;
+  r.AutoSpawn = -1;
+  r.Flags = -1;
+  r.Where = SpawnerIn_NotLooked;
+  r.World = -1;
+  r.Listed = -1;
+  r.SpawnCount = -1;
+  r.AiKind = -1;
+  r.Bit9 = -1;
+  BYTE flags = 0;
+  r.Live = spawner >= 0x10000 && IsLiveSpawner(spawner) && ReadSpawnFlags(spawner, flags);
+  if (r.Live)
+  {
+    r.Flags = flags;
+    ReadRulesFields(spawner, r);
+    SpawnerRoom(spawner, r.Listed < 0 ? 0 : r.Listed, &r.MaxCount, &r.Unlimited);
+    r.AutoSpawn = ReadAutoSpawn(spawner, r.FromData);
+    r.AutoCancel = AutoCancelOf(flags, r.AutoSpawn, r.FromData);
+    ULONGLONG now = GetTickCount64();
+    int holder = -1;
+    if (char const* why = ReadFreeRoamWorlds(now))
+    {
+      r.Where = SpawnerIn_NotRead;
+      strncpy_s(r.WhereWhy, why, _TRUNCATE);
+    }
+    else
+      r.Where = SpawnerWhere(spawner, &r.World, &holder);
+    if (r.Where == SpawnerIn_Mission && r.World >= 0 && r.World < (int)g_FreeRoamWorlds.size())
+      strncpy_s(r.Mission, g_FreeRoamWorlds[r.World].Mission, _TRUNCATE);
+    __int64 subs[MaxSubWorldsRead], types[MaxSubWorldsRead];
+    bool whole = false;
+    int n = SubWorldsHolding(spawner, subs, types, MaxSubWorldsRead, &whole);
+    RulesHolders(subs, n, whole, story, storyCount, r);
+  }
+  if (out)
+    *out = r;
+  return SpawnerRulesVerdict(r);
+}
+
+// LiveSpawnersMatching's guarded reads of one: its vtable, its data, its data's place and Template; false not read
+static bool ReadSpawnerHit(__int64 spawner, __int64 vtable, util::hooks::SpawnerHit& h)
+{
+  h.Spawner = spawner;
+  __try
+  {
+    if (spawner < 0x10000 || *(__int64 const*)spawner != vtable)
+      return false;
+    h.Data = *(__int64 const*)(spawner + 0x30);
+    if (h.Data < 0x10000)
+      return false;
+    memcpy(h.Place, (void const*)(h.Data + SpawnerDataBlueprintTransform + LinearTransformTrans), sizeof(h.Place));
+    h.Template = *(__int64 const*)(h.Data + 0x198);
+    return true;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// A hit's innermost SubWorldData and that one's name ("" not read)
+static void ReadHitHolder(__int64 spawner, util::hooks::SpawnerHit& h)
+{
+  __int64 subs[MaxSubWorldsRead], types[MaxSubWorldsRead];
+  if (SubWorldsHolding(spawner, subs, types, MaxSubWorldsRead) > 0)
+  {
+    h.Holder = subs[0];
+    ReadAssetName(h.Holder, h.HolderName, sizeof(h.HolderName));
+    if (!strcmp(h.HolderName, "?"))
+      h.HolderName[0] = 0;
+  }
+}
+
+// That very spawner, when it's in the spawners' list now with the spawner vtable, with what LiveSpawnersMatching gives of
+// a hit; false not (gone, not one, or not read). Server thread, reads only (the spawners' lock taken briefly)
+bool util::hooks::LiveSpawnerHit(__int64 spawner, SpawnerHit& out)
+{
+  out = SpawnerHit{};
+  if (spawner < 0x10000 || !IsLiveSpawner(spawner))
+    return false;
+  if (!ReadSpawnerHit(spawner, (__int64)g_gameHandle + SpawnerVTableRva, out))
+    return false;
+  ReadHitHolder(spawner, out);
+  return true;
+}
+
+// The live spawners of that template and place, each with its innermost SubWorldData and name: listed under the
+// spawners' lock, read outside it, guarded; a destructor may run meanwhile, so callers check again what they use
+int util::hooks::LiveSpawnersMatching(char const* templateName, float const* place, float slack, SpawnerHit* out, int most)
+{
+  if (!out || most <= 0)
+    return 0;
+  std::vector<__int64> spawners;
+  {
+    std::lock_guard<std::mutex> lock(g_SpawnersMutex);
+    spawners = g_Spawners;
+  }
+  __int64 vtable = (__int64)g_gameHandle + SpawnerVTableRva;
+  int count = 0;
+  for (__int64 spawner : spawners)
+  {
+    if (count >= most)
+      break;
+    SpawnerHit h{};
+    if (!ReadSpawnerHit(spawner, vtable, h))
+      continue;
+    if (place && !(fabsf(h.Place[0] - place[0]) <= slack && fabsf(h.Place[1] - place[1]) <= slack &&
+        fabsf(h.Place[2] - place[2]) <= slack))
+      continue;
+    if (templateName)
+    {
+      char name[160];
+      if (h.Template < 0x10000)
+        continue;
+      ReadAssetName(h.Template, name, sizeof(name));
+      if (_stricmp(name, templateName))
+        continue;
+    }
+    ReadHitHolder(spawner, h);
+    out[count++] = h;
+  }
+  return count;
+}
+
+// For the log: " (the first, 0x..., in Release's world, Levels/...)", or "" for no world (server thread)
+static void FreeRoamWorldText(int world, __int64 spawner, char* out, size_t size)
+{
+  out[0] = 0;
+  if (world >= 0 && world < (int)g_FreeRoamWorlds.size())
+    _snprintf_s(out, size, _TRUNCATE, " (the first, 0x%I64X, in %s's %s, %s)", spawner, g_FreeRoamWorlds[world].Mission,
+      g_FreeRoamWorlds[world].Approach ? "approach world" : "world", g_FreeRoamWorlds[world].Bundle);
+}
+
+// The free-roam test in CT.log (the replay's, server thread): what it found among the spawners it looked at in this
+// update, when that changes (whether any are in free roam, whether all of those are held by the level's own LevelData,
+// in a mission's world, not read, past the SubWorldDatas looked at; the first world's mission; why the worlds weren't
+// read, by its text), every FreeRoamLogEveryMs at most; a new watch (no call for that long) starts again
+static void LogFreeRoam(char const* why, FreeRoamSummary const& found, ULONGLONG now)
+{
+  static ULONGLONG s_LoggedAt = 0, s_CalledAt = 0;
+  static bool s_Logged = false, s_Roaming = false, s_AllLevel = false, s_InWorlds = false, s_NotRead = false,
+    s_PastCap = false;
+  static char s_Why[256] = "", s_World[96] = "";
+  if (!s_CalledAt || now - s_CalledAt > FreeRoamLogEveryMs)
+    s_Logged = false;
+  s_CalledAt = now;
+  char const* world = found.FirstWorld >= 0 && found.FirstWorld < (int)g_FreeRoamWorlds.size() ?
+    g_FreeRoamWorlds[found.FirstWorld].Mission : "";
+  bool allLevel = found.Roaming > 0 && found.LevelHeld == found.Roaming;
+  bool changed = !s_Logged || strcmp(why ? why : "", s_Why) || (found.Roaming > 0) != s_Roaming || allLevel != s_AllLevel ||
+    (found.InWorlds > 0) != s_InWorlds || (found.NotRead > 0) != s_NotRead || (found.PastCap > 0) != s_PastCap ||
+    _stricmp(world, s_World);
+  if (!changed || (s_Logged && now - s_LoggedAt < FreeRoamLogEveryMs))
+    return;
+  s_Logged = true;
+  s_LoggedAt = now;
+  strcpy_s(s_Why, why ? why : "");
+  s_Roaming = found.Roaming > 0;
+  s_AllLevel = allLevel;
+  s_InWorlds = found.InWorlds > 0;
+  s_NotRead = found.NotRead > 0;
+  s_PastCap = found.PastCap > 0;
+  strncpy_s(s_World, world, _TRUNCATE);
+  if (why)
+  {
+    util::log::Warning("Replay: stand-ins: the missions' worlds can't be read now (%s): none of the game's spawners is asked "
+      "for the replay's stand-ins (a mission's own can't be told from free-roam ones; %d on with room left out, a stand-in "
+      "waiting on them waits %.0f s at most)", why, found.NotRead, SpawnWaitMs / 1000.0);
+    return;
+  }
+  char levels[120], holder[200] = "", inWorld[300] = "", unread[48] = "", cap[96] = "";
+  if (g_LevelDataCode)
+    _snprintf_s(levels, sizeof(levels), _TRUNCATE, "%d held by the level's own LevelData, %d by a sub-level", found.LevelHeld,
+      found.Roaming - found.LevelHeld);
+  else
+    strcpy_s(levels, "the level's own LevelData not told apart");
+  if (found.FirstHolder >= 0 && found.FirstHolder < (int)g_SubWorldsSeen.size())
+    _snprintf_s(holder, sizeof(holder), _TRUNCATE, "; the first in %s", g_SubWorldsSeen[found.FirstHolder].Name);
+  if (found.FirstWorld >= 0 && found.FirstWorld < (int)g_FreeRoamWorlds.size())
+    _snprintf_s(inWorld, sizeof(inWorld), _TRUNCATE, " (the first in %s's %s, %s)", g_FreeRoamWorlds[found.FirstWorld].Mission,
+      g_FreeRoamWorlds[found.FirstWorld].Approach ? "approach world" : "world", g_FreeRoamWorlds[found.FirstWorld].Bundle);
+  if (found.FirstUnread)
+    _snprintf_s(unread, sizeof(unread), _TRUNCATE, " (the first 0x%I64X)", found.FirstUnread);
+  if (found.PastCap)
+    _snprintf_s(cap, sizeof(cap), _TRUNCATE, ", %d past the %d SubWorldDatas looked at", found.PastCap, (int)MaxSubWorldsSeen);
+  util::log::Write("Replay: stand-ins: of the spawners looked at (on with room, not fenced, of a template stand-ins are made "
+    "of), %d are in free roam (%s%s), %d in a mission's world or approach world%s, %d whose place couldn't be told (no "
+    "SubWorldData reached, a fault, a name not read, or the missions' worlds not read)%s%s: only free-roam ones are asked "
+    "(%d mission worlds and approach worlds read)", found.Roaming, levels, holder,
+    found.InWorlds, inWorld, found.NotRead, unread, cap, (int)g_FreeRoamWorlds.size());
+}
+
 // Whether a container is an entity's own or one above that
 static bool ContainerHolds(__int64 container, __int64 entity)
 {
@@ -6077,6 +10673,95 @@ static bool ContainerHolds(__int64 container, __int64 entity)
   {
     return false;
   }
+}
+
+// The names of the containers that hold an entity, inner first (up to 4, "/"-joined; each the text at its + 0x10, as
+// the stuck-load reader reads a container's name). A diagnostic (2026-11-22: which sub-level a taken one is of)
+bool util::hooks::ContainerChainNames(__int64 entity, char* out, size_t size)
+{
+  // Each container's data asset at + 0x60 (a SubWorldData or a prefab blueprint: its Name at + 0x10, as an Asset's), the
+  // per-character container (vtable 0x141B962C8) as "character's"; + 0x10 is a list head, not a name [read in image]
+  const __int64 CharacterContainerVTableRva = 0x1B962C8;
+  if (!out || !size)
+    return false;
+  out[0] = 0;
+  __int64 base = (__int64)g_gameHandle;
+  __int64 handle = 0;
+  __try
+  {
+    handle = entity >= 0x10000 ? *(__int64 const*)(entity + 0x28) : 0;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    handle = 0;
+  }
+  if (handle < 0x10000)
+    return false;
+  __int64 c = 0;
+  __try
+  {
+    c = *(__int64 const*)handle;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    c = 0;
+  }
+  size_t used = 0;
+  for (int depth = 0; c >= 0x10000 && depth < 8 && used + 8 < size; ++depth)
+  {
+    char part[200] = "";
+    __int64 vtable = 0, data = 0, next = 0;
+    __try
+    {
+      vtable = *(__int64 const*)c;
+      data = *(__int64 const*)(c + 0x60);
+      next = *(__int64 const*)(c + 0x18);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      break;
+    }
+    if (vtable == base + CharacterContainerVTableRva)
+      strcpy_s(part, "character's");
+    else
+    {
+      char const* className = data >= 0x10000 ? ClassNameOf(data) : "-";
+      char name[160] = "";
+      __try
+      {
+        char const* text = data >= 0x10000 ? *(char const* const*)(data + 0x10) : nullptr;
+        if ((__int64)text >= 0x10000)
+        {
+          size_t i = 0;
+          for (; i + 1 < sizeof(name); ++i)
+          {
+            char ch = text[i];
+            if (!ch)
+              break;
+            if (ch < 0x20 || ch > 0x7E)
+            {
+              i = 0;
+              break;
+            }
+            name[i] = ch;
+          }
+          name[i] = 0;
+        }
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER)
+      {
+        name[0] = 0;
+      }
+      if (name[0] && className[0] != '?' && className[0] != '-')
+        _snprintf_s(part, sizeof(part), _TRUNCATE, "%s:%s", className, name);
+      else
+        _snprintf_s(part, sizeof(part), _TRUNCATE, "?(vtable 0x%llX)", (unsigned long long)vtable);
+    }
+    _snprintf_s(out + used, size - used, _TRUNCATE, "%s%s", depth ? " | " : "", part);
+    used = strlen(out);
+    c = next;
+  }
+  return out[0] != 0;
 }
 
 // The instances of a class (one of its TypeInfo's lists) that a container
@@ -6454,6 +11139,7 @@ const ULONGLONG LoadScreenForgetMs = 300000;   // a show with no hide after it i
 namespace
 {
   std::atomic<ULONGLONG> g_LoadScreenSince{ 0 };   // when it was shown, 0: not shown
+  std::atomic<ULONGLONG> g_LoadScreenForgot{ 0 };  // a show forgotten past LoadScreenForgetMs: its time, for its hide's line
 
   bool ReadEventId(__int64 event, unsigned int& id)
   {
@@ -6486,8 +11172,12 @@ void __fastcall hLoadScreenEvent(__int64 entity, __int64 event)
     else if (id == LoadScreenHideId)
     {
       ULONGLONG since = g_LoadScreenSince.exchange(0);
+      ULONGLONG forgot = g_LoadScreenForgot.exchange(0);
       if (since)
         util::log::Write("Loading screen: gone after %.1f s", (GetTickCount64() - since) / 1000.0);
+      else if (forgot)
+        util::log::Write("Loading screen: gone after %.1f s (no hide seen in its first %.0f s: taken as gone then)",
+          (GetTickCount64() - forgot) / 1000.0, LoadScreenForgetMs / 1000.0);
     }
   }
   oLoadScreenEvent(entity, event);
@@ -6511,6 +11201,7 @@ bool util::hooks::LoadScreenWaiting()
   if (up >= LoadScreenForgetMs)
   {
     g_LoadScreenSince.store(0);
+    g_LoadScreenForgot.store(since);
     util::log::Write("Loading screen: shown %.0f s ago and no hide seen since: taken as gone", up / 1000.0);
     return false;
   }
@@ -6520,7 +11211,17 @@ bool util::hooks::LoadScreenWaiting()
 bool util::hooks::LoadScreenShown()
 {
   ULONGLONG since = g_LoadScreenSince.load();
-  return since && GetTickCount64() - since < LoadScreenForgetMs;
+  if (since && GetTickCount64() - since >= LoadScreenForgetMs)
+  {
+    // (a show whose hide wasn't seen, forgotten here too, not only by the replay's LoadScreenWaiting: else the next
+    // show's compare-exchange from 0 fails and no loading screen is seen again. Only this show's stamp is cleared: a hide
+    // and a new show meanwhile keep the new one. No log: any thread, the hang watch's too; the check of FINAL 4. Its time
+    // kept for its hide's line, written by the one that cleared it: the review of FINAL 5)
+    if (g_LoadScreenSince.compare_exchange_strong(since, 0))
+      g_LoadScreenForgot.store(since);
+    return false;
+  }
+  return since != 0;
 }
 
 // A loading screen up a while: what the game's level streaming still waits
@@ -6795,6 +11496,7 @@ bool __fastcall hSubLevelUnload(__int64 manager, __int64 request)
 {
   unsigned int id = 0;
   __int64 container = 0;
+  playlog::SubLevelUnload(request, (__int64)_ReturnAddress());
   if (!g_HoldAIDespawn.load(std::memory_order_relaxed) ||
       (__int64)_ReturnAddress() != (__int64)g_gameHandle + SubLevelUnloadReturnRva || !ReadUnloadRequest(request, id, container))
     return oSubLevelUnload(manager, request);
@@ -6915,6 +11617,7 @@ __int64 __fastcall hAlwaysUpdate(__int64 body, unsigned char on)
     __int64 from = (__int64)_ReturnAddress() - (__int64)g_gameHandle;
     bool death = !on && from == DeathSwitchCallRva + 5;
     bool distance = !on && from == DistanceSwitchOffCallRva + 5;
+    if (death) playlog::Note(playlog::K_BodyDead, body);
     std::lock_guard<std::mutex> lock(g_BodySwitchMutex);
     if (death)
       g_DeadBodies.insert(body);
@@ -6946,6 +11649,16 @@ bool util::hooks::IsBodyDead(__int64 body)
 {
   std::lock_guard<std::mutex> lock(g_BodySwitchMutex);
   return g_DeadBodies.count(body) != 0;
+}
+
+// The always-update switch hooked (ForceBodyUpdate can switch a body on at all): made, and not among the hooks that
+// failed (made but not enabled, or left off by a batch's commit, leaves oAlwaysUpdate set)
+bool util::hooks::BodySwitchHooked()
+{
+  if (!oAlwaysUpdate)
+    return false;
+  std::vector<std::string> failed = FailedHooks();
+  return std::find(failed.begin(), failed.end(), std::string("AlwaysUpdate")) == failed.end();
 }
 
 bool util::hooks::ForceBodyUpdate(__int64 body)
@@ -8059,8 +12772,10 @@ namespace
   }
 }
 
-void util::hooks::SetReplayPlaying(bool playing)
+void util::hooks::SetReplayPlaying(bool playing, bool standIns)
 {
+  if (playing)
+    g_ReplayStandIns.store(standIns, std::memory_order_relaxed);
   if (g_ReplayPlaying.exchange(playing) == playing || playing)
   {
     if (playing)
@@ -8069,6 +12784,13 @@ void util::hooks::SetReplayPlaying(bool playing)
       g_LiveVoiceEventsLeftOut = 0;
       g_LivePlayerEventsLeftOut = 0;
       ResetHeard();
+      // (2026-11-29, the replay's free-roam test: with its stand-ins on, the spawners' notes are made again at the
+      // server's next update, now with where each lives, see "The free-roam test"; g_StandInMutex alone)
+      if (standIns)
+      {
+        std::lock_guard<std::mutex> lock(g_StandInMutex);
+        g_SpawnedNotedAt = 0;
+      }
     }
     return;
   }
@@ -8386,6 +13108,7 @@ char __fastcall hVoiceLineQueue(__int64 node, __int64 wave, __int64 language, in
   // The game used that line: there in this generation (see g_SoundGen)
   if (queued)
     NoteSoundDataSeen(wave);
+  playlog::VoiceLine(node, wave, language, slot, queued != 0);
   if (g_ReplaySoundState.load(std::memory_order_relaxed) != ReplaySoundRecording)
     return queued;
   VoiceLine line{};
@@ -8433,6 +13156,7 @@ char __fastcall hVoiceLineQueue(__int64 node, __int64 wave, __int64 language, in
 void __fastcall hVoiceLineStart(__int64 node, int slot)
 {
   oVoiceLineStart(node, slot);
+  playlog::VoiceStart(node, slot);
   if (g_ReplaySoundState.load(std::memory_order_relaxed) != ReplaySoundRecording)
     return;
   LockReplaySounds();
@@ -8444,6 +13168,7 @@ void __fastcall hVoiceLineStart(__int64 node, int slot)
 void __fastcall hVoiceLineClear(__int64 node, int slot)
 {
   oVoiceLineClear(node, slot);
+  playlog::Note(playlog::K_VoiceEnd, node, slot);
   if (g_ReplaySoundState.load(std::memory_order_relaxed) != ReplaySoundRecording)
     return;
   LockReplaySounds();
@@ -10093,9 +14818,274 @@ namespace
   }
 }
 
+// Reflection volumes that show the wrong thing (2026-11-22, Research_Cubemaps
+// sections 6b and 6c). Regatta Bay's terrace box (71 x 13 x 14 m, read live)
+// is captured by the level from 5.2 m above a centre inside the curved glass
+// building, so the terrace's glass and floor showed the building's dark
+// inside, with a hard edge where the flat box crosses the curved glass.
+// Captured from the terrace instead (FFC819B60CDB) it still looked wrong (the
+// user's screenshot, 18:02, "can we hide it?"), so the tools hide it: the
+// glass there then shows the district's distant reflection (its Distant
+// volume), as the glass outside the box does. What that takes, read offline:
+// - A volume is drawn only while its flags (+ 0xC0) have 2, "captured" (the
+//   lighting's gather, 0x143625295; the only other reader, 0x1436EFD51, lists
+//   the captured ones' capture points).
+// - It's captured only while it has 4, "waiting", and is among the 32 the
+//   scheduler ranks first (its pick, 0x143707FD3). 4 is set by a slot's
+//   release (0x1436FF3A6), the level's update of a changed volume
+//   (0x1437074F7), the mark of them all (0x1436FC9E0: the sun and sky tests,
+//   the tools' recaptures), the one-volume mark (0x1436FF0B7) and 0x1436EFC34
+//   (its caller not read); a capture's end (0x143708E37) sets 2 and clears 4.
+// So in the score (the scheduler calls it for every active volume each frame,
+// on the dispatch, before it picks) a hidden volume loses both flags and gets
+// the lowest urgency and priority: it's never picked or drawn, and it's the
+// first holder whose slot the game takes back when it needs one (0x1436E4620
+// releases the lowest-ranked holder; the release marks it waiting, cleared
+// again by the next frame's score). A capture already running when it's
+// hidden ends as the game's do, setting 2 until the next frame's score.
+// Switched off, a hidden volume is marked waiting once, so the game captures
+// and shows it again.
+namespace
+{
+  struct HiddenReflection
+  {
+    float Position[3];    // the volume's centre (+ 0x30)
+    float Half[3];        // its half sizes (+ 0x40)
+    char const* Where;
+  };
+  const HiddenReflection HiddenReflections[] = {
+    { { 794.838f, 42.864f, -303.491f }, { 35.460f, 6.604f, 7.033f }, "Regatta Bay, the terrace by the curved glass building" },
+  };
+  const int HiddenReflectionCount = sizeof(HiddenReflections) / sizeof(HiddenReflections[0]);
+  const int VolumeType = 0x94;
+  const int VolumeFlags = 0xC0;
+  const unsigned int VolumeCaptured = 2;
+  const unsigned int VolumeWaiting = 4;
+  const int ScoreUrgency = 0x04;           // float, the order the 32 are captured in
+  const float HiddenScore = -1.0e6f;       // below any the game gives (0 .. 10000)
+  const float HiddenMatch = 0.01f;         // metres
+
+  std::atomic<bool> g_CaptureFixesOn{ true };
+  // The dispatch's own (the score's caller), one for each
+  struct HiddenState
+  {
+    BYTE const* Volume;   // the volume last hidden (a new one after a level load: logged again)
+    int Hidden;           // 1 hidden, 0 shown again, -1 neither yet
+  };
+  HiddenState g_HiddenState[HiddenReflectionCount] = {};
+  bool g_HiddenStateReady = false;
+
+  bool Near3(float const* a, float const* b, float tolerance)
+  {
+    return fabsf(a[0] - b[0]) <= tolerance && fabsf(a[1] - b[1]) <= tolerance && fabsf(a[2] - b[2]) <= tolerance;
+  }
+
+  // Before the game's score: a volume of the table loses its flags while the
+  // tick is on (see above). Returns true if it's hidden now.
+  bool HideReflectionFlags(BYTE* pVolume)
+  {
+    if (!g_HiddenStateReady)
+    {
+      for (int i = 0; i < HiddenReflectionCount; ++i)
+        g_HiddenState[i] = { nullptr, -1 };
+      g_HiddenStateReady = true;
+    }
+    float const* pPosition = (float const*)(pVolume + VolumePosition);
+    for (int i = 0; i < HiddenReflectionCount; ++i)
+    {
+      HiddenReflection const& hidden = HiddenReflections[i];
+      if (!Near3(pPosition, hidden.Position, HiddenMatch) ||
+          !Near3((float const*)(pVolume + VolumeExtents), hidden.Half, HiddenMatch) ||
+          *(int const*)(pVolume + VolumeShape) != 1 || *(int const*)(pVolume + VolumeType) != 0)
+        continue;
+      HiddenState& state = g_HiddenState[i];
+      volatile unsigned int* pFlags = (volatile unsigned int*)(pVolume + VolumeFlags);
+      if (g_CaptureFixesOn.load(std::memory_order_relaxed))
+      {
+        *pFlags &= ~(VolumeCaptured | VolumeWaiting);
+        if (state.Hidden != 1 || state.Volume != pVolume)
+          util::log::Write("Reflections: %s hidden (its reflection showed the building's inside); the glass there shows the "
+            "district's distant reflection", hidden.Where);
+        state.Hidden = 1;
+        state.Volume = pVolume;
+        return true;
+      }
+      if (state.Hidden == 1)
+      {
+        *pFlags |= VolumeWaiting;
+        util::log::Write("Reflections: %s shown again (captured again by the game)", hidden.Where);
+        state.Hidden = 0;
+      }
+      return false;
+    }
+    return false;
+  }
+}
+
+// Reflection cubemaps: 64 instead of 32 (2026-11-22, Research_Cubemaps
+// section 8.1; the user: "ok let's raise it to 64"). What the 32 are, read
+// offline:
+// - A level's world renderer makes its capture manager (0x14371D9DD; the
+//   world renderer is made in the level's load, 0x1431CF40D, a second review
+//   2026-11-22; the first had read it as one a session). Its cube array is made by
+//   0x1436E6260 (manager, resolution, ?, compute filtering) from the settings
+//   apply 0x14370936F: once right after (the manager's stored settings start
+//   at 0), and again only when the resolution, DynamicEnvmapEnable or the
+//   compute filtering differ from its stored ones (+ 0x96E0 ..), when the
+//   frame's build re-applies the settings (0x14372E47E -> 0x14375BD60, after a
+//   settings change or with the world renderer's + 0x208 set, as the device
+//   callback 0x143756920 sets it): `mov [rsp + 0x7C], 0x20` cubes
+//   (0x1436E6761; a cube array when the device info's + 0x55 is set), and on
+//   the compute filtering path a UAV per mip over 0xC0 slices (0x1436E6821,
+//   0x1436E6829). The pixel-shader path makes RTVs instead, into a table of
+//   32 x 6 x 10 inside the manager (+ 0x160), read by the filtering at
+//   0x1436ED007 with no bound: it can't take more than 32.
+// - The slots handed out come from a stack of u16 (+ 0 its bottom, + 8 its
+//   top, + 0x10 its end; made at + 0x20 with 31 .. 0, 0x1436DF4AF; popped at
+//   0x1436E46C0, pushed at 0x1436FF2F9, neither checks the end), and each
+//   capture's frame is written to [+ 0x9630][slot] (0x1436EA035, read
+//   nowhere; + 0x9638 / + 0x9640 its end and room, made at + 0x9650 for 32).
+//   The manager's destructor (0x1436E1BB0) frees neither, only GPU objects.
+// - The filtering (0x1436ECF40, from the advance 0x1436E9FB9 and the Dynamic
+//   volume's 0x1436ECF18) writes the volume's slot's 6 faces (compute: the
+//   slice slot * 6; pixel: RTVs from the table).
+// So with the tick on, the array is made with 64 cubes and each mip's UAV
+// with 384 slices (two caves on those instructions choose by the manager
+// being made, see CubeCountRva), only on the compute path, with cube arrays
+// and at 256 x 256 or less (64 cubes of RGBA16F with 7 mips: 256 MB; at 512
+// they'd be 1 GB, at the edge of what a resource may be); if the array isn't
+// made, it's made again with the game's 32. Right after, on the same thread,
+// the manager's slot stack and frames are moved to buffers of 64 that also
+// hold 32 .. 63. Slots are popped only in the scheduler (0x143707EB7,
+// 0x143708024) and pushed there and when a volume goes (0x1436FFC1C, from the
+// build's captures update); the stack has no lock, so the game itself keeps
+// the build (where the array is remade) and the dispatch (the scheduler)
+// apart. A manager handing out 64 whose array is made again without 64 (the
+// tick off, or the game's own remake at a bigger resolution or on its pixel
+// path) gets its slots back under 32 first (Cubes64Unswap, as the game's own
+// removal and release do). The world renderer belongs to the level (made in
+// its load, 2026-11-22 second review), and its array is made in its
+// constructor, most likely before the tools' config is read: so
+// ReflectionCubes64Poke asks for the game's own rebuild (as after a device
+// reset): the next build with views has the world renderer's + 0x208 set from
+// its start (hMainViewsBuild) and the captures' settings apply sees the
+// manager's stored resolution 0 just for that call (hCaptureSettingsApply),
+// so it makes the array again (0x1436FF460, then the hooked 0x1436E6260;
+// every volume captured again, 0x1436FF0D0). The filtering's guard skips a
+// slot its manager's array doesn't hold, and any slot past 31 on the pixel
+// path. The top-32 ranking (0x143707F46) is left alone: the 32 ranked
+// highest are captured, and up to 64 keep their cubemaps until a slot is
+// needed.
+namespace
+{
+  const int GameCubes = 32;
+  const int MoreCubes = 64;
+  const int SlotStackBottom = 0x00, SlotStackTop = 0x08, SlotStackEnd = 0x10, SlotStackInline = 0x20;
+  const int SlotFramesBegin = 0x9630, SlotFramesEnd = 0x9638, SlotFramesRoom = 0x9640, SlotFramesInline = 0x9650;
+  const int ManagerComputeFiltering = 0x96EB;
+  const int VolumeSlot = 0x90;
+
+  // A manager seen making its array. Its 64-slot lists are its own (made when
+  // its slots are handed out, never freed or given to another: a few hundred
+  // bytes a level), so an entry taken over by another manager leaves the old
+  // one's lists where they are.
+  struct Cubes64Manager
+  {
+    __int64 Manager;
+    std::atomic<int> ArrayCubes;   // what its array was last made with (0: not seen)
+    WORD* Stack;
+    DWORD* Frames;
+  };
+  const int Cubes64ManagerCount = 8;
+  Cubes64Manager g_Cubes64[Cubes64ManagerCount];
+  int g_Cubes64Next = 0;                         // the entry taken next for a manager not seen (round robin)
+  SRWLOCK g_Cubes64Lock = SRWLOCK_INIT;
+  std::atomic<bool> g_Cubes64Wanted{ false };   // (off until the config is read: see the comment above)
+  std::atomic<int> g_Cubes64Now{ 0 };           // what the last array made has (0: none made since the tools started)
+  std::atomic<int> g_Cubes64Why{ 0 };           // why it's 32: Cubes64_*
+  bool g_Cubes64Hooked = false;                  // the array's making and the filtering's guard both hooked
+  enum { Cubes64_Off = 1, Cubes64_PixelFiltering = 2, Cubes64_NoCubeArrays = 3, Cubes64_CodeUnwritable = 4, Cubes64_TooBig = 5,
+    Cubes64_NotMade = 6 };
+  const unsigned int Cubes64MostResolution = 256;
+
+  Cubes64Manager* Cubes64Find(__int64 manager)
+  {
+    for (Cubes64Manager& entry : g_Cubes64)
+      if (entry.Manager == manager)
+        return &entry;
+    return nullptr;
+  }
+
+  // Right after its array is made with 64 (the build's thread, see above):
+  // the manager's slots 32 .. 63 handed out with the game's 0 .. 31
+  void Cubes64Swap(__int64 manager)
+  {
+    if (!manager)
+      return;
+    AcquireSRWLockExclusive(&g_Cubes64Lock);
+    Cubes64Manager* pEntry = Cubes64Find(manager);
+    char const* problem = nullptr;
+    int free = 0;
+    if (pEntry && !pEntry->Stack)
+    {
+      pEntry->Stack = (WORD*)calloc(MoreCubes, sizeof(WORD));
+      pEntry->Frames = (DWORD*)calloc(MoreCubes, sizeof(DWORD));
+    }
+    __try
+    {
+      WORD* pBottom = *(WORD**)(manager + SlotStackBottom);
+      WORD* pTop = *(WORD**)(manager + SlotStackTop);
+      DWORD* pFrames = *(DWORD**)(manager + SlotFramesBegin);
+      DWORD* pFramesEnd = *(DWORD**)(manager + SlotFramesEnd);
+      if (!pEntry || pEntry->ArrayCubes.load() != MoreCubes)
+        problem = "its array isn't 64";
+      else if (!pEntry->Stack || !pEntry->Frames)
+        problem = "no memory for its slot lists";
+      else if (pBottom == pEntry->Stack)
+        problem = nullptr;   // (already)
+      else if (pBottom != (WORD*)(manager + SlotStackInline) || pTop < pBottom || pTop - pBottom > GameCubes ||
+          pFrames != (DWORD*)(manager + SlotFramesInline) || pFramesEnd < pFrames || pFramesEnd - pFrames > GameCubes)
+        problem = "its slot lists aren't laid out as the game makes them";
+      else
+      {
+        // 63 .. 32 at the bottom, the game's free ones on top (popped first)
+        free = (int)(pTop - pBottom);
+        for (int i = 0; i < MoreCubes - GameCubes; ++i)
+          pEntry->Stack[i] = (WORD)(MoreCubes - 1 - i);
+        for (int i = 0; i < free; ++i)
+          pEntry->Stack[MoreCubes - GameCubes + i] = pBottom[i];
+        for (int i = 0; i < MoreCubes; ++i)
+          pEntry->Frames[i] = i < (int)(pFramesEnd - pFrames) ? pFrames[i] : 0;
+        *(DWORD**)(manager + SlotFramesBegin) = pEntry->Frames;
+        *(DWORD**)(manager + SlotFramesEnd) = pEntry->Frames + MoreCubes;
+        *(DWORD**)(manager + SlotFramesRoom) = pEntry->Frames + MoreCubes;
+        *(WORD**)(manager + SlotStackBottom) = pEntry->Stack;
+        *(WORD**)(manager + SlotStackTop) = pEntry->Stack + (MoreCubes - GameCubes) + free;
+        *(WORD**)(manager + SlotStackEnd) = pEntry->Stack + MoreCubes;
+        free += MoreCubes - GameCubes;
+      }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      problem = "its slot lists couldn't be read";
+    }
+    ReleaseSRWLockExclusive(&g_Cubes64Lock);
+    if (problem)
+      util::log::Warning("Reflections: the 32 more cubemaps aren't handed out: %s", problem);
+    else if (free)
+      util::log::Write("Reflections: 64 cubemaps in use (%d of their slots free)", free);
+  }
+}
+
 __int64 __fastcall hReflectionScore(__int64 pScheduler, BYTE* pScore, float const* pCamera, float const* pViewDirection,
   float viewSize, unsigned short volume, BYTE const* pVolume, float base, float waitingBonus, unsigned int frame)
 {
+  bool hidden = false;
+  __try
+  {
+    hidden = HideReflectionFlags((BYTE*)pVolume);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) {}
   __int64 result = oReflectionScore(pScheduler, pScore, pCamera, pViewDirection, viewSize, volume, pVolume, base,
     waitingBonus, frame);
   if (g_NearReflections.load(std::memory_order_relaxed))
@@ -10106,7 +15096,26 @@ __int64 __fastcall hReflectionScore(__int64 pScheduler, BYTE* pScore, float cons
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
   }
+  if (hidden)
+  {
+    __try
+    {
+      *(float*)(pScore + ScoreUrgency) = HiddenScore;
+      *(float*)(pScore + ScorePriority) = HiddenScore;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+  }
   return result;
+}
+
+void util::hooks::SetReflectionCaptureFixes(bool on)
+{
+  g_CaptureFixesOn = on;
+}
+
+bool util::hooks::GetReflectionCaptureFixes()
+{
+  return g_CaptureFixesOn;
 }
 
 // The score as it was read: its start, where it reads the shape, where it
@@ -10632,14 +15641,112 @@ namespace
   }
 }
 
+// The character sets (2026-11-22, GAME > Pose's "take the game's own"; the story places 2026-11-23): each is a
+// sub-level streamed by one camera area trigger (pf_cameraareatrigger, OnEnter -> StreamIn, OnLeave -> StreamOut),
+// told by its prefab reference's Flags [read in data]. Rows 0-15: the 16 *_OM_Characters sets (layer62), enabled only
+// by "not installing", nothing else wired to them. Row 16: Dt_OM_Characters_Trainstation (layer62 #50), enabled by 3
+// mission statuses. Row 17: LairCharacters (layer56 #54), on at TrainstationStates_TrainstationRaidVersion 0. Rows
+// 18-37: layer56's story places, Beatrix, Birdman, Plastic, Rebecca, then Nomad's 5 and Icarus's 11 (one trigger for
+// each range of his story state; the formulas are the catalog's, Camera/PoseSpawnCatalog.h, not read here) [read in
+// data, the readers' l56 dumps 2026-11-23]. One order everywhere: the catalog's Sets[] is the same 38 rows.
+// Mode: Set_Hold, its trigger may be held in (37 of the 38; whether a take may hold a story place now, with the
+// story's guards, is the Pose window's call, Camera/PoseSpawn.cpp); Set_Enable, the tools may also switch its trigger
+// on when the story has it off (EnableCharacterSet, below), only the 4 the design keeps (its C4): LairCharacters,
+// Rebecca #13, Nomad #87 and Icarus #1, one a place (Nomad's 5 and Icarus's 11 each stream the same place in; more
+// Enable rows only add ways to go wrong: Icarus #58's OnLeave writes his state at 8 [read in data]). 0, neither: row
+// 30, Icarus #10, is never held, as its trigger's OnLeave also sends an event into Back in the Game's world, which
+// goes on to a story write there while that world is in [read in data: design_notoffered.md of
+// Flicker_NotOffered_2026-11-23], and a hold could send that OnLeave at its let-go (unless the game's own test has
+// the trigger in then) or, while held in, at the Disable the trigger gets when his state leaves 5-6 (its prefab's
+// FireOnLeaveWhenDisable is 1 [read in data, the same]); what the Pose window does for his place at 5-6 is its call
+// (Camera/PoseSpawn.cpp). Trainstation has no formula the tools re-read, so it isn't switched on (C3).
+// Wanted (a bit each): the volume test answers "in" for that trigger while the game's own test says out, so its
+// update keeps its record in (0x143230DD0 tests while there is no record, then every update once its timer passes;
+// "in" sends OnEnter) [read in image]. Holding sends nothing to the trigger: a disabled one isn't updated at all, so a
+// story-off place is only held in once its trigger is switched on.
+namespace
+{
+  struct CharacterSetInfo
+  {
+    unsigned Flags;   // its prefab reference's
+    char const* Name;
+    int Mode;         // util::hooks::Set_Hold, Set_Enable
+  };
+  const int SetModeHold = util::hooks::Set_Hold, SetModeHoldEnable = util::hooks::Set_Hold | util::hooks::Set_Enable;
+  const CharacterSetInfo CharacterSets[] = {
+    // (0-15) the open-world sets
+    { 1889497971u, "Anc_OM_Characters_Area01", SetModeHold },
+    { 1885546653u, "Anc_OM_Characters_Area01Transition", SetModeHold },
+    { 1906753191u, "Anc_OM_Characters_Area02", SetModeHold }, { 1896857975u, "Anc_OM_Characters_Area03", SetModeHold },
+    { 1883221567u, "Ct_OM_Characters_Area04", SetModeHold }, { 1894915654u, "Ct_OM_Characters_Dreams", SetModeHold },
+    { 1884281234u, "Ct_OM_Characters_Underground", SetModeHold },
+    { 1910792875u, "Dt_OM_Characters_Area01", SetModeHold }, { 1908637562u, "Dt_OM_Characters_Area02", SetModeHold },
+    { 1888384940u, "Dt_OM_Characters_Area03", SetModeHold }, { 1882384459u, "Dt_OM_Characters_Area05", SetModeHold },
+    { 1888532368u, "Dt_OM_Characters_Area06", SetModeHold }, { 1907259120u, "Dt_OM_Characters_Area07", SetModeHold },
+    { 1897073337u, "Vw_OM_Characters_Area02", SetModeHold }, { 1887674111u, "Vw_OM_Characters_Area03", SetModeHold },
+    { 1891827893u, "Vw_OM_Characters_Area04", SetModeHold },
+    // (16) its 3 mission statuses aren't a formula the tools re-read: held when the game has it on, never switched on
+    { 1885760662u, "Dt_OM_Characters_Trainstation", SetModeHold },
+    // (17) Noah's and the runners' lair
+    { 1908926603u, "LairCharacters", SetModeHoldEnable },
+    // (18-21) Beatrix, Birdman and Plastic: on once installed; Rebecca: on while her state isn't 3
+    { 1911424812u, "Beatrix (layer56 #18)", SetModeHold }, { 1879658593u, "Birdman (layer56 #41)", SetModeHold },
+    { 1909231939u, "Plastic (layer56 #30)", SetModeHold }, { 1899340825u, "Rebecca (layer56 #13)", SetModeHoldEnable },
+    // (22-26) Nomad's place, by CharacterState_Nomad: 0-1, 2-3, 4-5, 6-7, 8
+    { 1912355798u, "Nomad (layer56 #87)", SetModeHoldEnable }, { 1898801225u, "Nomad (layer56 #33)", SetModeHold },
+    { 1895728851u, "Nomad (layer56 #85)", SetModeHold }, { 1886531901u, "Nomad (layer56 #28)", SetModeHold },
+    { 1888308916u, "Nomad (layer56 #71)", SetModeHold },
+    // (27-37) Icarus's place, by CharacterState_Icarus: 1, 2, 3-4, 5-6, 7-8, 9-10, 11, 12-13, 14, 15-16, 17 (30, #10 at
+    // 5-6: never held, its mode 0; its OnLeave reaches Back in the Game's world, see above)
+    { 1903305216u, "Icarus (layer56 #1)", SetModeHoldEnable }, { 1884744304u, "Icarus (layer56 #46)", SetModeHold },
+    { 1889593913u, "Icarus (layer56 #27)", SetModeHold }, { 1899901463u, "Icarus (layer56 #10)", 0 },
+    { 1893510553u, "Icarus (layer56 #58)", SetModeHold }, { 1890834970u, "Icarus (layer56 #15)", SetModeHold },
+    { 1902572080u, "Icarus (layer56 #22)", SetModeHold }, { 1904181817u, "Icarus (layer56 #26)", SetModeHold },
+    { 1895540275u, "Icarus (layer56 #25)", SetModeHold }, { 1895091426u, "Icarus (layer56 #91)", SetModeHold },
+    { 1884737727u, "Icarus (layer56 #74)", SetModeHold } };
+  const int CharacterSetCount = (int)(sizeof(CharacterSets) / sizeof(CharacterSets[0]));
+  static_assert(CharacterSetCount <= 64, "the wanted mask has 64 bits");
+  std::atomic<unsigned long long> g_CharacterSetsWanted{ 0 };   // a bit each (WantCharacterSet)
+  std::atomic<ULONGLONG> g_CharacterSetForcedAt[CharacterSetCount];   // (static storage: 0 at start)
+  std::atomic<bool> g_CharacterSetLogged[CharacterSetCount];
+  // The trigger update's two reads as the tools know them (mov rsi, rcx at 0x143230DFA: the trigger is rsi, so the
+  // test's links are trigger + 0x30; mov byte [rbp + 0x6F], 1 at 0x143230ECB after the first test) and the volume
+  // test's hook made: -1 not checked yet, 0 no, 1 yes (util::hooks::Init)
+  std::atomic<int> g_CharacterSetCode{ -1 };
+  const __int64 TriggerUpdateRsiRva = 0x3230DFA, TriggerUpdateInRva = 0x3230ECB;
+  const BYTE TriggerUpdateRsiBytes[] = { 0x48, 0x89, 0xCE };
+  const BYTE TriggerUpdateInBytes[] = { 0xC6, 0x45, 0x6F, 0x01 };
+  bool CharacterSetUpdateKnown()
+  {
+    BYTE const* b = (BYTE const*)g_gameHandle;
+    __try
+    {
+      return !memcmp(b + TriggerUpdateRsiRva, TriggerUpdateRsiBytes, sizeof(TriggerUpdateRsiBytes)) &&
+        !memcmp(b + TriggerUpdateInRva, TriggerUpdateInBytes, sizeof(TriggerUpdateInBytes));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return false;
+    }
+  }
+}
+
+static bool CharacterSetForced(__int64 links);   // (below, with the camera triggers' reads)
+
 bool __fastcall hLinkVolumeContains(__int64 links, __int64 key, __int64 owner, float const* position)
 {
   bool inside = oLinkVolumeContains(links, key, owner, position);
+  unsigned long long sets = g_CharacterSetsWanted.load(std::memory_order_relaxed);
   if (inside || g_shutdown || (!g_AreaCameraOn.load(std::memory_order_relaxed) &&
-    !g_ShardTopAlways.load(std::memory_order_relaxed)))
+    !g_ShardTopAlways.load(std::memory_order_relaxed) && !sets))
     return inside;
   __int64 from = (__int64)_ReturnAddress() - (__int64)g_gameHandle;
   if (from != CameraTriggerTestReturnRva[0] && from != CameraTriggerTestReturnRva[1])
+    return inside;
+  // (the Pose window's character sets: only while one is wanted; as before otherwise)
+  if (sets && CharacterSetForced(links))
+    return true;
+  if (!g_AreaCameraOn.load(std::memory_order_relaxed) && !g_ShardTopAlways.load(std::memory_order_relaxed))
     return inside;
   return AreaCameraIn(links, key, owner);
 }
@@ -10716,7 +15823,6 @@ namespace
   const int PeerFlagsOffset = 0x10;
   const unsigned int TriggerEnable = 0x8BA423E4, TriggerDisable = 0xF90216B1;
   const ULONGLONG LandmarkCheckMs = 1000;
-  const int MaxCameraTriggers = 64;
 
   enum LandmarkKind { Landmark_ShardBackdrop, Landmark_Bauble, Landmark_TopBlinds };
   struct LandmarkVersion
@@ -10818,20 +15924,20 @@ namespace
   }
 
   // The noted triggers that are still there, with their prefab references'
-  // Flags; the rest are forgotten
-  int ReadCameraTriggers(CameraTriggerSeen* seen, int max)
+  // Flags; the rest are forgotten. All of them (2026-11-23: 64 were read
+  // before, and the main level alone has 49 camera triggers [read in data])
+  int ReadCameraTriggers(std::vector<CameraTriggerSeen>& seen)
   {
+    seen.clear();
     std::lock_guard<std::mutex> lock(g_NotedTriggersMutex);
-    int count = 0;
     g_NotedTriggers.erase(std::remove_if(g_NotedTriggers.begin(), g_NotedTriggers.end(), [&](__int64 entity) {
       CameraTriggerSeen trigger;
       if (!ReadCameraTrigger(entity, trigger))
         return true;
-      if (count < max)
-        seen[count++] = trigger;
+      seen.push_back(trigger);
       return false;
     }), g_NotedTriggers.end());
-    return count;
+    return (int)seen.size();
   }
 
   // Enable or Disable through the trigger's own handler
@@ -10862,6 +15968,467 @@ namespace
   std::vector<LandmarkChange> g_LandmarkChanges;   // camera hook only
 }
 
+// The volume test's hook, for a wanted character set's trigger (any thread the test runs on: atomics and a __try read)
+static bool CharacterSetForced(__int64 links)
+{
+  if (g_CharacterSetCode.load(std::memory_order_relaxed) != 1 || util::hooks::LoadScreenShown() ||
+      pose_zones::StreamingPaused())
+    return false;
+  CameraTriggerSeen trigger;
+  if (!ReadCameraTrigger(links - 0x30, trigger) || !trigger.Flags)
+    return false;
+  unsigned long long sets = g_CharacterSetsWanted.load(std::memory_order_relaxed);
+  for (int k = 0; k < CharacterSetCount; ++k)
+    if ((CharacterSets[k].Mode & util::hooks::Set_Hold) && CharacterSets[k].Flags == trigger.Flags &&
+      (sets & (1ull << k)))
+    {
+      g_CharacterSetForcedAt[k].store(GetTickCount64(), std::memory_order_relaxed);
+      if (!g_CharacterSetLogged[k].exchange(true))
+        util::log::Write("Character sets: %s: the tools answered \"in\" for its camera trigger 0x%I64X (the game's own test "
+          "said out)", CharacterSets[k].Name, links - 0x30);
+      return true;
+    }
+  return false;
+}
+
+bool util::hooks::CharacterSetsAvailable()
+{
+  return g_CharacterSetCode.load() == 1 && g_CameraTriggerCodeOk.load() == 1;
+}
+
+int util::hooks::CharacterSetMode(unsigned flags)
+{
+  for (CharacterSetInfo const& set : CharacterSets)
+    if (set.Flags == flags)
+      return set.Mode;
+  return 0;
+}
+
+bool util::hooks::CharacterSetForceable(unsigned flags)
+{
+  return (CharacterSetMode(flags) & Set_Hold) != 0;
+}
+
+// On / off for the Pose window (it counts its own users): false for a row without Set_Hold (or Flags the tools don't
+// know), or when the sets can't be held in
+bool util::hooks::WantCharacterSet(unsigned flags, bool on)
+{
+  for (int k = 0; k < CharacterSetCount; ++k)
+  {
+    if (CharacterSets[k].Flags != flags)
+      continue;
+    if (!(CharacterSets[k].Mode & Set_Hold) || (on && !CharacterSetsAvailable()))
+      return false;
+    unsigned long long bit = 1ull << k;
+    unsigned long long before = on ? g_CharacterSetsWanted.fetch_or(bit) : g_CharacterSetsWanted.fetch_and(~bit);
+    if (on && !(before & bit))
+    {
+      g_CharacterSetForcedAt[k].store(0);
+      g_CharacterSetLogged[k].store(false);
+      util::log::Write("Character sets: %s held in for the Pose window (its camera trigger is to be answered \"in\" when the "
+        "game tests it and its own test says out: see its first-answer line)", CharacterSets[k].Name);
+    }
+    else if (!on && (before & bit))
+      util::log::Write("Character sets: %s no longer held in: it streams out unless Faith is there", CharacterSets[k].Name);
+    return true;
+  }
+  return false;
+}
+
+// One pass over all the noted triggers under their lock (no cap; the ones that aren't triggers any more forgotten, as
+// ReadCameraTriggers does): for each of the n Flags, the first noted trigger with them (a Flags of 0 finds none)
+int util::hooks::CharacterSetTriggers(unsigned const* flags, int n, int* states, __int64* entities)
+{
+  if (!states || n <= 0)
+    return 0;
+  for (int i = 0; i < n; ++i)
+  {
+    states[i] = -1;
+    if (entities)
+      entities[i] = 0;
+  }
+  if (!flags || g_CameraTriggerCodeOk.load() != 1)
+    return 0;
+  int found = 0;
+  std::lock_guard<std::mutex> lock(g_NotedTriggersMutex);
+  g_NotedTriggers.erase(std::remove_if(g_NotedTriggers.begin(), g_NotedTriggers.end(), [&](__int64 noted) {
+    CameraTriggerSeen trigger;
+    if (!ReadCameraTrigger(noted, trigger))
+      return true;
+    if (trigger.Flags)
+      for (int i = 0; i < n; ++i)
+        if (states[i] < 0 && flags[i] == trigger.Flags)
+        {
+          states[i] = trigger.On ? 1 : 0;
+          if (entities)
+            entities[i] = noted;
+          ++found;
+        }
+    return false;
+  }), g_NotedTriggers.end());
+  return found;
+}
+
+int util::hooks::CharacterSetTrigger(unsigned flags, __int64* entity)
+{
+  int state = -1;
+  __int64 found = 0;
+  CharacterSetTriggers(&flags, 1, &state, &found);
+  if (state >= 0 && entity)
+    *entity = found;
+  return state;
+}
+
+ULONGLONG util::hooks::CharacterSetForcedAt(unsigned flags)
+{
+  for (int k = 0; k < CharacterSetCount; ++k)
+    if (CharacterSets[k].Flags == flags)
+      return g_CharacterSetForcedAt[k].load(std::memory_order_relaxed);
+  return 0;
+}
+
+// A story-off place switched on for the Pose window (2026-11-23, its tick "Also the places the story has off"): the
+// game's own Enable sent to the place's camera trigger, as UpdateLandmarkTriggers does for the Unbroken Shard tick
+// (confirmed in game 2026-10-25), and its Disable once the take is given back, only to a trigger the tools switched on
+// (State 1) and still on, and not when the asker says the story has it on by then. A trigger the game had on already
+// is never sent anything (State 2). Asked on any thread (the Pose window asks on the server's), done on the camera
+// hook's (UpdateCharacterSetEnables, from CameraManager right after UpdateLandmarkTriggers: the thread the landmarks'
+// Enables were proven on), each send outside the locks (the handler's Disable sends OnLeave, and what that runs isn't
+// known). While a loading screen is up or the tools' foci are let go (pose_zones::StreamingPaused) the asks wait and
+// nothing is read or sent; nothing is sent at the tools' shutdown. Not tried in game yet on these triggers (each half
+// is proven alone: Enable on the landmarks' Math-driven pf_cameraareatrigger, the forced "in" on the open-world sets).
+// Whether a switched-on trigger is kept in a save isn't known ([inferred] no: the triggers are made again from data at
+// a load, and the tools write no flag).
+namespace
+{
+  struct SetEnableAsk
+  {
+    unsigned Flags;
+    bool On;
+    bool StoryHasItOn;       // (off) the asker read the story as having it on now: left on
+    ULONGLONG LookedSince;   // (on) when its trigger was first looked for and not found (0: not yet)
+  };
+  struct SetEnableRecord
+  {
+    __int64 Entity;
+    unsigned Flags;
+    int State;   // 1 switched on by the tools, 2 the game had it on (nothing sent)
+  };
+  std::mutex g_SetEnableMutex;
+  std::vector<SetEnableAsk> g_SetEnableAsks;         // under g_SetEnableMutex, in the order asked
+  std::vector<SetEnableRecord> g_SetEnableRecords;   // camera hook only, one a row at most
+  std::atomic<int> g_SetEnableState[CharacterSetCount];   // CharacterSetEnabled's, a row each (static storage: 0)
+  const ULONGLONG SetEnableFindMs = 5000;    // a switch-on whose trigger isn't set up: looked for this long
+  const ULONGLONG SetEnableCheckMs = 1000;   // the records of triggers that went: forgotten this often
+  char const* const SetEnableTriggerWent = "isn't a noted camera trigger with its Flags any more (its level went "
+    "[inferred])";
+
+  int CharacterSetRow(unsigned flags)
+  {
+    for (int k = 0; k < CharacterSetCount; ++k)
+      if (CharacterSets[k].Flags == flags)
+        return k;
+    return -1;
+  }
+
+  // Whether entity is still a noted camera trigger with those Flags (under the noted triggers' lock), with its on
+  bool NotedTriggerIs(__int64 entity, unsigned flags, bool& on)
+  {
+    std::lock_guard<std::mutex> lock(g_NotedTriggersMutex);
+    if (std::find(g_NotedTriggers.begin(), g_NotedTriggers.end(), entity) == g_NotedTriggers.end())
+      return false;
+    CameraTriggerSeen trigger;
+    if (!ReadCameraTrigger(entity, trigger) || trigger.Flags != flags)
+      return false;
+    on = trigger.On;
+    return true;
+  }
+
+  // A row's CharacterSetEnabled once an ask is done (camera hook), unless a newer switch-on of it was asked meanwhile
+  // (its -1 stands: it's done later)
+  void SetEnableResult(int k, int state)
+  {
+    std::lock_guard<std::mutex> lock(g_SetEnableMutex);
+    for (SetEnableAsk const& ask : g_SetEnableAsks)
+      if (ask.On && ask.Flags == CharacterSets[k].Flags)
+        return;
+    g_SetEnableState[k].store(state);
+  }
+
+  void ForgetSetEnableRecord(size_t r, char const* why)
+  {
+    SetEnableRecord const record = g_SetEnableRecords[r];
+    g_SetEnableRecords.erase(g_SetEnableRecords.begin() + r);
+    int k = CharacterSetRow(record.Flags);
+    if (k < 0)
+      return;
+    util::log::Write("Character sets: %s: its camera trigger 0x%I64X (%s) %s: forgotten, nothing sent",
+      CharacterSets[k].Name, record.Entity, record.State == 1 ? "switched on by the tools" : "on by the game's own",
+      why);
+    SetEnableResult(k, 0);
+  }
+
+  int SetEnableRecordOf(unsigned flags)
+  {
+    for (size_t r = 0; r < g_SetEnableRecords.size(); ++r)
+      if (g_SetEnableRecords[r].Flags == flags)
+        return (int)r;
+    return -1;
+  }
+}
+
+// Any thread: false (nothing asked) for a row without Set_Enable, Flags the tools don't know, or the camera triggers'
+// code not as known (or its hook not made)
+bool util::hooks::EnableCharacterSet(unsigned flags, bool on, bool storyHasItOn)
+{
+  int k = CharacterSetRow(flags);
+  if (k < 0 || !(CharacterSets[k].Mode & Set_Enable))
+  {
+    util::log::Warning("Character sets: %s (Flags %u) isn't one the tools switch %s: refused", k < 0 ?
+      "a camera trigger the tools don't know" : CharacterSets[k].Name, flags, on ? "on" : "off");
+    return false;
+  }
+  if (g_CameraTriggerCodeOk.load() != 1)
+  {
+    util::log::Warning("Character sets: %s: its camera trigger can't be switched %s (the camera triggers' code isn't "
+      "as the tools know it, or its hook isn't made: see the start-up warning): refused", CharacterSets[k].Name,
+      on ? "on" : "off");
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_SetEnableMutex);
+  g_SetEnableAsks.push_back({ flags, on, !on && storyHasItOn, 0 });
+  if (on)
+    g_SetEnableState[k].store(-1);   // (a switch-off leaves it as it is until it's done)
+  return true;
+}
+
+int util::hooks::CharacterSetEnabled(unsigned flags)
+{
+  int k = CharacterSetRow(flags);
+  return k < 0 ? 0 : g_SetEnableState[k].load();
+}
+
+void util::hooks::UpdateCharacterSetEnables()
+{
+  // (at the tools' shutdown nothing is sent: a trigger they switched on stays on with its level, [inferred] until
+  // the game makes its triggers again from data at a load)
+  if (g_shutdown)
+    return;
+  static bool s_paused = false;
+  if (util::hooks::LoadScreenShown() || pose_zones::StreamingPaused())
+  {
+    s_paused = true;
+    return;   // (the asks wait; the records are checked once it's over)
+  }
+  static std::vector<SetEnableAsk> s_asks, s_wait;   // camera hook only (kept for their room)
+  static std::vector<unsigned> s_flags;
+  static std::vector<int> s_states;
+  static std::vector<__int64> s_entities;
+  static ULONGLONG s_checkedAt = 0;
+  static bool s_codeWarned = false;
+  ULONGLONG now = GetTickCount64();
+  s_asks.clear();
+  {
+    std::lock_guard<std::mutex> lock(g_SetEnableMutex);
+    s_asks.swap(g_SetEnableAsks);
+  }
+  // (after a loading screen, or the foci let go, a switch-on whose trigger wasn't set up yet is looked for afresh:
+  // the level's triggers are set up as it loads)
+  if (s_paused)
+  {
+    s_paused = false;
+    for (SetEnableAsk& ask : s_asks)
+      ask.LookedSince = 0;
+  }
+  if (s_asks.empty() && (g_SetEnableRecords.empty() || now - s_checkedAt < SetEnableCheckMs))
+    return;
+
+  if (g_CameraTriggerCodeOk.load() != 1)
+  {
+    for (SetEnableAsk const& ask : s_asks)
+    {
+      int k = CharacterSetRow(ask.Flags);
+      if (k >= 0)
+        SetEnableResult(k, -2);
+    }
+    if (!s_asks.empty() && !s_codeWarned)
+    {
+      s_codeWarned = true;
+      util::log::Warning("Character sets: the camera triggers' code isn't as the tools know it any more (or its hook "
+        "is off): %d switch-on or switch-off asks for the Pose window not done (and none will be)", (int)s_asks.size());
+    }
+    return;
+  }
+
+  // The records whose trigger went (a level unloaded [inferred]): forgotten, each second
+  if (now - s_checkedAt >= SetEnableCheckMs)
+  {
+    s_checkedAt = now;
+    for (size_t r = g_SetEnableRecords.size(); r-- > 0;)
+    {
+      bool on = false;
+      if (!NotedTriggerIs(g_SetEnableRecords[r].Entity, g_SetEnableRecords[r].Flags, on))
+        ForgetSetEnableRecord(r, SetEnableTriggerWent);
+    }
+  }
+  if (s_asks.empty())
+    return;
+
+  // A place's asks netted: only its last one counts (a switch-on taken back by a switch-off before it was done sends
+  // nothing; a switch-off then a switch-on again leaves it as it is)
+  s_wait.clear();
+  s_flags.clear();
+  for (size_t i = 0; i < s_asks.size(); ++i)
+  {
+    bool later = false;
+    for (size_t j = i + 1; j < s_asks.size() && !later; ++j)
+      later = s_asks[j].Flags == s_asks[i].Flags;
+    if (!later)
+      s_flags.push_back(s_asks[i].Flags);
+  }
+  s_states.assign(s_flags.size(), -1);
+  s_entities.assign(s_flags.size(), 0);
+  CharacterSetTriggers(s_flags.data(), (int)s_flags.size(), s_states.data(), s_entities.data());
+
+  // Each one sent outside the locks (CharacterSetTriggers and NotedTriggerIs hold the noted triggers' only while
+  // they read)
+  for (size_t f = 0; f < s_flags.size(); ++f)
+  {
+    unsigned flags = s_flags[f];
+    SetEnableAsk ask{};
+    bool onTakenBack = false;
+    for (SetEnableAsk const& each : s_asks)
+      if (each.Flags == flags)
+      {
+        onTakenBack = onTakenBack || each.On;
+        ask = each;
+      }
+    onTakenBack = onTakenBack && !ask.On;
+    int k = CharacterSetRow(flags);
+    if (k < 0)
+      continue;
+    char const* name = CharacterSets[k].Name;
+    // Its record, if its trigger is still the one recorded (else forgotten: a level load since [inferred])
+    int r = SetEnableRecordOf(flags);
+    bool recordOn = false;
+    if (r >= 0 && !NotedTriggerIs(g_SetEnableRecords[r].Entity, flags, recordOn))
+    {
+      ForgetSetEnableRecord((size_t)r, SetEnableTriggerWent);
+      r = -1;
+    }
+
+    if (ask.On)
+    {
+      __int64 entity = s_entities[f];
+      if (r >= 0 && recordOn)
+      {
+        SetEnableResult(k, g_SetEnableRecords[r].State);   // (on already, by the tools or the game: nothing sent)
+        continue;
+      }
+      if (r >= 0)
+      {
+        // (recorded, and reading off now: the game switched it off since, as the tools send a switch-off only as
+        // they erase the record; switched on afresh below)
+        entity = g_SetEnableRecords[r].Entity;
+        util::log::Write("Character sets: %s: its camera trigger 0x%I64X was switched off by the game since the tools "
+          "recorded it %s", name, entity, g_SetEnableRecords[r].State == 1 ? "switched on" : "on (the game's own)");
+        g_SetEnableRecords.erase(g_SetEnableRecords.begin() + r);
+        r = -1;
+      }
+      else if (s_states[f] < 0)
+      {
+        // Not set up (yet): looked for again each frame, SetEnableFindMs at most (from afresh after a loading screen)
+        if (!ask.LookedSince)
+          ask.LookedSince = now;
+        if (now - ask.LookedSince < SetEnableFindMs)
+          s_wait.push_back(ask);
+        else
+        {
+          util::log::Warning("Character sets: %s: its camera trigger isn't set up in this level (looked for %.0f s): "
+            "not switched on", name, SetEnableFindMs / 1000.0);
+          SetEnableResult(k, -2);
+        }
+        continue;
+      }
+      else if (s_states[f] == 1)
+      {
+        g_SetEnableRecords.push_back({ entity, flags, 2 });
+        util::log::Write("Character sets: %s: its camera trigger 0x%I64X is on already (the game's own): nothing sent",
+          name, entity);
+        SetEnableResult(k, 2);
+        continue;
+      }
+      if (!SendTriggerEvent(entity, TriggerEnable))
+      {
+        util::log::Warning("Character sets: %s: the game's Enable couldn't be sent to its camera trigger 0x%I64X (not "
+          "one any more): not switched on", name, entity);
+        SetEnableResult(k, -2);
+        continue;
+      }
+      CameraTriggerSeen after;
+      if (ReadCameraTrigger(entity, after) && after.On && after.Flags == flags)
+      {
+        g_SetEnableRecords.push_back({ entity, flags, 1 });
+        util::log::Write("Character sets: %s: its camera trigger 0x%I64X switched on by the tools for the Pose window "
+          "(it read off: the story or the install gate has it off; story-wrong)", name, entity);
+        SetEnableResult(k, 1);
+      }
+      else
+      {
+        util::log::Warning("Character sets: %s: its camera trigger 0x%I64X was sent the game's Enable but doesn't read "
+          "on: not switched on", name, entity);
+        SetEnableResult(k, -2);
+      }
+      continue;
+    }
+
+    // A switch-off
+    if (r < 0)
+    {
+      if (onTakenBack)
+        util::log::Write("Character sets: %s: its switch-on was taken back before it was done: nothing sent", name);
+      else
+        util::log::Write("Character sets: %s: switch-off asked, and the tools have no switch-on of its camera trigger "
+          "on record: nothing sent", name);
+      SetEnableResult(k, 0);
+      continue;
+    }
+    SetEnableRecord const record = g_SetEnableRecords[r];
+    g_SetEnableRecords.erase(g_SetEnableRecords.begin() + r);
+    if (record.State != 1)
+      util::log::Write("Character sets: %s: its camera trigger 0x%I64X was on by the game's own when the tools were "
+        "asked: left on (nothing sent)", name, record.Entity);
+    else if (!recordOn)
+      util::log::Write("Character sets: %s: its camera trigger 0x%I64X is off already (switched off by the game since "
+        "the tools switched it on): nothing sent", name, record.Entity);
+    else if (ask.StoryHasItOn)
+      util::log::Write("Character sets: %s: its camera trigger 0x%I64X left on: the story has it on now", name,
+        record.Entity);
+    else if (!SendTriggerEvent(record.Entity, TriggerDisable))
+      util::log::Warning("Character sets: %s: the game's Disable couldn't be sent to its camera trigger 0x%I64X (not "
+        "one any more): not switched off", name, record.Entity);
+    else
+    {
+      CameraTriggerSeen after;
+      bool stillOn = ReadCameraTrigger(record.Entity, after) && after.On;
+      if (stillOn)
+        util::log::Warning("Character sets: %s: its camera trigger 0x%I64X was sent the game's Disable but still reads "
+          "on", name, record.Entity);
+      else
+        util::log::Write("Character sets: %s: its camera trigger 0x%I64X switched off again, as the game had it before "
+          "the tools switched it on", name, record.Entity);
+    }
+    SetEnableResult(k, 0);
+  }
+
+  // The switch-ons whose trigger isn't set up yet: asked again, before any asked since (the order kept)
+  if (!s_wait.empty())
+  {
+    std::lock_guard<std::mutex> lock(g_SetEnableMutex);
+    g_SetEnableAsks.insert(g_SetEnableAsks.begin(), s_wait.begin(), s_wait.end());
+  }
+}
+
 // Each camera area trigger, as the game sets it up
 typedef __int64(__fastcall* tCameraTriggerInit)(__int64, __int64, __int64, __int64);
 tCameraTriggerInit oCameraTriggerInit = nullptr;
@@ -10871,6 +16438,12 @@ __int64 __fastcall hCameraTriggerInit(__int64 entity, __int64 a2, __int64 a3, __
   if (!g_shutdown)
   {
     std::lock_guard<std::mutex> lock(g_NotedTriggersMutex);
+    // (full: the ones that aren't triggers any more forgotten first, so a level's own aren't left out for them;
+    // 2026-11-22, the Pose window's character sets read these)
+    if (g_NotedTriggers.size() >= MaxNotedTriggers)
+      g_NotedTriggers.erase(std::remove_if(g_NotedTriggers.begin(), g_NotedTriggers.end(), [entity](__int64 noted) {
+        CameraTriggerSeen trigger;
+        return noted != entity && !ReadCameraTrigger(noted, trigger); }), g_NotedTriggers.end());
     if (g_NotedTriggers.size() < MaxNotedTriggers &&
       std::find(g_NotedTriggers.begin(), g_NotedTriggers.end(), entity) == g_NotedTriggers.end())
       g_NotedTriggers.push_back(entity);
@@ -10881,16 +16454,10 @@ __int64 __fastcall hCameraTriggerInit(__int64 entity, __int64 a2, __int64 a3, __
 namespace
 {
   // A landmark version's camera trigger (its prefab reference's Flags): on 1, off 0, not set up (yet) -1
+  // (all the noted ones, 2026-11-23: 64 were read before)
   int LandmarkTriggerOn(unsigned int flags)
   {
-    if (g_CameraTriggerCodeOk.load() != 1)
-      return -1;
-    CameraTriggerSeen seen[MaxCameraTriggers];
-    int count = ReadCameraTriggers(seen, MaxCameraTriggers);
-    for (int i = 0; i < count; ++i)
-      if (seen[i].Flags == flags)
-        return seen[i].On ? 1 : 0;
-    return -1;
+    return util::hooks::CharacterSetTrigger(flags);
   }
 }
 
@@ -10952,8 +16519,9 @@ void util::hooks::UpdateLandmarkTriggers(bool unbroken, bool shardBackdropOut, i
   if (!unbroken && !shardBackdropOut && !topBlinds && g_LandmarkChanges.empty())
     return;
 
-  CameraTriggerSeen seen[MaxCameraTriggers];
-  int count = ReadCameraTriggers(seen, MaxCameraTriggers);
+  static std::vector<CameraTriggerSeen> s_seen;   // (camera hook only: kept for its room; all the noted ones)
+  int count = ReadCameraTriggers(s_seen);
+  CameraTriggerSeen const* seen = s_seen.data();
   auto versionOf = [](unsigned int flags) {
     for (int v = 0; v < (int)_countof(LandmarkVersions); ++v)
       if (LandmarkVersions[v].Flags == flags) return v;
@@ -11741,18 +17309,28 @@ static void BuildFlareCaves(BYTE* pCave, BYTE const* pBase)
   memcpy(pTwo, &two, 4);
 }
 
+// A cave of the tools' that util::hooks::Init sets back to null when its
+// batch's end left the hook off, while other threads may be using it: read
+// once (a volatile read: not read again for each use), then that is used
+static BYTE* ReadCave(BYTE* const& cave)
+{
+  return *(BYTE* const volatile*)&cave;
+}
+
 void util::hooks::SetFarFlareFade(bool on)
 {
-  if (g_FlareCave)
-    *(volatile BYTE*)(g_FlareCave + FlareCaveFlag) = on ? 1 : 0;
+  BYTE* cave = ReadCave(g_FlareCave);
+  if (cave)
+    *(volatile BYTE*)(cave + FlareCaveFlag) = on ? 1 : 0;
 }
 
 // Every lens flare left out while the tools' camera is on (hCameraUpdate's,
 // on the game thread; false once the tools shut down)
 static void SetFlaresHidden(bool hidden)
 {
-  if (g_FlareCave && g_FlareSkipHooked)
-    *(volatile BYTE*)(g_FlareCave + FlareCaveHide) = hidden ? 1 : 0;
+  BYTE* cave = ReadCave(g_FlareCave);
+  if (cave && g_FlareSkipHooked)
+    *(volatile BYTE*)(cave + FlareCaveHide) = hidden ? 1 : 0;
 }
 
 // Replay guns and drones. A gun's (and a drone's) body is moved with its
@@ -11783,7 +17361,7 @@ namespace
   std::atomic<int> g_ActorMovesHeld{ 0 };
   // GAME > Pose's (a posed character's weapons): a list of its own, so the
   // replay's ReleaseActors and the pose's let-go never take the other's
-  const int MaxPoseHeldActors = 32;
+  const int MaxPoseHeldActors = 64;
   std::atomic<__int64> g_PoseHeldActors[MaxPoseHeldActors];
   std::atomic<int> g_PoseHeldActorCount{ 0 };
   std::atomic<int> g_PoseActorMovesHeld{ 0 };
@@ -11823,6 +17401,7 @@ static bool HoldsBack(__int64 entity)
 
 __int64 __fastcall hModelSetTransform(__int64 entity, float const* transform)
 {
+  place_hold::NoteSetTransform(entity, _ReturnAddress());   // (what moves a held one: counted, nothing changed)
   if (!t_MovingActor && AnyHeldActors() && HoldsBack(entity))
     return 0;
   return oModelSetTransform(entity, transform);
@@ -11988,6 +17567,7 @@ static void SetBodyHook(bool on)
 
 void util::hooks::KeepBodyHookOffForMecmp()
 {
+  place_hold::KeepOffForMecmp();
   if (g_BodyHookOn.load() && util::IsMecmpLoaded())
   {
     SetBodyHook(false);
@@ -13005,13 +18585,14 @@ __int64* util::hooks::ZoneSlots(__int64 pStreamer, int& count)
 tVisualEnvironmentUpdate oVisualEnvironmentUpdate = nullptr;
 __int64 __fastcall hVisualEnvironmentUpdate(__int64 a1, __int64 a2, __int64 a3, __int64 a4)
 {
+  // (a1: the copy's destination, a2 its source)
   if (!g_shutdown)
-    g_mainHandle->GetVisualsManager()->OnVisualEnvironmentUpdate(true);
+    g_mainHandle->GetVisualsManager()->OnVisualEnvironmentUpdate(true, a1);
 
   __int64 result = oVisualEnvironmentUpdate(a1, a2, a3, a4);
 
   if (!g_shutdown)
-    g_mainHandle->GetVisualsManager()->OnVisualEnvironmentUpdate(false);
+    g_mainHandle->GetVisualsManager()->OnVisualEnvironmentUpdate(false, a1);
 
   return result;
 }
@@ -14011,6 +19592,550 @@ namespace
   }
 }
 
+// After the batch of the AI players' two hooks: whether both are on
+static void CheckAiHooks()
+{
+  g_AiHooksLeftOff = !IsHookCreated("SpawnerSpawn") || !IsHookCreated("AiPlayerRequest");
+  if (g_StandInCode && !util::hooks::AiHooksOn())
+    util::log::Warning("The spawners' AI player request isn't hooked (its code isn't what the tools know, or the hook "
+      "failed): the Pose window's queue waits while the game's players are within %d of its cap, and the game's own "
+      "spawners left asking at the cap aren't seen", pose_limits::AiReserve);
+}
+
+// Hook batches (B8): util::hooks::Init's own. MinHook turns a hook on with
+// every other thread of the game suspended (hook.c's Freeze): one freeze a
+// hook, 142 at the start (CT.log 2026-11-21 19:12:10 - 15), about 88 of them
+// util::hooks::Init's (counted from the source). Its two batches (dxgi's
+// Present and user32's cursor functions, then the game's code) queue the hooks
+// it makes on (MH_QueueEnableHook), and each batch's end turns them on in one
+// MH_ApplyQueued: one freeze for all of them. Until then the game's code is as
+// it was (the trampolines, *original, work from the hook's making). Every
+// other hook (the modules', the first frame's, the ones made later) goes on by
+// itself as it's made, as before batches. MH_ApplyQueued turns on every hook
+// queued in MinHook, whichever thread queued it, so a batch's end holds any
+// other thread's queued ones back around its apply (none today: only
+// util::hooks::Init opens batches). Never MH_ALL_HOOKS (NULL): a hook made off
+// (ModelSetTransformBody, off for MECMP) is never queued and stays off. A hook
+// that may be queued is taken off the list (ForgetQueued) before any direct
+// MH_Enable/DisableHook on it.
+// Lock order: m_CreatedHooksMutex, m_HookBatchMutex, MinHook's own lock
+// (MinHook never calls back). Nothing is logged under the first two.
+namespace
+{
+  // At a batch's end: on, or why it was left off (Batch_NotMade: one of a group
+  // that couldn't be made, listed only for the ones that need its group; no
+  // target, never given to MinHook)
+  enum { Batch_On, Batch_Failed, Batch_Changed, Batch_Unreadable, Batch_RemakeFailed, Batch_GroupOff, Batch_NeedsOff,
+    Batch_Stopping, Batch_NotMade };
+
+  // A queued hook's group (CreateHook's and EnableOrQueue's group): HookGroup(g),
+  // one of group g, which goes on whole or not at all (the far flares' three
+  // sites; the other groups have one hook each); NeedsGroup(g), left off when
+  // any of group g is, its own being left off leaving group g on; or both, OR'd.
+  // A hook that notes what another one's hook drops (a constructor's, and the
+  // destructor's that drops it) needs that one: on without it, it would keep
+  // what the game has destroyed. One way only: a destructor's hook left on
+  // alone drops nothing it shouldn't, while taken off with the one it guards it
+  // would no longer drop what the tools note themselves (SetCullBox's boxes, the
+  // replay's kept vehicles, the stand-ins); and before batches a guard stayed
+  // on when the hook it guards couldn't be turned on. The groups (each one's
+  // hooks and the ones that need them: util::hooks::Init):
+  const int FlareGroup = 1;                 // (unused: the far flares' caves go on at once, not in the batch)
+  const int ServerCharacterDtorGroup = 2;   // ServerCharacterDtor (DestroyRequest and SpawnerCtor need it)
+  const int ServerDroneDtorGroup = 3;       // ServerDroneDtor (DestroyRequest needs it)
+  const int ServerVehicleDtorGroup = 4;     // ServerVehicleDtor (DestroyRequest needs it)
+  const int SpawnerDtorGroup = 5;           // SpawnerDtor (SpawnerCtor needs it)
+  const int ClientCharacterDtorGroup = 6;   // ClientCharacterDtor (CharacterBox needs it)
+  const int SubLevelDtorGroup = 7;          // SubLevelDtor (SubLevelEvent and MissionStreamOut need it)
+  const int LoadScreenGroup = 8;            // LoadScreenEvent (SubLevelEvent and SubLevelUnload need it)
+  const int SoundEntityDtorGroup = 9;       // SoundEntityDtor (SoundEntityCtor needs it)
+  const int ModelGroupDtorGroup = 10;       // ModelGroupDtor (ModelGroupProperty needs it)
+  const int RopeDtorGroup = 11;             // RopeDtor (RopeCtor and MagropeUpdate need it)
+  const int TimelineDtorGroup = 12;         // TimelineDtor (TimelineCtor needs it; Diagnostics only)
+  const unsigned HookGroupMask = 0xFF;
+  constexpr unsigned HookGroup(int g) { return (unsigned)g; }           // (g 1 - 23)
+  constexpr unsigned NeedsGroup(int g) { return 1u << (g + 8); }
+
+  struct QueuedHook
+  {
+    std::string Name;
+    LPVOID Target;
+    BYTE Code[5];       // its first bytes when queued: what MinHook's jump goes over
+    int Group;          // its own group (HookGroup), 0 none
+    unsigned NeedsMask; // the groups it needs (NeedsGroup)
+    PVOID Detour;       // CreateHook's, to make it again after another program's hook there
+    LPVOID* Original;   //   (null: a cave of the tools', left off then)
+    DWORD Thread;       // the thread whose batch it's in
+    int Why;            // Batch_On, or why it was left off
+    size_t By;          // Batch_GroupOff / NeedsOff: the one it's off with (in the batch's list)
+    bool Alone;         // on, but by itself (after a failed apply)
+    bool Remade;        // made again after another program's hook there
+    bool StuckOn;       // to be off with another, but MinHook couldn't turn it off again: on
+    int Step;           // Batch_RemakeFailed: the MinHook call that failed (1 remove, 2 create, 3 queue)
+    MH_STATUS Status;   // Batch_Failed / RemakeFailed / StuckOn: MinHook's answer and the error code
+    DWORD Error;
+  };
+  std::mutex m_HookBatchMutex;
+  // under m_HookBatchMutex: the open batches' hooks, queued in MinHook and not on yet (Why Batch_On), or
+  // decided as they were listed (Batch_Failed: couldn't be queued; Batch_NotMade)
+  std::vector<QueuedHook> m_QueuedHooks;
+  bool m_AllHooksOff = false;              // SetHookState(false) ran (under m_CreatedHooksMutex)
+  // This thread's open batch (the outermost one's start), and its batches so far
+  thread_local int t_HookBatchDepth = 0;
+  thread_local long long t_HookBatchOpened = 0;
+  thread_local int t_BatchGoes = 0, t_BatchTogether = 0, t_BatchAlone = 0, t_BatchRemade = 0, t_BatchOff = 0;
+  thread_local long long t_BatchFirst = 0, t_BatchLast = 0, t_BatchApply = 0, t_BatchLongest = 0;
+
+  long long QpcNow()
+  {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+  }
+
+  double QpcMs(long long ticks)
+  {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return ticks * 1000.0 / (double)f.QuadPart;
+  }
+
+  // (no C++ objects here: __try)
+  bool ReadFirstBytes(LPVOID at, BYTE* out)
+  {
+    __try
+    {
+      memcpy(out, at, 5);
+      return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return false;
+    }
+  }
+}
+
+// A made hook turned on: now (MH_EnableHook), or inside a HookBatch on this
+// thread queued for the batch's end, MH_OK either way. group: HookGroup /
+// NeedsGroup; detour and original: CreateHook's (it's made again with them
+// if another program hooks that code before the batch's end; none: a cave).
+// If MinHook won't queue it (or its first bytes can't be read): logged, and
+// on now, as before batches; one with a group is left off at the batch's end
+// instead (it can't go on before the rest of its group, or the ones it needs)
+static MH_STATUS EnableOrQueue(char const* name, LPVOID target, unsigned group = 0, PVOID detour = nullptr,
+  LPVOID* original = nullptr)
+{
+  if (!target)
+    return MH_ERROR_NOT_CREATED;   // (NULL would be MH_ALL_HOOKS)
+  bool alone = false;
+  if (t_HookBatchDepth > 0)
+  {
+    MH_STATUS queuedStatus = MH_UNKNOWN;
+    {
+      std::lock_guard<std::mutex> lock(m_HookBatchMutex);
+      // listed first, queued after: a queued hook is always listed
+      QueuedHook entry{};
+      entry.Name = name;
+      entry.Target = target;
+      entry.Group = (int)(group & HookGroupMask);
+      entry.NeedsMask = group & ~HookGroupMask;
+      entry.Detour = detour;
+      entry.Original = original;
+      entry.Thread = GetCurrentThreadId();
+      entry.Why = Batch_On;
+      entry.Status = MH_OK;
+      m_QueuedHooks.push_back(std::move(entry));
+      QueuedHook& q = m_QueuedHooks.back();
+      if (ReadFirstBytes(target, q.Code))
+        queuedStatus = MH_QueueEnableHook(target);
+      if (queuedStatus != MH_OK && group)
+      {
+        q.Why = Batch_Failed;   // (listed, not queued: left off at the batch's end, with what goes with it)
+        q.Status = queuedStatus;
+      }
+      else if (queuedStatus != MH_OK)
+        m_QueuedHooks.pop_back();
+    }
+    if (queuedStatus == MH_OK)
+      return MH_OK;
+    if (group)
+    {
+      util::log::Warning("Hooks: %s couldn't be queued to go on with the others (MH_STATUS 0x%X): left off at the batch's end, "
+        "with what goes with it", name, queuedStatus);
+      return MH_OK;
+    }
+    alone = true;
+    util::log::Warning("Hooks: %s couldn't be queued to go on with the others (MH_STATUS 0x%X): turned on by itself",
+      name, queuedStatus);
+  }
+  MH_STATUS status = MH_EnableHook(target);
+  if (alone && status == MH_OK)
+    ++t_BatchAlone;
+  return status;
+}
+
+// CreateHook's, for a hook of a group (HookGroup) that couldn't be made: listed
+// in this thread's batch as not made (no target), so the ones that need its
+// group are left off at the batch's end, as when it's made and left off
+// (outside a batch, or with no group: nothing)
+static void NoteGroupHookNotMade(char const* name, unsigned group)
+{
+  if (t_HookBatchDepth <= 0 || !(group & HookGroupMask))
+    return;
+  QueuedHook entry{};
+  entry.Name = name;
+  entry.Target = nullptr;
+  entry.Group = (int)(group & HookGroupMask);
+  entry.NeedsMask = group & ~HookGroupMask;
+  entry.Thread = GetCurrentThreadId();
+  entry.Why = Batch_NotMade;
+  entry.Status = MH_OK;
+  std::lock_guard<std::mutex> lock(m_HookBatchMutex);
+  m_QueuedHooks.push_back(std::move(entry));
+}
+
+// A hook that may be in a batch taken out of it, before it's turned on or off
+// by itself. Its queued flag is cleared with it: MH_DisableHook on a hook
+// queued but not on leaves the flag, and the next apply would turn it on
+static void ForgetQueued(LPVOID target)
+{
+  if (!target)
+    return;
+  std::lock_guard<std::mutex> lock(m_HookBatchMutex);
+  auto it = std::remove_if(m_QueuedHooks.begin(), m_QueuedHooks.end(),
+    [target](QueuedHook const& q) { return q.Target == target; });
+  if (it != m_QueuedHooks.end())
+    MH_QueueDisableHook(target);   // (listed: queued, not on)
+  m_QueuedHooks.erase(it, m_QueuedHooks.end());
+}
+
+// The end of this thread's outermost HookBatch: its queued hooks on in one
+// MinHook apply, then each one's state asked of MinHook (on already: answered
+// at once, nothing written; after a failed apply turned on by itself, a
+// freeze each, the ones that need others after the rest). A hook whose first
+// bytes changed since it was queued (another program hooked that code
+// meanwhile) is made again on those bytes before the apply, as making it
+// right then would have: on in front of that program's hook, both running.
+// Left off, logged, listed as failed and taken off the made hooks' list (as
+// when CreateHook's own MH_EnableHook fails): one MinHook couldn't turn on or
+// make again, a cave of the tools' whose first bytes changed (its own copy of
+// the game's code can't go after another hook, and its jump would write over
+// that one), one whose first bytes can't be read, and with any of them the
+// rest of its group and the ones that need it. Decided before the apply where
+// it can be, so nothing goes on only to be taken off again. After
+// SetHookState(false) all but the Keep ones are left off (and listed, as it
+// leaves the others). m_CreatedHooksMutex is held throughout, over a failed
+// apply's freezes one by one too: a hook another thread makes meanwhile waits
+// for it (before batches they waited on MinHook's own lock)
+static void CommitQueuedHooks(char const* what, long long openedAt)
+{
+  std::vector<QueuedHook> queued;
+  MH_STATUS applied = MH_OK;
+  long long took = 0;
+  int applying = 0;
+  {
+    std::lock_guard<std::mutex> listLock(m_CreatedHooksMutex);
+    std::lock_guard<std::mutex> lock(m_HookBatchMutex);
+    // This thread's, in the order made; the other threads' stay listed and queued
+    DWORD self = GetCurrentThreadId();
+    std::vector<QueuedHook> others;
+    for (QueuedHook& q : m_QueuedHooks)
+      (q.Thread == self ? queued : others).push_back(std::move(q));
+    m_QueuedHooks.swap(others);
+    if (queued.empty())
+      return;
+
+    // Its entry in the made hooks' list, if it's this hook's
+    auto listed = [](QueuedHook const& q)
+    {
+      auto it = m_CreatedHooks.find(q.Name);
+      return it != m_CreatedHooks.end() && it->second.Address == (__int64)q.Target ? it : m_CreatedHooks.end();
+    };
+    // Off because another one is (by: that one): one of its group, or of a group it needs
+    auto offWith = [&](size_t i, size_t& by)
+    {
+      for (size_t j = 0; j < queued.size(); ++j)
+      {
+        QueuedHook const& o = queued[j];
+        if (j == i || !o.Group || o.Why == Batch_On || o.Why == Batch_Stopping)
+          continue;
+        by = j;
+        if (o.Group == queued[i].Group)
+          return (int)Batch_GroupOff;
+        if (queued[i].NeedsMask & NeedsGroup(o.Group))
+          return (int)Batch_NeedsOff;
+      }
+      return (int)Batch_On;
+    };
+    // One turned off with another (MH_DisableHook writes only on a hook that's
+    // on: before the apply none is, after it a failed apply's). Its queued flag
+    // cleared only once it's off: on a hook still on, the next apply would
+    // turn it off, or stop at it
+    auto turnOff = [&](QueuedHook& q, int why, size_t by)
+    {
+      MH_STATUS off = MH_DisableHook(q.Target);
+      if (off == MH_OK || off == MH_ERROR_DISABLED)
+        MH_QueueDisableHook(q.Target);
+      else
+      {
+        q.StuckOn = true;
+        q.Status = off;
+      }
+      q.Why = why;
+      q.By = by;
+    };
+    // Those off with another, until none is left to turn off
+    auto spread = [&]()
+    {
+      for (bool more = true; more;)
+      {
+        more = false;
+        for (size_t i = 0; i < queued.size(); ++i)
+        {
+          size_t by = 0;
+          int why = queued[i].Why == Batch_On ? offWith(i, by) : (int)Batch_On;
+          if (why == Batch_On)
+            continue;
+          turnOff(queued[i], why, by);
+          more = true;
+        }
+      }
+    };
+    // Another program's hook there since it was queued: made again on top of
+    // it, with the same detour and the same trampoline variable, and queued
+    // again. It was never on, so no detour of it can be running, and
+    // MH_RemoveHook writes nothing to the game's code. The variable is null
+    // meanwhile (MH_RemoveHook frees the trampoline it holds; MinHook sets it
+    // only once it's made), and stays null if it can't be made again, as when
+    // a hook can't be made
+    auto remake = [&](QueuedHook& q, BYTE const* code)
+    {
+      LPVOID was = *q.Original;
+      *q.Original = nullptr;
+      q.Step = 1;
+      MH_STATUS status = MH_RemoveHook(q.Target);
+      if (status != MH_OK)
+        *q.Original = was;   // (still made, as it was)
+      else
+      {
+        q.Step = 2;
+        status = MH_CreateHook(q.Target, q.Detour, q.Original);
+        if (status == MH_OK)
+        {
+          q.Step = 3;
+          status = MH_QueueEnableHook(q.Target);
+        }
+      }
+      q.Error = GetLastError();
+      if (status == MH_OK)
+      {
+        q.Remade = true;
+        memcpy(q.Code, code, sizeof(q.Code));
+        return;
+      }
+      q.Why = Batch_RemakeFailed;
+      q.Status = status;
+    };
+
+    // Before the apply
+    for (QueuedHook& q : queued)
+    {
+      if (q.Why == Batch_NotMade)
+        continue;   // (no target: nothing of it in MinHook)
+      if (q.Why != Batch_On)
+      {
+        MH_QueueDisableHook(q.Target);   // (decided as it was queued)
+        continue;
+      }
+      auto it = listed(q);
+      BYTE code[5];
+      if (m_AllHooksOff && !(it != m_CreatedHooks.end() && it->second.Keep))
+        q.Why = Batch_Stopping;   // (SetHookState(false) turned the others off)
+      else if (!ReadFirstBytes(q.Target, code))
+        q.Why = Batch_Unreadable;
+      else if (memcmp(code, q.Code, sizeof(code)))
+      {
+        if (q.Detour && q.Original)
+          remake(q, code);
+        else
+          q.Why = Batch_Changed;   // a cave: not written over
+      }
+      if (q.Why != Batch_On)
+        MH_QueueDisableHook(q.Target);
+    }
+    spread();
+    for (QueuedHook const& q : queued)
+      applying += q.Why == Batch_On ? 1 : 0;
+    if (applying)
+    {
+      // the other threads' held back (queued again right after): theirs go on at their own batch's end (only
+      // the ones queued in MinHook: not one decided as it was listed, nor one not made)
+      for (QueuedHook const& o : m_QueuedHooks)
+        if (o.Why == Batch_On)
+          MH_QueueDisableHook(o.Target);
+      long long from = QpcNow();
+      applied = MH_ApplyQueued();
+      took = QpcNow() - from;
+      for (QueuedHook const& o : m_QueuedHooks)
+        if (o.Why == Batch_On)
+          MH_QueueEnableHook(o.Target);
+    }
+
+    // After it, in the order made: first the ones that need none, then the
+    // ones that need others (a failed apply stops at the hook it couldn't turn
+    // on: those after it go on by themselves here, a guard before what it guards)
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      for (size_t i = 0; i < queued.size(); ++i)
+      {
+        QueuedHook& q = queued[i];
+        if (q.Why != Batch_On || (q.NeedsMask != 0) != (pass == 1))
+          continue;
+        size_t by = 0;
+        int why = offWith(i, by);
+        if (why != Batch_On)
+        {
+          turnOff(q, why, by);   // (on if the failed apply got to it)
+          continue;
+        }
+        MH_STATUS status = MH_EnableHook(q.Target);
+        DWORD error = GetLastError();
+        if (status == MH_ERROR_ENABLED)
+          continue;   // on with the others
+        if (status == MH_OK)
+        {
+          q.Alone = true;
+          continue;
+        }
+        MH_QueueDisableHook(q.Target);   // (left queued, every later apply would stop at it)
+        q.Why = Batch_Failed;
+        q.Status = status;
+        q.Error = error;
+      }
+      spread();   // (the ones of its group, or that need it, already on)
+    }
+    for (QueuedHook const& q : queued)
+      if (q.Why != Batch_On && q.Why != Batch_Stopping && q.Why != Batch_NotMade && !q.StuckOn)
+      {
+        auto it = listed(q);
+        if (it != m_CreatedHooks.end())
+          m_CreatedHooks.erase(it);
+      }
+  }
+
+  int on = 0, alone = 0, remade = 0, off = 0, stopped = 0, notMade = 0;
+  for (QueuedHook const& q : queued)
+  {
+    on += q.Why == Batch_On || q.StuckOn ? 1 : 0;
+    alone += q.Why == Batch_On && q.Alone ? 1 : 0;
+    remade += q.Why == Batch_On && q.Remade ? 1 : 0;
+    stopped += q.Why == Batch_Stopping ? 1 : 0;
+    notMade += q.Why == Batch_NotMade ? 1 : 0;
+  }
+  off = (int)queued.size() - on - stopped - notMade;
+  if (stopped)
+    util::log::Write("Hooks: %s: %d made but left off, the tools are stopping", what, stopped);
+  if (applied != MH_OK)
+    util::log::Warning("Hooks: %s: turning %d on together failed (MH_STATUS 0x%X): turned on one by one instead", what,
+      applying, applied);
+  char const* steps[] = { "", "MH_RemoveHook", "MH_CreateHook", "MH_QueueEnableHook" };
+  for (QueuedHook const& q : queued)
+  {
+    if (q.Remade)
+      util::log::Warning("Hooks: %s: its first bytes changed after it was made (another program's hook there?): made again on "
+        "top of that hook, so both run (the tools' first), as when that hook was there before the tools'", q.Name.c_str());
+    if (q.Why == Batch_On || q.Why == Batch_Stopping || q.Why == Batch_NotMade)
+      continue;   // (a not-made one: in CT.log and the failed list already, from CreateHook)
+    if (q.StuckOn)
+    {
+      util::log::Warning("Hooks: %s was to be off with %s, but MinHook couldn't turn it off again (MH_STATUS 0x%X): it stays on",
+        q.Name.c_str(), queued[q.By].Name.c_str(), q.Status);
+      continue;
+    }
+    NoteFailedHook(q.Name);
+    if (q.Why == Batch_Changed)
+      util::log::Warning("Hooks: %s left off: its first bytes changed after it was made (another program's hook?): its code is "
+        "the tools' own copy of the game's, it can't go after another hook, and turning it on would write over that one",
+        q.Name.c_str());
+    else if (q.Why == Batch_Unreadable)
+      util::log::Warning("Hooks: %s left off: its first bytes can't be read any more", q.Name.c_str());
+    else if (q.Why == Batch_RemakeFailed)
+      util::log::Warning("Hooks: %s left off: its first bytes changed after it was made (another program's hook?), and it "
+        "couldn't be made again on top of that hook (%s: MH_STATUS 0x%X error code 0x%X)", q.Name.c_str(),
+        steps[q.Step >= 1 && q.Step <= 3 ? q.Step : 0], q.Status, q.Error);
+    else if (q.Why == Batch_GroupOff)
+      util::log::Warning("Hooks: %s off too: another of its group (%s) is off", q.Name.c_str(), queued[q.By].Name.c_str());
+    else if (q.Why == Batch_NeedsOff)
+      util::log::Warning("Hooks: %s off too: it can't be on without %s, which is off", q.Name.c_str(),
+        queued[q.By].Name.c_str());
+    else
+      util::log::Error("Could not enable %s hook. MH_STATUS 0x%X error code 0x%X", q.Name.c_str(), q.Status, q.Error);
+  }
+  long long now = QpcNow();
+  if (applying)
+  {
+    ++t_BatchGoes;
+    t_BatchApply += took;
+    t_BatchLongest = (std::max)(t_BatchLongest, took);
+  }
+  t_BatchTogether += on - alone;
+  t_BatchAlone += alone;
+  t_BatchRemade += remade;
+  t_BatchOff += off + stopped;
+  if (!t_BatchFirst)
+    t_BatchFirst = openedAt;
+  t_BatchLast = now;
+  if (util::DiagnosticsOn())
+    util::log::Write("Hooks (diagnostic): %s: %d turned on together in %.1f ms (one MinHook apply), %.0f ms after the batch "
+      "began; %d one by one, %d made again after another program's hook, %d left off", what, on - alone, QpcMs(took),
+      QpcMs(now - openedAt), alone, remade, off + stopped);
+}
+
+namespace
+{
+  // util::hooks::Init's batches: the hooks it makes on meanwhile are made at
+  // once and turned on together when the outermost one ends (Commit, or its
+  // scope). what: its name in CT.log
+  class HookBatch
+  {
+  public:
+    explicit HookBatch(char const* what) : m_What(what), m_Open(true)
+    {
+      if (t_HookBatchDepth++ == 0)
+        t_HookBatchOpened = QpcNow();
+    }
+    ~HookBatch()
+    {
+      Commit();
+    }
+    void Commit()
+    {
+      if (!m_Open)
+        return;
+      m_Open = false;
+      if (--t_HookBatchDepth == 0)
+        CommitQueuedHooks(m_What, t_HookBatchOpened);
+    }
+    HookBatch(HookBatch const&) = delete;
+    HookBatch& operator=(HookBatch const&) = delete;
+  private:
+    char const* m_What;
+    bool m_Open;
+  };
+
+  // One line at the end of util::hooks::Init (not a diagnostic one): how its hooks went on
+  void LogStartHookBatches()
+  {
+    if (!t_BatchGoes && !t_BatchAlone && !t_BatchOff)
+      return;
+    util::log::Write("Hooks: %d of the start's own hooks (dxgi's Present, user32's cursor functions, the game's code) went on "
+      "together in %d MinHook applies (%.0f ms in all, the longest %.0f ms; one by one, each hook was an apply of its own), "
+      "%.2f s from the first batch's start to the last one's end; %d went on by themselves, %d were made again after another "
+      "program's hook, %d were left off", t_BatchTogether, t_BatchGoes, QpcMs(t_BatchApply), QpcMs(t_BatchLongest),
+      QpcMs(t_BatchLast - t_BatchFirst) / 1000.0, t_BatchAlone, t_BatchRemade, t_BatchOff);
+  }
+}
+
 // MH_CreateHook, and when MinHook has no room left for the trampoline, again
 // with one more spare unit next to the game released (see m_SpareHookSpace)
 static MH_STATUS MinHookCreate(LPVOID target, LPVOID detour, LPVOID* original)
@@ -14042,14 +20167,17 @@ static MH_STATUS MinHookCreate(LPVOID target, LPVOID detour, LPVOID* original)
 
 // Creates a normal function hook with MinHook,
 // which places a jmp instruction at the start of the function.
-// True when it's made and added to the list (what CreateGameHook gives back)
+// True when it's made and added to the list (what CreateGameHook gives back).
+// group: in util::hooks::Init's batch, see HookGroup / NeedsGroup
 template <typename T>
-static bool CreateHook(std::string const& name, __int64 target, PVOID hook, T original, bool enable = true)
+static bool CreateHook(std::string const& name, __int64 target, PVOID hook, T original, bool enable = true,
+  unsigned group = 0)
 {
   if (!target)
   {
     util::log::Error("Could not create %s hook, target address is unknown", name.c_str());
     NoteFailedHook(name);
+    NoteGroupHookNotMade(name.c_str(), group);
     return false;
   }
 
@@ -14059,12 +20187,16 @@ static bool CreateHook(std::string const& name, __int64 target, PVOID hook, T or
   {
     util::log::Error("Could not create %s hook. MH_STATUS 0x%X error code 0x%X", name.c_str(), result, GetLastError());
     NoteFailedHook(name);
+    NoteGroupHookNotMade(name.c_str(), group);
     return false;
   }
 
   // enable false: made, the game's code left as it is until it's turned on
-  // (its trampoline, *original, works either way)
-  result = enable ? MH_EnableHook((LPVOID)target) : MH_OK;
+  // (its trampoline, *original, works either way). Inside a HookBatch
+  // (util::hooks::Init's) on with the batch's others at its end, made again
+  // with the same detour and *original if another program hooks it meanwhile
+  // (a made-off one is never queued)
+  result = enable ? EnableOrQueue(name.c_str(), (LPVOID)target, group, hook, pOriginal) : MH_OK;
   if (result != MH_OK)
   {
     util::log::Error("Could not enable %s hook. MH_STATUS 0x%X error code 0x%X", name.c_str(), result, GetLastError());
@@ -14233,6 +20365,9 @@ static void HookFarFlares()
   for (; made < (int)_countof(sites); ++made)
     if ((status = MinHookCreate(sites[made].pTarget, sites[made].pCave, &g_FlareTrampolines[made])) != MH_OK)
       break;
+  // (on at once, not in util::hooks::Init's batch: a cave can't be made again
+  // on top of another program's hook, so the tools' caves go on as before
+  // batches)
   int enabled = 0;
   if (made == (int)_countof(sites))
     for (; enabled < made; ++enabled)
@@ -14242,6 +20377,7 @@ static void HookFarFlares()
   {
     for (int i = 0; i < made; ++i)
     {
+      ForgetQueued(sites[i].pTarget);
       MH_DisableHook(sites[i].pTarget);
       MH_RemoveHook(sites[i].pTarget);
     }
@@ -14268,6 +20404,7 @@ static void HookFarFlares()
   status = MinHookCreate(pSkipAt, pCave + FlareCaveSkip, &g_FlareSkipTrampoline);
   if (status == MH_OK)
   {
+    // (on at once, as the three sites: made only once they are on)
     status = MH_EnableHook(pSkipAt);
     if (status != MH_OK)
       MH_RemoveHook(pSkipAt);
@@ -14300,13 +20437,49 @@ static void HookFarFlares()
 // 0x143702B9C, the code there checked first) uses 6 for that copy: a whole
 // cubemap a frame, still no more than the caller's room. Off, it does
 // exactly what the game's code does.
+//
+// A frame plans the faces twice (2026-11-22, Research_Cubemaps section 6):
+// the view set's build 0x1431D8340 calls the planner (through 0x14374E490)
+// before the main views (0x1431D8604, its views appended to the frame's view
+// list, + 0x9C40 .. + 0x9C48 of the view set, from the index it noted at
+// [rsp + 0x38]) and again after them (0x1431D8874), and the second call's
+// views are copied back over the first call's (0x1431D887B). The faces the
+// channel is given are what the second call returns (channel + 0x0C, written
+// at 0x143702C19), and the capture's state goes on by that many at the
+// frame's dispatch (0x1436E9F61), which also clears it (0x1436E9F71).
+// Two things went wrong with more than one face a frame (the tools' whole
+// cubemap a frame since 2026-10-23; the game's own setting is 1):
+// - The game's copy back has its destination fixed (r14 = the index x 0x1C20
+//   once, 0x1431D887F; only the source moves, 0x1431D889E): every one of the
+//   second call's views went onto the first call's first entry, so the
+//   batch's first face was never drawn (its last drawn twice), while the
+//   capture went on by all of them: each cubemap captured a whole one a frame
+//   kept the last volume's picture on its first face. The ReflectionFacesCopy
+//   cave makes the destination move with the source (and ends the loop at the
+//   list's end).
+// - A switch between the two calls (the askers are set from the game thread,
+//   the planner runs on the render thread) gave the second call more faces
+//   than the first had entries for. Now a call that finds the channel already
+//   given faces this frame (+ 0x0C not 0: only the frame's second call, the
+//   dispatch clears it) gives it that many again, whatever the askers: the
+//   two calls always agree, and a switch takes effect at the next frame's
+//   first call.
+// While the level has paused the reflections (the manager's copy of
+// LocalIBLPauseRefreshes, + 0x96D8: the dispatch returns before it takes the
+// faces, 0x1436E9EBA, so + 0x0C stays as it was) the cave does exactly the
+// game's (r10 is the manager there, 0x143702AA9).
 namespace
 {
   const __int64 ReflectionFacesRva = 0x3702B9C;   // cmp eax, ecx; cmovb ecx, eax
-  const int ReflectionCaveFlag = 0x40;
+  const __int64 ReflectionCopyRva = 0x31D889E;    // add rdi, 0x1C20 (the copy back's source moves on)
+  const int ReflectionCaveAskers = 0x80;          // LONG: a bit for each asker that wants a whole cubemap a frame
+  const int ReflectionCaveBack = 0x88;            // the faces cave's way back (after the game's two instructions)
+  const int ReflectionCopyCave = 0x100;           // the copy back's cave
+  const int ReflectionCopyBack = 0x180;           // its way back (the loop's dec rsi)
 
   BYTE* g_ReflectionCave = nullptr;
   LPVOID g_ReflectionTrampoline = nullptr;
+  LPVOID g_ReflectionCopyTrampoline = nullptr;
 }
 
 static bool IsReflectionFacesCode(BYTE const* pBase)
@@ -14314,18 +20487,62 @@ static bool IsReflectionFacesCode(BYTE const* pBase)
   // mov eax, [r10 + 0x96DC]; cmovb ecx, [rsp + 0x70]; cmp eax, ecx; cmovb ecx, eax; sub edx, r8d; mov eax, edx
   static const BYTE code[] = { 0x41, 0x8B, 0x82, 0xDC, 0x96, 0x00, 0x00, 0x0F, 0x42, 0x4C, 0x24, 0x70, 0x39, 0xC8, 0x0F, 0x42,
     0xC8, 0x44, 0x29, 0xC2, 0x89, 0xD0 };
-  return memcmp(pBase + ReflectionFacesRva - 12, code, sizeof(code)) == 0;
+  // rbx = the channel's record (mov ecx, r9d; lea rax, [rcx + 6]; shl rax, 4; lea rbx, [rax + r10]), its faces
+  // + 0x0C cleared and then set by the planner (mov dword [rbx + 0xC], 0 ... mov [rbx + 0xC], eax)
+  static const BYTE channel[] = { 0x44, 0x89, 0xC9, 0x48, 0x8D, 0x41, 0x06, 0x48, 0xC1, 0xE0, 0x04, 0x4A, 0x8D, 0x1C, 0x10 };
+  static const BYTE cleared[] = { 0xC7, 0x43, 0x0C, 0x00, 0x00, 0x00, 0x00 };
+  static const BYTE given[] = { 0x89, 0x43, 0x0C };
+  // the dispatch's advance: the faces taken (mov ecx, [rdi + 0x6C]) and cleared (mov [rdi + 0x6C], r15d), and its
+  // early way out while the level has paused them (cmp byte [rcx + 0x96D8], 0)
+  static const BYTE taken[] = { 0x8B, 0x4F, 0x6C, 0x83, 0xF9, 0x06 };
+  static const BYTE taken0[] = { 0x44, 0x89, 0x7F, 0x6C };
+  static const BYTE paused[] = { 0x80, 0xB9, 0xD8, 0x96, 0x00, 0x00, 0x00 };
+  // the planner's manager in r10 (mov r10, rcx)
+  static const BYTE manager[] = { 0x49, 0x89, 0xCA };
+  // the copy back (0x1431D887B): mov ecx, [rsp + 0x38]; imul r14, rcx, 0x1C20; lea rdi, [rbp + 0x20]; mov esi, eax;
+  // then the loop: mov rcx, [rbx + 0x9C40]; add rcx, r14; mov rdx, rdi; call 0x1431D0F40; add rdi, 0x1C20; dec rsi;
+  // jne (the loop)
+  static const BYTE copy[] = { 0x8B, 0x4C, 0x24, 0x38, 0x4C, 0x69, 0xF1, 0x20, 0x1C, 0x00, 0x00, 0x48, 0x8D, 0x7D, 0x20, 0x89,
+    0xC6, 0x48, 0x8B, 0x8B, 0x40, 0x9C, 0x00, 0x00, 0x4C, 0x01, 0xF1, 0x48, 0x89, 0xFA, 0xE8, 0xA2, 0x86, 0xFF, 0xFF, 0x48, 0x81,
+    0xC7, 0x20, 0x1C, 0x00, 0x00, 0x48, 0xFF, 0xCE, 0x75, 0xE2 };
+  return memcmp(pBase + ReflectionFacesRva - 12, code, sizeof(code)) == 0 &&
+    memcmp(pBase + 0x3702B36, channel, sizeof(channel)) == 0 && memcmp(pBase + 0x3702BD6, cleared, sizeof(cleared)) == 0 &&
+    memcmp(pBase + 0x3702C19, given, sizeof(given)) == 0 && memcmp(pBase + 0x36E9F61, taken, sizeof(taken)) == 0 &&
+    memcmp(pBase + 0x36E9F71, taken0, sizeof(taken0)) == 0 && memcmp(pBase + 0x36E9EBA, paused, sizeof(paused)) == 0 &&
+    memcmp(pBase + 0x3702AA9, manager, sizeof(manager)) == 0 && memcmp(pBase + 0x31D887B, copy, sizeof(copy)) == 0;
 }
 
-void util::hooks::SetReflectionCatchUp(bool on)
+bool util::hooks::SetReflectionCatchUp(bool on, int asker)
 {
-  if (g_ReflectionCave)
-    *(volatile BYTE*)(g_ReflectionCave + ReflectionCaveFlag) = on ? 1 : 0;
+  BYTE* cave = ReadCave(g_ReflectionCave);
+  if (!cave || asker < 0 || asker > 30)
+    return false;
+  volatile LONG* pAskers = (volatile LONG*)(cave + ReflectionCaveAskers);
+  LONG bit = 1L << asker;
+  if (on)
+    InterlockedOr(pAskers, bit);
+  else
+    InterlockedAnd(pAskers, ~bit);
+  return true;
 }
 
-// The cave (see above): with the flag on eax = 6, then the game's two
-// instructions and back. eax is written again two instructions after
-// (0x143702BA4), the flags come from the game's own cmp.
+bool util::hooks::ReflectionCatchUpHooked()
+{
+  return ReadCave(g_ReflectionCave) != nullptr;
+}
+
+// The caves (see above), in one page.
+// Faces (from 0x143702B9C): paused by the level, the game's own; the channel
+// already given faces this frame, that many again; else with an asker on
+// eax = 6; then the game's two instructions and back. eax is written again
+// two instructions after (0x143702BA4), the flags come from the game's own
+// sub there.
+// Copy back (from 0x1431D889E, in place of the game's add rdi, 0x1C20): the
+// destination (r14) moves on with the source; past the view list's end the
+// loop ends (rsi = 1 before its dec rsi). rax is free there (the copy's call
+// has just set it, nothing reads it before the next call or after the loop,
+// 0x1431D88BF); the flags come from the dec.
+// The copy back is hooked first: whole cubemaps a frame are only safe with it.
 static void HookReflectionFaces()
 {
   BYTE* pBase = (BYTE*)g_gameHandle;
@@ -14344,20 +20561,76 @@ static void HookReflectionFaces()
   }
   BYTE* p = pCave;
   auto put = [&](std::initializer_list<BYTE> bytes) { for (BYTE b : bytes) *p++ = b; };
-  BYTE* pFlag = pCave + ReflectionCaveFlag;
-  put({ 0x80, 0x3D }); int rel = (int)(pFlag - (p + 5)); memcpy(p, &rel, 4); p += 4; put({ 0x00 });  // cmp byte [flag], 0
-  put({ 0x74, 0x05 });                                                                              // je (past the mov)
-  put({ 0xB8, 0x06, 0x00, 0x00, 0x00 });                                                            // mov eax, 6
-  put({ 0x39, 0xC8 });                                                                              // cmp eax, ecx
-  put({ 0x0F, 0x42, 0xC8 });                                                                        // cmovb ecx, eax
-  put({ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 });                                                      // jmp [back]
+  // rel32 to a slot of the cave, from the end of the instruction (`after` bytes past the rel32)
+  auto rip = [&](int slot, int after) { int rel = (int)(pCave + slot - (p + 4 + after)); memcpy(p, &rel, 4); p += 4; };
+  // The faces
+  put({ 0x41, 0x80, 0xBA, 0xD8, 0x96, 0x00, 0x00, 0x00 });    // cmp byte [r10 + 0x96D8], 0 (paused by the level)
+  put({ 0x75, 0x00 });                                        // jne game (its distance below)
+  BYTE* pPausedJump = p;
+  put({ 0x83, 0x7B, 0x0C, 0x00 });                            // cmp dword [rbx + 0xC], 0 (faces given this frame)
+  put({ 0x75, 0x00 });                                        // jne given (its distance below)
+  BYTE* pGivenJump = p;
+  put({ 0x83, 0x3D }); rip(ReflectionCaveAskers, 1); put({ 0x00 });   // cmp dword [askers], 0
+  put({ 0x74, 0x05 });                                        // je game (past the mov)
+  put({ 0xB8, 0x06, 0x00, 0x00, 0x00 });                      // mov eax, 6
+  BYTE* pGame = p;
+  put({ 0x39, 0xC8 });                                        // game: cmp eax, ecx
+  put({ 0x0F, 0x42, 0xC8 });                                  // cmovb ecx, eax
+  put({ 0xFF, 0x25 }); rip(ReflectionCaveBack, 0);            // jmp [back]
+  BYTE* pGiven = p;
+  put({ 0x8B, 0x43, 0x0C });                                  // given: mov eax, [rbx + 0xC]
+  put({ 0x39, 0xC8 });                                        // cmp eax, ecx
+  put({ 0x0F, 0x42, 0xC8 });                                  // cmovb ecx, eax
+  put({ 0xFF, 0x25 }); rip(ReflectionCaveBack, 0);            // jmp [back]
+  pPausedJump[-1] = (BYTE)(pGame - pPausedJump);
+  pGivenJump[-1] = (BYTE)(pGiven - pGivenJump);
+  bool fits = p - pCave <= ReflectionCaveAskers && pGame - pPausedJump <= 0x7F && pGiven - pGivenJump <= 0x7F;
+  // The copy back
+  p = pCave + ReflectionCopyCave;
+  put({ 0x48, 0x81, 0xC7, 0x20, 0x1C, 0x00, 0x00 });          // add rdi, 0x1C20 (the game's: the next source)
+  put({ 0x49, 0x81, 0xC6, 0x20, 0x1C, 0x00, 0x00 });          // add r14, 0x1C20 (the next destination)
+  put({ 0x48, 0x8B, 0x83, 0x48, 0x9C, 0x00, 0x00 });          // mov rax, [rbx + 0x9C48] (the list's end)
+  put({ 0x48, 0x2B, 0x83, 0x40, 0x9C, 0x00, 0x00 });          // sub rax, [rbx + 0x9C40] (its size in bytes)
+  put({ 0x49, 0x39, 0xC6 });                                  // cmp r14, rax
+  put({ 0x72, 0x05 });                                        // jb (past the mov: there's a next entry)
+  put({ 0xBE, 0x01, 0x00, 0x00, 0x00 });                      // mov esi, 1 (the dec ends the loop)
+  put({ 0xFF, 0x25 }); rip(ReflectionCopyBack, 0);            // jmp [back]
+  fits &= p - pCave <= ReflectionCopyBack;
+  if (!fits)
+  {
+    VirtualFree(pCave, 0, MEM_RELEASE);
+    util::log::Warning("The reflection captures' code didn't fit its cave, reflections catch up at the game's pace");
+    return;
+  }
   __int64 back = (__int64)(pBase + ReflectionFacesRva + 5);
-  memcpy(p, &back, 8);
-  *pFlag = 0;
+  memcpy(pCave + ReflectionCaveBack, &back, 8);
+  __int64 copyBack = (__int64)(pBase + ReflectionCopyRva + 7);
+  memcpy(pCave + ReflectionCopyBack, &copyBack, 8);
+  *(volatile LONG*)(pCave + ReflectionCaveAskers) = 0;
   FlushInstructionCache(GetCurrentProcess(), pCave, 0x1000);
 
+  BYTE* pCopyTarget = pBase + ReflectionCopyRva;
+  MH_STATUS status = MinHookCreate(pCopyTarget, pCave + ReflectionCopyCave, &g_ReflectionCopyTrampoline);
+  // (on at once, not with util::hooks::Init's batch: the faces' hook below is
+  // queued only once this one is on, so it can never be on without it)
+  if (status == MH_OK && (status = MH_EnableHook(pCopyTarget)) != MH_OK)
+    MH_RemoveHook(pCopyTarget);
+  if (status != MH_OK)
+  {
+    util::log::Warning("The reflection captures' copy couldn't be changed (MH_STATUS 0x%X), reflections catch up at the game's "
+      "pace", status);
+    return;
+  }
+  util::hooks::Hook copyInfo{ 0 };
+  copyInfo.Address = (__int64)pCopyTarget;
+  copyInfo.Type = util::hooks::HookType::MinHook;
+  copyInfo.Enabled = true;
+  NoteCreatedHook("ReflectionFacesCopy", copyInfo);
+  util::log::Ok("Hooked ReflectionFacesCopy at 0x%I64X", (__int64)pCopyTarget);
+
   BYTE* pTarget = pBase + ReflectionFacesRva;
-  MH_STATUS status = MinHookCreate(pTarget, pCave, &g_ReflectionTrampoline);
+  status = MinHookCreate(pTarget, pCave, &g_ReflectionTrampoline);
+  // (on at once, as ReflectionFacesCopy: the tools' caves aren't in util::hooks::Init's batch)
   if (status == MH_OK && (status = MH_EnableHook(pTarget)) != MH_OK)
     MH_RemoveHook(pTarget);
   if (status != MH_OK)
@@ -14372,6 +20645,671 @@ static void HookReflectionFaces()
   NoteCreatedHook("ReflectionFaces", info);
   util::log::Ok("Hooked ReflectionFaces at 0x%I64X", (__int64)pTarget);
   g_ReflectionCave = pCave;
+}
+
+// Reflection cubemaps: 64 instead of 32 (see Cubes64Swap's comment)
+typedef void(__fastcall* tCubeArrayCreate)(__int64 manager, unsigned int resolution, unsigned char flag, unsigned char compute);
+typedef void(__fastcall* tCubeFilter)(__int64 manager, __int64 context, __int64 cube, BYTE* pVolume, __int64 setup);
+typedef void(__fastcall* tMainViewsBuild)(__int64 worldRenderer, __int64 views, __int64 a3, __int64 a4, __int64 a5);
+typedef void(__fastcall* tCaptureSettingsApply)(__int64 capture, __int64 a2, __int64 a3, __int64 a4, __int64 a5, __int64 a6);
+tCubeArrayCreate oCubeArrayCreate = nullptr;
+tCubeFilter oCubeFilter = nullptr;
+tMainViewsBuild oMainViewsBuild = nullptr;
+tCaptureSettingsApply oCaptureSettingsApply = nullptr;
+
+namespace
+{
+  const __int64 CubeArrayCreateRva = 0x36E6260;
+  const __int64 CubeFilterRva = 0x36ECF40;
+  // The array's sizes, chosen by two caves for the manager being made (r15 there, 0x1436E6290): the target manager's
+  // array gets 64 cubes and 384 slices a mip UAV, any other the game's 32 and 192. No code is changed while the game
+  // runs, so another thread making another manager's array meanwhile gets the game's own.
+  const __int64 CubeCountRva = 0x36E6761;        // mov dword [rsp + 0x7C], 0x20 (8 bytes): the array's cubes
+  const __int64 CubeSlicesRva = 0x36E6821;       // mov dword [rsp + 0x7C], 0xC0; mov qword [rbp - 0x60], 0xC0 (16 bytes)
+  const int CubeCaveSlices = 0x80;               // the slices' cave in the page (the count's at 0)
+  const int CubeCaveTargets = 0x100;             // CubeCaveTargetCount qwords: managers whose array is being made with 64
+  const int CubeCaveTargetCount = 4;             // (each making claims one, so two at once on two threads don't mix)
+  const int CubeCaveCountBack = 0x120;           // qword: after the count's instruction
+  const int CubeCaveSlicesBack = 0x128;          // qword: after the slices' two
+  const __int64 MainViewsBuildRva = 0x372D9B0;   // the world renderer's build of the frame's views (its vtable's + 0x18)
+  const __int64 CaptureSettingsApplyRva = 0x3709110;   // the captures' settings apply (capture object, ...), from 0x14375C131
+  const __int64 RenderDeviceRva = 0x2563300;     // [ ]: the render device; its vtable's + 0x60 gives its info
+  const __int64 VolumeListRva = 0x2568CE0;       // [ ]: the reflection volumes (+ 0xD8 .. + 0xE0, 0xD0 each)
+  const int ManagerResolution = 0x96E0;          // the manager's stored resolution (the apply's compare, 0x1437092DF)
+  const int WorldRendererSetUpAgain = 0x208;     // set: this build re-applies the settings (0x14372DC82, 0x14372E3DB)
+  const int WorldRendererCaptures = 0x8C8;
+  const int CaptureObjectManager = 0x08;
+  const int MainViewsCount = 0x14;               // the build's views (its rdx, 0x1431D8811): their count (0x1431D87E9)
+
+  BYTE* g_CubeCave = nullptr;
+  LPVOID g_CubeCountTrampoline = nullptr;
+  LPVOID g_CubeSlicesTrampoline = nullptr;
+  std::atomic<unsigned int> g_CubeFilterSkips{ 0 };
+  bool g_CubeFilterSkipLogged = false;
+  bool g_Cubes64PokeKnown = false;               // the build's and the apply's hooks on, their code as read
+  std::atomic<__int64> g_Cubes64PokeAsked{ 0 };  // the manager the camera update asks to be made again (see the poke)
+  std::atomic<__int64> g_Cubes64ForceApply{ 0 }; // the manager whose next settings apply sees its resolution changed
+
+  bool IsCubes64Code(BYTE const* pBase)
+  {
+    // the array's making: its start, the manager and the compute flag kept (mov r15, rcx; ...; movzx r12d, r9b), the device's
+    // info asked and its cube arrays tested (mov rax, [rcx]; call [rax + 0x60]; mov ecx, 3; mov edx, 6; cmp byte [rax + 0x55], 0),
+    // the two sizes' instructions, and the device read from its global there (mov rcx, [rip -> 0x142563300])
+    static const BYTE start[] = { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 };
+    static const BYTE keep[] = { 0x49, 0x89, 0xCF, 0x89, 0xD1, 0x45, 0x0F, 0xB6, 0xE1 };
+    static const BYTE caps[] = { 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x60, 0xB9, 0x03, 0x00, 0x00, 0x00, 0xBA, 0x06, 0x00, 0x00, 0x00, 0x80,
+      0x78, 0x55, 0x00 };
+    static const BYTE count[] = { 0xC7, 0x44, 0x24, 0x7C, 0x20, 0x00, 0x00, 0x00 };
+    static const BYTE slices[] = { 0xC7, 0x44, 0x24, 0x7C, 0xC0, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x45, 0xA0, 0xC0, 0x00, 0x00, 0x00 };
+    static const BYTE device[] = { 0x48, 0x8B, 0x0D };
+    // the filtering: its start (mov [rsp + 0x18], rbx; push rbp ... sub rsp, 0x30; mov rdi, rdx; mov rsi, rcx; mov rdx, r8;
+    // mov rcx, rdi; mov r12, r9), its path test (cmp byte [rsi + 0x96EB], 0; je) and the pixel path's slot read
+    static const BYTE filter[] = { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x30,
+      0x48, 0x89, 0xD7, 0x48, 0x89, 0xCE, 0x4C, 0x89, 0xC2, 0x48, 0x89, 0xF9, 0x4D, 0x89, 0xCC };
+    static const BYTE path[] = { 0x80, 0xBE, 0xEB, 0x96, 0x00, 0x00, 0x00, 0x74, 0x2F };
+    static const BYTE slot[] = { 0x41, 0x0F, 0xB7, 0x84, 0x24, 0x90, 0x00, 0x00, 0x00 };
+    // the slot stack and frames as the constructor makes them, the pop, the push and the frames' write
+    static const BYTE stack[] = { 0x48, 0x8D, 0x41, 0x20, 0x48, 0x89, 0x41, 0x08, 0x48, 0x89, 0x01, 0x48, 0x83, 0xC0, 0x40, 0x48,
+      0x89, 0x41, 0x10 };
+    static const BYTE frames[] = { 0x8D, 0x87, 0x50, 0x96, 0x00, 0x00, 0x48, 0x89, 0x87, 0x38, 0x96, 0x00, 0x00, 0x48, 0x89, 0x87,
+      0x30, 0x96, 0x00, 0x00, 0x48, 0x83, 0xE8, 0x80, 0x48, 0x89, 0x87, 0x40, 0x96, 0x00, 0x00 };
+    static const BYTE pop[] = { 0x48, 0x8B, 0x43, 0x08, 0x0F, 0xB7, 0x50, 0xFE, 0x48, 0x83, 0xC0, 0xFE };
+    static const BYTE push[] = { 0x48, 0x8B, 0x49, 0x08, 0x48, 0x8D, 0x41, 0x02, 0x49, 0x89, 0x42, 0x08 };
+    static const BYTE write[] = { 0x48, 0x8B, 0x86, 0x30, 0x96, 0x00, 0x00, 0x44, 0x89, 0x2C, 0x88 };
+    // a slot given back (the release 0x1436FF2B0: slot 0xFFFF, flags & ~6, | 4) and a volume's removal (0x1436FFB60: the
+    // channel count from the device's info + 0x34, each channel's record and the Dynamic one compared, its Enlighten job)
+    static const BYTE releaseSlot[] = { 0x66, 0x42, 0x89, 0x9C, 0x09, 0x90, 0x00, 0x00, 0x00 };
+    static const BYTE releaseAnd[] = { 0x41, 0x83, 0xA4, 0x09, 0xC0, 0x00, 0x00, 0x00, 0xF9 };
+    static const BYTE releaseOr[] = { 0x41, 0x83, 0x8C, 0x01, 0xC0, 0x00, 0x00, 0x00, 0x04 };
+    static const BYTE removeChannels[] = { 0x44, 0x8B, 0x60, 0x34 };
+    static const BYTE removeRecord[] = { 0x66, 0x39, 0x6F, 0xF8, 0x75, 0x21, 0x8B, 0x17 };
+    static const BYTE removeDynamic[] = { 0x66, 0x39, 0x6F, 0x38 };
+    int rel;
+    memcpy(&rel, pBase + 0x36E6786, 4);
+    return !memcmp(pBase + CubeArrayCreateRva, start, sizeof(start)) && !memcmp(pBase + 0x36E6290, keep, sizeof(keep)) &&
+      !memcmp(pBase + 0x36E6721, caps, sizeof(caps)) && !memcmp(pBase + CubeCountRva, count, sizeof(count)) &&
+      !memcmp(pBase + CubeSlicesRva, slices, sizeof(slices)) && !memcmp(pBase + 0x36E6783, device, sizeof(device)) &&
+      0x36E678A + rel == RenderDeviceRva && !memcmp(pBase + CubeFilterRva, filter, sizeof(filter)) &&
+      !memcmp(pBase + 0x36ECFA8, path, sizeof(path)) && !memcmp(pBase + 0x36ECFE8, slot, sizeof(slot)) &&
+      !memcmp(pBase + 0x36DF4AF, stack, sizeof(stack)) && !memcmp(pBase + 0x36DF640, frames, sizeof(frames)) &&
+      !memcmp(pBase + 0x36E46C0, pop, sizeof(pop)) && !memcmp(pBase + 0x36FF2F9, push, sizeof(push)) &&
+      !memcmp(pBase + 0x36EA035, write, sizeof(write)) && !memcmp(pBase + 0x36FF32D, releaseSlot, sizeof(releaseSlot)) &&
+      !memcmp(pBase + 0x36FF368, releaseAnd, sizeof(releaseAnd)) && !memcmp(pBase + 0x36FF3A6, releaseOr, sizeof(releaseOr)) &&
+      !memcmp(pBase + 0x36FFB8D, removeChannels, sizeof(removeChannels)) &&
+      !memcmp(pBase + 0x36FFBAF, removeRecord, sizeof(removeRecord)) &&
+      !memcmp(pBase + 0x36FFBD6, removeDynamic, sizeof(removeDynamic));
+  }
+
+  // The settings re-apply the poke sets off (see ReflectionCubes64Poke): the build's start and its place in the world
+  // renderer's vtable, the views' count it's given (mov [rbp - 0x4C], edx; lea rdx, [rbp - 0x60]; call [rax + 0x18]),
+  // the device callback's flag (mov byte [rcx + 0x208], 1), the build's test of it and its clearing before the
+  // re-apply's call chain (0x14375BD60 -> 0x143709110 -> 0x143709170), the apply's start, its two resolution compares
+  // (cmp [rbx + 0x96E0], edi) and its store of the settings (movups [rbx + 0x96D8], xmm0)
+  bool IsCubes64PokeCode(BYTE const* pBase)
+  {
+    static const BYTE build[] = { 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x68,
+      0xF0, 0xFF, 0xFF };
+    static const BYTE viewsCount[] = { 0x89, 0x55, 0xB4 };
+    static const BYTE viewsCall[] = { 0x48, 0x8D, 0x55, 0xA0, 0xFF, 0x50, 0x18 };
+    static const BYTE apply[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0x44, 0x24, 0x60, 0x48, 0x8B };
+    static const BYTE set[] = { 0xC6, 0x81, 0x08, 0x02, 0x00, 0x00, 0x01 };
+    static const BYTE test[] = { 0x80, 0xBF, 0x08, 0x02, 0x00, 0x00, 0x00 };
+    static const BYTE clear[] = { 0xC6, 0x87, 0x08, 0x02, 0x00, 0x00, 0x00 };
+    static const BYTE compare[] = { 0x39, 0xBB, 0xE0, 0x96, 0x00, 0x00 };
+    static const BYTE store[] = { 0x0F, 0x11, 0x83, 0xD8, 0x96, 0x00, 0x00 };
+    auto calls = [&](__int64 site, __int64 target)
+    {
+      int rel;
+      memcpy(&rel, pBase + site + 1, 4);
+      return pBase[site] == 0xE8 && site + 5 + rel == target;
+    };
+    return !memcmp(pBase + MainViewsBuildRva, build, sizeof(build)) &&
+      *(__int64 const*)(pBase + 0x1BFAC80 + 0x18) == (__int64)(pBase + MainViewsBuildRva) &&
+      !memcmp(pBase + 0x31D87E9, viewsCount, sizeof(viewsCount)) && !memcmp(pBase + 0x31D8811, viewsCall, sizeof(viewsCall)) &&
+      !memcmp(pBase + CaptureSettingsApplyRva, apply, sizeof(apply)) && !memcmp(pBase + 0x375692F, set, sizeof(set)) &&
+      !memcmp(pBase + 0x372DC82, test, sizeof(test)) && !memcmp(pBase + 0x372E3DB, clear, sizeof(clear)) &&
+      calls(0x372E47E, 0x375BD60) && calls(0x375C131, CaptureSettingsApplyRva) && calls(0x3709144, 0x3709170) &&
+      calls(0x370936F, CubeArrayCreateRva) && !memcmp(pBase + 0x37092DF, compare, sizeof(compare)) &&
+      !memcmp(pBase + 0x370933F, compare, sizeof(compare)) && !memcmp(pBase + 0x3709417, store, sizeof(store));
+  }
+
+  // The render device's info (what the array's making asks, 0x1436E6721), or 0
+  __int64 CubeDeviceInfo()
+  {
+    __try
+    {
+      __int64 device = *(__int64 const*)((__int64)g_gameHandle + RenderDeviceRva);
+      if (!device)
+        return 0;
+      typedef __int64(__fastcall* tDeviceInfo)(__int64);
+      tDeviceInfo info = *(tDeviceInfo*)(*(__int64 const*)device + 0x60);
+      return info(device);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return 0;
+    }
+  }
+
+  // The device can make cube arrays (+ 0x55, as the array's making tests)
+  bool CubeArraysSupported()
+  {
+    __int64 info = CubeDeviceInfo();
+    __try
+    {
+      return info && *(BYTE const*)(info + 0x55) != 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return false;
+    }
+  }
+
+  // The volume list's count from its begin and end (0xD0 each): 0 for no list or an empty one, -1 if it can't be read.
+  // Only volumes in this list hold slots (the pop writes the slot to the list's volume, 0x1436E46DE); the list is made
+  // before the capture manager and freed after it (the world renderer, 0x14371D31C / 0x14371FDB3), and a volume's
+  // removal releases its slot but never shrinks the list (0x1436FFB60; the 2026-11-25 review). So no list or an empty
+  // one means no volume holds a slot.
+  int VolumeListCount(__int64 list, BYTE const* pBegin, BYTE const* pEnd)
+  {
+    if (!list || pBegin == pEnd)
+      return 0;
+    if (!pBegin || pEnd < pBegin || (pEnd - pBegin) % 0xD0 || (pEnd - pBegin) / 0xD0 > 20000)
+      return -1;
+    return (int)((pEnd - pBegin) / 0xD0);
+  }
+
+  // The manager's slots back to the game's 32 (before its array is made with 32 again: the tick off, or the game's own
+  // remake at a bigger resolution or on its pixel path). The build's thread, as the array's making. Every volume holding
+  // a slot of 32 or more (not a Distant one: theirs is 0) is dropped from the channels' records as the game's removal
+  // does (0x1436FFB60: each channel's record and the Dynamic one reset to { 0xFFFF, 0 ... }) and gives its slot back as
+  // the release does (0x1436FF2B0: slot 0xFFFF, flags & ~6 | 4: waiting, captured again into a slot under 32). A record
+  // with an Enlighten job (only with LocalIBLLightingUpdateCount on; 0 live) would need the game's release of it: then
+  // nothing is changed and false is returned. The game's own lists get the free slots under 32 again.
+  // No volume list or an empty one (the front end before a level's volumes are in: the playthrough 2026-11-24, where
+  // this was refused as "isn't readable" and a 512 x 512 array of 64 stayed for 10 s) means no volume holds a slot:
+  // all 32 are free.
+  bool Cubes64Unswap(__int64 manager)
+  {
+    __int64 info = CubeDeviceInfo();
+    AcquireSRWLockExclusive(&g_Cubes64Lock);
+    Cubes64Manager* pEntry = Cubes64Find(manager);
+    char const* problem = nullptr;
+    int dropped = 0, captures = 0, free = 0;
+    bool gaveBack = false;
+    __try
+    {
+      int channels = info ? *(int const*)(info + 0x34) : 0;
+      if (channels < 0 || channels > 4)
+        channels = 4;
+      __int64 list = *(__int64 const*)((__int64)g_gameHandle + VolumeListRva);
+      BYTE* pBegin = list ? *(BYTE**)(list + 0xD8) : nullptr;
+      BYTE* pEnd = list ? *(BYTE**)(list + 0xE0) : nullptr;
+      int count = VolumeListCount(list, pBegin, pEnd);
+      if (!pEntry || !pEntry->Stack || *(WORD* const*)(manager + SlotStackBottom) != pEntry->Stack)
+        problem = nullptr;   // (it hands out the game's own)
+      else if (!info)
+        problem = "the device's channels aren't known";
+      else if (count < 0)
+        problem = "the volume list isn't readable";
+      else
+      {
+        // (first: no record to drop needs an Enlighten job released)
+        for (int ch = 0; ch < channels && !problem; ++ch)
+        {
+          BYTE* pRecord = (BYTE*)(manager + 0x60 + ch * 0x10);
+          WORD volume = *(WORD*)pRecord;
+          if (volume != 0xFFFF && volume < count && *(WORD*)(pBegin + volume * 0xD0 + VolumeSlot) >= GameCubes &&
+              *(WORD*)(pBegin + volume * 0xD0 + VolumeSlot) != 0xFFFF && *(int*)(pRecord + 8) != 0)
+            problem = "a capture holds an Enlighten job";
+        }
+        if (!problem)
+        {
+          bool held[GameCubes] = {};
+          for (int i = 0; i < count; ++i)
+          {
+            BYTE* pVolume = pBegin + (__int64)i * 0xD0;
+            WORD slot = *(WORD*)(pVolume + VolumeSlot);
+            if (slot == 0xFFFF || *(int*)(pVolume + 0x94) == 3)
+              continue;
+            if (slot < GameCubes)
+            {
+              held[slot] = true;
+              continue;
+            }
+            for (int ch = 0; ch < channels; ++ch)
+              for (int record : { 0x60, 0xA0 })
+              {
+                BYTE* pRecord = (BYTE*)(manager + record + ch * 0x10);
+                if (*(WORD*)pRecord == (WORD)i)
+                {
+                  *(WORD*)pRecord = 0xFFFF;
+                  memset(pRecord + 2, 0, 14);
+                  ++captures;
+                }
+              }
+            *(WORD*)(pVolume + VolumeSlot) = 0xFFFF;
+            *(DWORD*)(pVolume + 0xC0) = (*(DWORD*)(pVolume + 0xC0) & ~6u) | 4u;
+            ++dropped;
+          }
+          // the game's inline lists: 31 .. 0 as its constructor fills them, the held ones left out
+          WORD* pInline = (WORD*)(manager + SlotStackInline);
+          for (int s = GameCubes - 1; s >= 0; --s)
+            if (!held[s])
+              pInline[free++] = (WORD)s;
+          DWORD* pFramesInline = (DWORD*)(manager + SlotFramesInline);
+          for (int s = 0; s < GameCubes; ++s)
+            pFramesInline[s] = pEntry->Frames ? pEntry->Frames[s] : 0;
+          *(DWORD**)(manager + SlotFramesBegin) = pFramesInline;
+          *(DWORD**)(manager + SlotFramesEnd) = pFramesInline + GameCubes;
+          *(DWORD**)(manager + SlotFramesRoom) = pFramesInline + GameCubes;
+          *(WORD**)(manager + SlotStackBottom) = pInline;
+          *(WORD**)(manager + SlotStackTop) = pInline + free;
+          *(WORD**)(manager + SlotStackEnd) = pInline + GameCubes;
+          gaveBack = true;
+        }
+      }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      problem = "its slot lists couldn't be read";
+      gaveBack = false;
+    }
+    ReleaseSRWLockExclusive(&g_Cubes64Lock);
+    if (problem)
+      util::log::Warning("Reflections: the 64 cubemaps can't be given back to the game's 32: %s", problem);
+    else if (gaveBack && dropped)
+      util::log::Write("Reflections: back to the game's 32 cubemaps (%d reflections gave theirs back, %d of them while being "
+        "captured; %d slots free)", dropped, captures, free);
+    else if (gaveBack)
+      util::log::Write("Reflections: back to the game's 32 cubemaps (no reflection held a slot past 31; %d slots free)", free);
+    return problem == nullptr;
+  }
+}
+
+// The array's making (the build's thread for the active manager, the client's for a new one in the world renderer's
+// constructor; see Cubes64Swap's comment): 64 if the tick is on, the compute path, cube arrays and 256 x 256 or less,
+// through the caves (the target set just for this call). A manager handing out 64 that won't have 64 now gets its
+// slots back to 32 first (Cubes64Unswap; if that can't be done, it keeps 64). A 64 array that wasn't made (+ 0x158 left
+// 0) is made again with 32. Then a new 64's slots 32 .. 63 are handed out (Cubes64Swap).
+void __fastcall hCubeArrayCreate(__int64 manager, unsigned int resolution, unsigned char flag, unsigned char compute)
+{
+  AcquireSRWLockExclusive(&g_Cubes64Lock);
+  Cubes64Manager* pEntry = Cubes64Find(manager);
+  bool handsOut64 = false;
+  __try
+  {
+    handsOut64 = pEntry && pEntry->Stack && *(WORD* const*)(manager + SlotStackBottom) == pEntry->Stack;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) {}
+  if (!pEntry)
+  {
+    pEntry = &g_Cubes64[g_Cubes64Next];
+    g_Cubes64Next = (g_Cubes64Next + 1) % Cubes64ManagerCount;
+    pEntry->Manager = manager;
+    pEntry->ArrayCubes = 0;
+    pEntry->Stack = nullptr;
+    pEntry->Frames = nullptr;
+  }
+  ReleaseSRWLockExclusive(&g_Cubes64Lock);
+  int why = 0;
+  if (!g_Cubes64Wanted.load())
+    why = Cubes64_Off;
+  else if (!g_Cubes64Hooked)
+    why = Cubes64_CodeUnwritable;
+  else if (!compute)
+    why = Cubes64_PixelFiltering;
+  else if (resolution > Cubes64MostResolution)
+    why = Cubes64_TooBig;
+  else if (!CubeArraysSupported())
+    why = Cubes64_NoCubeArrays;
+  bool more = why == 0;
+  bool keptOut = false;   // 64 kept: its slots couldn't be given back
+  if (handsOut64 && !more && !Cubes64Unswap(manager))
+  {
+    more = true;
+    keptOut = true;
+  }
+  // (a target of the caves claimed for this making: another thread making another manager's meanwhile claims its own)
+  volatile LONG64* pTarget = nullptr;
+  if (more && g_CubeCave)
+    for (int k = 0; k < CubeCaveTargetCount && !pTarget; ++k)
+      if (InterlockedCompareExchange64((volatile LONG64*)(g_CubeCave + CubeCaveTargets + 8 * k), manager, 0) == 0)
+        pTarget = (volatile LONG64*)(g_CubeCave + CubeCaveTargets + 8 * k);
+  if (more && !pTarget)
+  {
+    // (none free, or no caves: the game's 32, its 64 given back first if it has them; the guard then keeps any slot
+    // still past 31 unfiltered)
+    if (handsOut64 && !Cubes64Unswap(manager))
+      util::log::Error("Reflections: the game's cubemap array is made again with 32 while 64 are handed out (no room in the "
+        "tools' code for its making)");
+    more = false;
+    keptOut = false;
+    why = Cubes64_CodeUnwritable;
+  }
+
+  oCubeArrayCreate(manager, resolution, flag, compute);
+
+  if (pTarget)
+    InterlockedExchange64(pTarget, 0);
+  bool made = true;
+  if (more)
+  {
+    __try
+    {
+      made = *(__int64 const*)(manager + 0x158) != 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+  }
+  bool failed64 = false;
+  if (more && !made && !keptOut && (!handsOut64 || Cubes64Unswap(manager)))
+  {
+    oCubeArrayCreate(manager, resolution, flag, compute);
+    more = false;
+    why = Cubes64_NotMade;
+  }
+  else if (more && !made)
+    failed64 = true;
+  bool newly64 = more && !handsOut64;   // (a kept 64 hands its slots out already)
+  pEntry->ArrayCubes = more ? MoreCubes : GameCubes;
+  g_Cubes64Now = more ? MoreCubes : GameCubes;
+  g_Cubes64Why = more ? 0 : why;
+  static char const* const whys[] = { "", " (64 is off)", " (the game filters them with its pixel shaders here, which hold 32)",
+    " (this graphics card can't make cube arrays)", " (the game's code couldn't be changed)",
+    " (64 only at 256 x 256 or less: they'd take too much video memory)", " (an array of 64 couldn't be made)" };
+  if (failed64)
+    util::log::Error("Reflections: the game's cubemap array of 64 couldn't be made while 64 are handed out");
+  else if (keptOut)
+    util::log::Warning("Reflections: the game made its cubemap array (%u x %u) with 64 again: its 64 couldn't be given back%s",
+      resolution, resolution, whys[why]);
+  else
+    util::log::Write("Reflections: the game made its cubemap array (%u x %u): %d cubemaps%s", resolution, resolution,
+      more ? MoreCubes : GameCubes, more ? "" : whys[why]);
+  if (newly64)
+    Cubes64Swap(manager);
+}
+
+// The filtering's guard: a slot the manager's array doesn't hold, or past
+// 31 on the pixel path, isn't filtered (its cubemap keeps what it had)
+void __fastcall hCubeFilter(__int64 manager, __int64 context, __int64 cube, BYTE* pVolume, __int64 setup)
+{
+  int limit = GameCubes;
+  bool pixel = false;
+  unsigned int slot = 0;
+  __try
+  {
+    for (Cubes64Manager& entry : g_Cubes64)
+      if (entry.Manager == manager && entry.ArrayCubes.load() == MoreCubes)
+        limit = MoreCubes;
+    pixel = *(BYTE const*)(manager + ManagerComputeFiltering) == 0;
+    slot = *(WORD const*)(pVolume + VolumeSlot);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    slot = 0;
+  }
+  if (slot >= (unsigned int)(pixel ? GameCubes : limit) && slot != 0xFFFF)
+  {
+    ++g_CubeFilterSkips;
+    return;
+  }
+  oCubeFilter(manager, context, cube, pVolume, setup);
+}
+
+// The frame's build (the build's thread): the camera update's ask (see
+// ReflectionCubes64Poke) set off here, so it's in this build from its start:
+// + 0x208 set (each view rebuilt, then the settings re-applied, 0x14372E47E),
+// and the manager marked for the apply below. Only with views this frame
+// (with none the build clears + 0x208 without a re-apply). The mark is
+// cleared after the build whether the apply came or not.
+void __fastcall hMainViewsBuild(__int64 worldRenderer, __int64 views, __int64 a3, __int64 a4, __int64 a5)
+{
+  __int64 asked = g_Cubes64PokeAsked.load();
+  bool set = false;
+  if (asked)
+  {
+    __try
+    {
+      __int64 capture = *(__int64 const*)(worldRenderer + WorldRendererCaptures);
+      __int64 manager = capture ? *(__int64 const*)(capture + CaptureObjectManager) : 0;
+      if (manager == asked && views && *(unsigned int const*)(views + MainViewsCount) > 0)
+      {
+        g_Cubes64PokeAsked = 0;
+        g_Cubes64ForceApply = manager;
+        *(volatile BYTE*)(worldRenderer + WorldRendererSetUpAgain) = 1;
+        set = true;
+      }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+  }
+  oMainViewsBuild(worldRenderer, views, a3, a4, a5);
+  if (set)
+    g_Cubes64ForceApply = 0;
+}
+
+// The captures' settings apply (in the build's re-apply): for the marked
+// manager its stored resolution is 0 just for this call, so the apply sees it
+// changed and makes the array again (0x1436FF460, then the hooked
+// 0x1436E6260; every volume captured again, 0x1436FF0D0); the apply then
+// stores the real one (0x143709417). Nothing else sees the 0.
+void __fastcall hCaptureSettingsApply(__int64 capture, __int64 a2, __int64 a3, __int64 a4, __int64 a5, __int64 a6)
+{
+  __int64 force = g_Cubes64ForceApply.load();
+  if (force)
+  {
+    __try
+    {
+      if (*(__int64 const*)(capture + CaptureObjectManager) == force)
+      {
+        g_Cubes64ForceApply = 0;
+        *(volatile unsigned int*)(force + ManagerResolution) = 0;
+      }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+  }
+  oCaptureSettingsApply(capture, a2, a3, a4, a5, a6);
+}
+
+// The two caves (see CubeCountRva): r15 the manager being made, against the
+// target; 64 cubes / 384 slices for it, the game's 32 / 192 otherwise; back
+// after the replaced instructions (flags: rewritten by the game's next test
+// at 0x1436E677D; none read before the device's call at 0x1436E6843)
+static bool MakeCubeCaves(BYTE* pBase)
+{
+  BYTE* pCave = AllocNearGame(0x1000);
+  if (!pCave)
+    pCave = (BYTE*)VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+  if (!pCave)
+    return false;
+  BYTE* p = pCave;
+  auto put = [&](std::initializer_list<BYTE> bytes) { for (BYTE b : bytes) *p++ = b; };
+  auto rip = [&](int slot, int after) { int rel = (int)(pCave + slot - (p + 4 + after)); memcpy(p, &rel, 4); p += 4; };
+  // A cave: r15 against each target (cmp r15, [target k]; je more), the game's own and back, then the 64's and back
+  bool fits = true;
+  auto cave = [&](int at, std::initializer_list<BYTE> game, std::initializer_list<BYTE> more, int back)
+  {
+    p = pCave + at;
+    BYTE* pJumps[CubeCaveTargetCount];
+    for (int k = 0; k < CubeCaveTargetCount; ++k)
+    {
+      put({ 0x4C, 0x3B, 0x3D }); rip(CubeCaveTargets + 8 * k, 0);    // cmp r15, [target k]
+      put({ 0x74, 0x00 });                                           // je more (its distance below)
+      pJumps[k] = p;
+    }
+    put(game);                                                       // the game's
+    put({ 0xFF, 0x25 }); rip(back, 0);                               // jmp [back]
+    BYTE* pMore = p;
+    put(more);                                                       // the 64's
+    put({ 0xFF, 0x25 }); rip(back, 0);                               // jmp [back]
+    for (int k = 0; k < CubeCaveTargetCount; ++k)
+    {
+      fits &= pMore - pJumps[k] <= 0x7F;
+      pJumps[k][-1] = (BYTE)(pMore - pJumps[k]);
+    }
+  };
+  // the count's: mov dword [rsp + 0x7C], 0x20 / 0x40
+  cave(0, { 0xC7, 0x44, 0x24, 0x7C, 0x20, 0x00, 0x00, 0x00 }, { 0xC7, 0x44, 0x24, 0x7C, 0x40, 0x00, 0x00, 0x00 }, CubeCaveCountBack);
+  fits &= p - pCave <= CubeCaveSlices;
+  // the slices': mov dword [rsp + 0x7C], 0xC0 / 0x180; mov qword [rbp - 0x60], 0xC0 / 0x180
+  cave(CubeCaveSlices, { 0xC7, 0x44, 0x24, 0x7C, 0xC0, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x45, 0xA0, 0xC0, 0x00, 0x00, 0x00 },
+    { 0xC7, 0x44, 0x24, 0x7C, 0x80, 0x01, 0x00, 0x00, 0x48, 0xC7, 0x45, 0xA0, 0x80, 0x01, 0x00, 0x00 }, CubeCaveSlicesBack);
+  fits &= p - pCave <= CubeCaveTargets;
+  if (!fits)
+  {
+    VirtualFree(pCave, 0, MEM_RELEASE);
+    return false;
+  }
+  for (int k = 0; k < CubeCaveTargetCount; ++k)
+    *(volatile __int64*)(pCave + CubeCaveTargets + 8 * k) = 0;
+  __int64 countBack = (__int64)(pBase + CubeCountRva + 8), slicesBack = (__int64)(pBase + CubeSlicesRva + 16);
+  memcpy(pCave + CubeCaveCountBack, &countBack, 8);
+  memcpy(pCave + CubeCaveSlicesBack, &slicesBack, 8);
+  FlushInstructionCache(GetCurrentProcess(), pCave, 0x1000);
+
+  struct Site { char const* Name; __int64 Rva; BYTE* Detour; LPVOID* Trampoline; };
+  Site const sites[] = { { "ReflectionCubeCount", CubeCountRva, pCave, &g_CubeCountTrampoline },
+    { "ReflectionCubeSlices", CubeSlicesRva, pCave + CubeCaveSlices, &g_CubeSlicesTrampoline } };
+  for (Site const& site : sites)
+  {
+    BYTE* pTarget = pBase + site.Rva;
+    MH_STATUS status = MinHookCreate(pTarget, site.Detour, site.Trampoline);
+    if (status == MH_OK && (status = MH_EnableHook(pTarget)) != MH_OK)
+      MH_RemoveHook(pTarget);
+    if (status != MH_OK)
+    {
+      util::log::Warning("The reflection cubemaps' %s couldn't be changed (MH_STATUS 0x%X): the game's 32 stay", site.Name, status);
+      return false;
+    }
+    util::hooks::Hook info{ 0 };
+    info.Address = (__int64)pTarget;
+    info.Type = util::hooks::HookType::MinHook;
+    info.Enabled = true;
+    NoteCreatedHook(site.Name, info);
+    util::log::Ok("Hooked %s at 0x%I64X", site.Name, (__int64)pTarget);
+  }
+  g_CubeCave = pCave;
+  return true;
+}
+
+static void HookReflectionCubes64()
+{
+  BYTE* pBase = (BYTE*)g_gameHandle;
+  if (!IsCubes64Code(pBase))
+  {
+    util::log::Warning("The reflection cubemaps' array isn't the code the tools know: the game's 32 stay");
+    return;
+  }
+  // (the caves first: without them the array's making is the game's whatever the hooks below do)
+  if (!MakeCubeCaves(pBase))
+    return;
+  bool made = CreateHook("ReflectionCubeArray", (__int64)(pBase + CubeArrayCreateRva), hCubeArrayCreate, &oCubeArrayCreate) &&
+    CreateHook("ReflectionCubeFilter", (__int64)(pBase + CubeFilterRva), hCubeFilter, &oCubeFilter);
+  g_Cubes64Hooked = made && oCubeArrayCreate && oCubeFilter;
+  if (!g_Cubes64Hooked)
+  {
+    util::log::Warning("The reflection cubemaps' array couldn't be hooked: the game's 32 stay");
+    return;
+  }
+  if (!IsCubes64PokeCode(pBase))
+  {
+    util::log::Warning("The game's settings re-apply isn't the code the tools know: 64 reflections only if the game makes its "
+      "cubemap array after the tools' settings are read");
+    return;
+  }
+  g_Cubes64PokeKnown = CreateHook("ReflectionViewsBuild", (__int64)(pBase + MainViewsBuildRva), hMainViewsBuild, &oMainViewsBuild) &&
+    CreateHook("ReflectionSettingsApply", (__int64)(pBase + CaptureSettingsApplyRva), hCaptureSettingsApply,
+      &oCaptureSettingsApply) && oMainViewsBuild && oCaptureSettingsApply;
+}
+
+void util::hooks::SetReflectionCubes64(bool on)
+{
+  g_Cubes64Wanted = on;
+}
+
+bool util::hooks::GetReflectionCubes64()
+{
+  return g_Cubes64Wanted;
+}
+
+int util::hooks::ReflectionCubesNow(int* why)
+{
+  if (why)
+    *why = g_Cubes64Hooked ? g_Cubes64Why.load() : -1;
+  return g_Cubes64Now;
+}
+
+void util::hooks::LogReflectionCubeSkips()
+{
+  unsigned int skips = g_CubeFilterSkips;
+  if (skips && !g_CubeFilterSkipLogged)
+  {
+    g_CubeFilterSkipLogged = true;
+    util::log::Warning("Reflections: a cubemap past what its array holds wasn't filtered (%u so far): it keeps what it had", skips);
+  }
+}
+
+// From the camera update (with the world renderer): asks the game to make its
+// cubemap array again when what it has isn't what the tick wants (64 wanted
+// and the array made with 32 before the tools' settings were read or before
+// the hooks were on, on the compute path at 256 or less; or the tick turned
+// off with 64 handed out). The ask is set off in the next build that has
+// views (hMainViewsBuild, hCaptureSettingsApply): the game's own rebuild,
+// as after a device reset. At most 3 asks 5 s apart a manager and tick state.
+void util::hooks::ReflectionCubes64Poke(__int64 worldRenderer)
+{
+  static ULONGLONG s_last = 0;
+  static int s_tries = 0;
+  static __int64 s_manager = 0;
+  static bool s_wanted = false;
+  if (!g_Cubes64Hooked || !g_Cubes64PokeKnown || !worldRenderer)
+    return;
+  ULONGLONG now = GetTickCount64();
+  if (s_last && now - s_last < 5000)
+    return;
+  bool wanted = g_Cubes64Wanted.load();
+  __int64 manager = 0;
+  unsigned char compute = 0;
+  unsigned int resolution = 0;
+  __try
+  {
+    __int64 capture = *(__int64 const*)(worldRenderer + WorldRendererCaptures);
+    manager = capture ? *(__int64 const*)(capture + CaptureObjectManager) : 0;
+    if (manager)
+    {
+      compute = *(unsigned char const*)(manager + ManagerComputeFiltering);
+      resolution = *(unsigned int const*)(manager + ManagerResolution);
+    }
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return;
+  }
+  if (!manager || resolution == 0)
+    return;
+  // (an ask for a manager that's gone, its level unloaded before a build had views: dropped)
+  __int64 asked = g_Cubes64PokeAsked.load();
+  if (asked && asked != manager)
+    g_Cubes64PokeAsked.compare_exchange_strong(asked, 0);
+  if (manager != s_manager || wanted != s_wanted)
+  {
+    s_manager = manager;
+    s_wanted = wanted;
+    s_tries = 0;
+  }
+  AcquireSRWLockShared(&g_Cubes64Lock);
+  Cubes64Manager* pEntry = Cubes64Find(manager);
+  int cubes = pEntry ? pEntry->ArrayCubes.load() : 0;
+  ReleaseSRWLockShared(&g_Cubes64Lock);
+  int why = g_Cubes64Why;
+  bool needed = wanted ? cubes != MoreCubes && (cubes == 0 || why == Cubes64_Off) && compute &&
+    resolution <= Cubes64MostResolution : cubes == MoreCubes;
+  if (!needed || s_tries >= 3 || g_Cubes64PokeAsked.load())
+    return;
+  ++s_tries;
+  s_last = now;
+  g_Cubes64PokeAsked = manager;
+  util::log::Write("Reflections: the game is asked to set its reflections up again, for %d (try %d)", wanted ? MoreCubes :
+    GameCubes, s_tries);
 }
 
 // The game's own crash quitting during a Dash (found by GridNode,
@@ -14458,6 +21396,8 @@ static void HookMissionCleanup()
 
   BYTE* pTarget = pBase + CleanupCallRva;
   MH_STATUS status = MinHookCreate(pTarget, pCave, &g_CleanupTrampoline);
+  // (on at once, not in util::hooks::Init's batch: a guard whose cave can't be made again on another
+  // program's hook goes on as before batches)
   if (status == MH_OK && (status = MH_EnableHook(pTarget)) != MH_OK)
     MH_RemoveHook(pTarget);
   if (status != MH_OK)
@@ -14479,9 +21419,10 @@ static void HookMissionCleanup()
 
 void util::hooks::LogMissionCleanupGuard()
 {
-  if (!g_CleanupCave)
+  BYTE* cave = ReadCave(g_CleanupCave);
+  if (!cave)
     return;
-  LONG count = *(LONG const volatile*)(g_CleanupCave + CleanupCaveCount);
+  LONG count = *(LONG const volatile*)(cave + CleanupCaveCount);
   if (count == g_CleanupLogged)
     return;
   util::log::Warning("The game's mission clean-up ran with no server world (quitting during a Dash): answered none, %d time%s "
@@ -14591,7 +21532,8 @@ namespace
 
   LONG JobQueueFullCount()
   {
-    return g_JobQueueCave ? *(LONG const volatile*)(g_JobQueueCave + JobQueueCaveCount) : 0;
+    BYTE* cave = ReadCave(g_JobQueueCave);
+    return cave ? *(LONG const volatile*)(cave + JobQueueCaveCount) : 0;
   }
 
   bool ReadJobQueue(int& count, int& room)
@@ -14789,6 +21731,7 @@ static void HookJobQueueFull()
   {
     *(LPVOID*)(pCave + JobQueueCaveTrampoline) = g_JobQueueTrampoline;
     FlushInstructionCache(GetCurrentProcess(), pCave, 0x1000);
+    // (on at once, not in util::hooks::Init's batch, as the mission clean-up guard)
     if ((status = MH_EnableHook(pTarget)) != MH_OK)
       MH_RemoveHook(pTarget);
   }
@@ -14857,6 +21800,25 @@ void util::hooks::SampleJobQueue()
   }
 }
 
+// The Pose window's mission world's gate (2026-11-23; ReplayAssetLog.h declares them): the game's job queue now (false:
+// not read), and when the last time jump was noted (GetTickCount64; 0 none - noted only with [Debug] Diagnostics on,
+// NoteTimeJump)
+bool util::hooks::JobQueueNow(int& count, int& room)
+{
+  count = room = 0;
+  return ReadJobQueue(count, room);
+}
+
+bool util::hooks::JobQueueGuardOn()
+{
+  return g_JobQueueCave != nullptr;
+}
+
+ULONGLONG util::hooks::LastTimeJumpAt()
+{
+  return g_TimeJumpTick.load();
+}
+
 void util::hooks::LogJobQueue()
 {
   int count = 0, room = 0;
@@ -14896,9 +21858,10 @@ void util::hooks::LogJobQueue()
       g_QueueJumpCount > 1 ? "the first" : "it", (int)fullThen);
   }
   // Found full (the cave's count), at most every 5 s
-  if (!g_JobQueueCave)
+  BYTE* cave = ReadCave(g_JobQueueCave);
+  if (!cave)
     return;
-  LONG full = *(LONG const volatile*)(g_JobQueueCave + JobQueueCaveCount);
+  LONG full = *(LONG const volatile*)(cave + JobQueueCaveCount);
   if (full != g_JobQueueFullLogged && now - g_JobQueueFullLoggedTick >= 5000)
   {
     long kept = g_KeptJobsTotal.load();
@@ -16474,6 +23437,11 @@ void util::hooks::Init()
   }
 
   m_PresentAddress = GetPresentAddress();
+  // dxgi's Present and user32's cursor functions: other programs hook these
+  // too (the Steam overlay, Catalyst Clarity), so they go on right after
+  // they're made, as one by one, but in one freeze for the five (B8; one
+  // another program hooks meanwhile is made again on top of that hook)
+  HookBatch systemBatch("dxgi's Present and user32's cursor functions");
   CreateHook("SwapChainPresent", m_PresentAddress, hIDXGISwapChain_Present, &oIDXGISwapChain_Present);
 
   HMODULE hUser32 = GetModuleHandleA("user32.dll");
@@ -16481,6 +23449,15 @@ void util::hooks::Init()
   CreateHook("ClipCursor", (__int64)GetProcAddress(hUser32, "ClipCursor"), hClipCursor, &oClipCursor);
   CreateHook("SetCursor", (__int64)GetProcAddress(hUser32, "SetCursor"), hSetCursor, &oSetCursor);
   CreateHook("ShowCursor", (__int64)GetProcAddress(hUser32, "ShowCursor"), hShowCursor, &oShowCursor);
+  systemBatch.Commit();
+
+  // The game's own code from here on: every hook below goes on together at
+  // this function's end (B8), with the game's threads frozen once; the
+  // modules' own (Main::Initialize) go on one by one after it, as before. A
+  // hook's code can't run before then, as before it was made. A hook that
+  // notes what another one's hook drops never goes on without that one
+  // (NeedsGroup; the groups are listed by HookGroup)
+  HookBatch gameBatch("the game's code");
 
   // Free the placeholder so MinHook can put the game hooks' trampolines there
   if (m_pReservedHookSpace)
@@ -16541,10 +23518,14 @@ void util::hooks::Init()
       util::log::Warning("The voices' sound parameter code isn't what the tools know, a cutscene's lines aren't in replays");
     CreateHook("VoiceEvent", (__int64)g_gameHandle + VoiceEventRva, hVoiceEvent, &oVoiceEvent);
     CreateHook("SoundEntityEvent", (__int64)g_gameHandle + SoundEntityEventRva, hSoundEntityEvent, &oSoundEntityEvent);
+    // (the sound entities SoundEntityCtor notes, for the spot sounds and the
+    // sound log, are dropped by SoundEntityDtor: never on without it)
     if (IsSoundEntityLifeCode((BYTE*)g_gameHandle))
     {
-      CreateHook("SoundEntityCtor", (__int64)g_gameHandle + 0x30170C0, hSoundEntityCtor, &oSoundEntityCtor);
-      CreateHook("SoundEntityDtor", (__int64)g_gameHandle + 0x3017BA0, hSoundEntityDtor, &oSoundEntityDtor);
+      CreateHook("SoundEntityCtor", (__int64)g_gameHandle + 0x30170C0, hSoundEntityCtor, &oSoundEntityCtor, true,
+        NeedsGroup(SoundEntityDtorGroup));
+      CreateHook("SoundEntityDtor", (__int64)g_gameHandle + 0x3017BA0, hSoundEntityDtor, &oSoundEntityDtor, true,
+        HookGroup(SoundEntityDtorGroup));
     }
     else
       util::log::Warning("The sound entity's constructor isn't the code the tools know, sound entities aren't listed");
@@ -16573,19 +23554,66 @@ void util::hooks::Init()
   {
     CreateHook("AIAutoDespawnPam", (__int64)g_gameHandle + AIAutoDespawnPamRva, hAIAutoDespawnPam, &oAIAutoDespawnPam);
     CreateHook("AIAutoDespawnBase", (__int64)g_gameHandle + AIAutoDespawnBaseRva, hAIAutoDespawnBase, &oAIAutoDespawnBase);
-    // The KrugerSec spawners, listed for stand-ins (see hSpawnerCtor)
+    if (IsPoolPickerCode((BYTE*)g_gameHandle))
+      CreateHook("PoolPicker", (__int64)g_gameHandle + PoolPickerRva, hPoolPicker, &oPoolPicker);
+    else
+      util::log::Warning("Pose characters can be taken out by the game's AI pool (its picker isn't as the tools know it)");
+    // The KrugerSec spawners, listed for stand-ins (see hSpawnerCtor). The
+    // spawners SpawnerCtor lists are dropped by SpawnerDtor, and the stand-ins
+    // made from them by ServerCharacterDtor (below) when the game destroys
+    // them: SpawnerCtor never goes on without those two
     if (IsSpawnerLifeCode((BYTE*)g_gameHandle))
     {
-      CreateHook("SpawnerDtor", (__int64)g_gameHandle + SpawnerDtorRva, hSpawnerDtor, &oSpawnerDtor);
+      CreateHook("SpawnerDtor", (__int64)g_gameHandle + SpawnerDtorRva, hSpawnerDtor, &oSpawnerDtor, true,
+        HookGroup(SpawnerDtorGroup));
       if (oSpawnerDtor)
-        CreateHook("SpawnerCtor", (__int64)g_gameHandle + SpawnerCtorRva, hSpawnerCtor, &oSpawnerCtor);
+        CreateHook("SpawnerCtor", (__int64)g_gameHandle + SpawnerCtorRva, hSpawnerCtor, &oSpawnerCtor, true,
+          NeedsGroup(SpawnerDtorGroup) | NeedsGroup(ServerCharacterDtorGroup));
       // Their Spawn, for the replay's stand-ins (see AskStandIn; nothing hooked)
       g_StandInCode = IsStandInCode((BYTE*)g_gameHandle);
       if (!g_StandInCode)
         util::log::Warning("The KrugerSec spawners' Spawn isn't what the tools know, the replay makes no stand-ins");
       g_SpawnerLimitsCode = g_StandInCode && IsSpawnerLimitCode((BYTE*)g_gameHandle);
       if (g_StandInCode && !g_SpawnerLimitsCode)
-        util::log::Warning("The spawners' limits aren't read the way the tools know: a stand-in may wait on a spawner at its limit");
+        util::log::Warning("The spawners' limits aren't read the way the tools know: a stand-in may wait on a spawner at its "
+          "limit, and the replay asks none (a spawner's lifetime limit can't be told)");
+      // (the replay's choice reads the spawners' spawn state with this, its sends the AI coordinator's pool, its "Spawn
+      // sent" lines both: see AutoCancelNow, SpawnSkipNow, SentHowText; 2026-11-29, round 2 fix-up: two checks)
+      g_SpawnRequestCode = g_StandInCode && IsSpawnRequestCode((BYTE*)g_gameHandle);
+      g_SpawnPoolCode = g_StandInCode && IsSpawnPoolCode((BYTE*)g_gameHandle);
+      g_AutoSpawnReadCode = g_SpawnRequestCode && IsAutoSpawnReadCode((BYTE*)g_gameHandle);
+      // (the spawners' spawn and its AI player request: see "The AI players' cap")
+      if (g_SpawnRequestCode && IsAiPlayerCode((BYTE*)g_gameHandle) && pose_limits::CodeKnown())
+      {
+        CreateHook("SpawnerSpawn", (__int64)g_gameHandle + SpawnerSpawnRva, hSpawnerSpawn, &oSpawnerSpawn);
+        CreateHook("AiPlayerRequest", (__int64)g_gameHandle + AiPlayerRequestRva, hAiPlayerRequest, &oAiPlayerRequest);
+      }
+      if (IsSpawnerMakeCode((BYTE*)g_gameHandle))
+        CreateHook("SpawnerMake", (__int64)g_gameHandle + SpawnerMakeRva, hSpawnerMake, &oSpawnerMake);
+      else
+        util::log::Warning("The spawners' spawn isn't the code the tools know: a heli drop of the game's own can make a Pose "
+          "character whose template is lent to its spawner");
+      if (g_StandInCode && !g_SpawnPoolCode)
+        util::log::Warning("The AI coordinator's pool in front of the spawners' Spawn isn't the code the tools know: the "
+          "replay's Spawn is sent without its pool's room read (a full pool may take one of its AIs out for it, or hold or "
+          "drop it), and its 'Spawn sent' lines don't say whether the pool held it");
+      if (g_StandInCode && !g_SpawnRequestCode)
+        util::log::Warning("The spawners' spawn state code (their spawn request, its step, the AutoSpawn after each one "
+          "made, the CancelAutoSpawn event by its hash, or 0x14338DBE0's test of its bit 4) isn't the code the tools know: "
+          "the replay asks no spawner for a stand-in (what its Spawn would do to the spawner's own spawning can't be told)");
+      else if (g_SpawnRequestCode && !g_AutoSpawnReadCode)
+        util::log::Warning("The spawners' AutoSpawn isn't read the game's way (its code isn't what the tools know): the "
+          "replay asks no spawner for a stand-in (whether its Spawn would have it spawn by itself, or take a spawn on its "
+          "way from what asked for it, can't be told)");
+      // The replay's own stand-ins from free-roam spawners only (2026-11-29: see "The free-roam test")
+      g_FreeRoamCode = g_StandInCode && IsSubWorldClassCode((BYTE*)g_gameHandle);
+      g_LevelDataCode = g_FreeRoamCode && IsLevelDataClass((BYTE*)g_gameHandle);
+      if (g_StandInCode && !g_FreeRoamCode)
+        util::log::Warning("The game's sub-level class test isn't what the tools know: the replay can't tell a mission's "
+          "spawners from free-roam ones, so it asks none of them for stand-ins");
+      else if (g_FreeRoamCode && !g_LevelDataCode)
+        util::log::Write("The game's LevelData class isn't what the tools know: the replay's stand-in summary doesn't tell "
+          "the spawners the level itself holds from a sub-level's");
     }
     else
       util::log::Warning("The KrugerSec spawners' code isn't what the tools know, they aren't listed");
@@ -16601,20 +23629,29 @@ void util::hooks::Init()
     CreateHook("BodyTransform", (__int64)g_gameHandle + BodyTransformRva, hBodyTransform, &oBodyTransform);
   else
     util::log::Warning("The game's body placement isn't the code the tools know: replayed guns stay where they lie");
-  // The loading screen, so the replay lets go of its people when a load waits on them
+  // The loading screen, so the replay lets go of its people when a load waits
+  // on them (the mission worlds SubLevelEvent keeps and the sub-levels
+  // SubLevelUnload keeps go at a loading screen: neither is on without it)
   if (IsLoadScreenEventCode((BYTE*)g_gameHandle))
-    CreateHook("LoadScreenEvent", (__int64)g_gameHandle + LoadScreenEventRva, hLoadScreenEvent, &oLoadScreenEvent);
+    CreateHook("LoadScreenEvent", (__int64)g_gameHandle + LoadScreenEventRva, hLoadScreenEvent, &oLoadScreenEvent, true,
+      HookGroup(LoadScreenGroup));
   else
     util::log::Warning("The game's loading screen code isn't what the tools know: a load may wait while the replay keeps people");
   // The recorded mission's world, kept after the mission is over (let go at a
-  // loading screen, so only with that hooked)
+  // loading screen, so only with that hooked). The worlds SubLevelEvent keeps
+  // and MissionStreamOut notes are dropped by SubLevelDtor when the game
+  // destroys them: neither goes on without it (nor SubLevelEvent without
+  // LoadScreenEvent)
   if (oLoadScreenEvent && IsMissionWorldCode((BYTE*)g_gameHandle))
   {
-    CreateHook("SubLevelDtor", (__int64)g_gameHandle + SubLevelDtorRva, hSubLevelDtor, &oSubLevelDtor);
+    CreateHook("SubLevelDtor", (__int64)g_gameHandle + SubLevelDtorRva, hSubLevelDtor, &oSubLevelDtor, true,
+      HookGroup(SubLevelDtorGroup));
     if (oSubLevelDtor)
     {
-      CreateHook("SubLevelEvent", (__int64)g_gameHandle + SubLevelEventRva, hSubLevelEvent, &oSubLevelEvent);
-      CreateHook("MissionStreamOut", (__int64)g_gameHandle + MissionStreamOutRva, hMissionStreamOut, &oMissionStreamOut);
+      CreateHook("SubLevelEvent", (__int64)g_gameHandle + SubLevelEventRva, hSubLevelEvent, &oSubLevelEvent, true,
+        NeedsGroup(SubLevelDtorGroup) | NeedsGroup(LoadScreenGroup));
+      CreateHook("MissionStreamOut", (__int64)g_gameHandle + MissionStreamOutRva, hMissionStreamOut, &oMissionStreamOut, true,
+        NeedsGroup(SubLevelDtorGroup));
     }
     g_WorldsCode = oSubLevelDtor && oSubLevelEvent;
   }
@@ -16655,24 +23692,33 @@ void util::hooks::Init()
   // that safe)
   if (IsCharacterDtorCode((BYTE*)g_gameHandle))
   {
-    CreateHook("ServerCharacterDtor", (__int64)g_gameHandle + ServerCharacterDtorRva, hServerCharacterDtor, &oServerCharacterDtor);
+    CreateHook("ServerCharacterDtor", (__int64)g_gameHandle + ServerCharacterDtorRva, hServerCharacterDtor, &oServerCharacterDtor,
+      true, HookGroup(ServerCharacterDtorGroup));
     if (IsServerDroneDtorCode((BYTE*)g_gameHandle))
-      CreateHook("ServerDroneDtor", (__int64)g_gameHandle + ServerDroneDtorRva, hServerDroneDtor, &oServerDroneDtor);
+      CreateHook("ServerDroneDtor", (__int64)g_gameHandle + ServerDroneDtorRva, hServerDroneDtor, &oServerDroneDtor, true,
+        HookGroup(ServerDroneDtorGroup));
     else
       util::log::Warning("The server drones' destructor isn't the code the tools know, recorded drones aren't kept in the level");
     if (IsServerVehicleDtorCode((BYTE*)g_gameHandle))
-      CreateHook("ServerVehicleDtor", (__int64)g_gameHandle + ServerVehicleDtorRva, hServerVehicleDtor, &oServerVehicleDtor);
+      CreateHook("ServerVehicleDtor", (__int64)g_gameHandle + ServerVehicleDtorRva, hServerVehicleDtor, &oServerVehicleDtor, true,
+        HookGroup(ServerVehicleDtorGroup));
     else
       util::log::Warning("The server vehicles' destructor isn't the code the tools know, recorded vehicles aren't kept in the level");
+    // (the requests it keeps are dropped by the three destructors' hooks when
+    // the game destroys those characters, drones and vehicles another way: it
+    // never goes on without them, the ones made)
     if (IsDestroyRequestCode((BYTE*)g_gameHandle))
-      CreateHook("DestroyRequest", (__int64)g_gameHandle + DestroyRequestRva, hDestroyRequest, &oDestroyRequest);
+      CreateHook("DestroyRequest", (__int64)g_gameHandle + DestroyRequestRva, hDestroyRequest, &oDestroyRequest, true,
+        NeedsGroup(ServerCharacterDtorGroup) | NeedsGroup(ServerDroneDtorGroup) | NeedsGroup(ServerVehicleDtorGroup));
     else
       util::log::Warning("The game's destroy request isn't the code the tools know, the game may take replayed people out of the level");
     // The client characters' destructor, so a box the replay gives one is never
-    // written once it's gone; then the box
-    CreateHook("ClientCharacterDtor", (__int64)g_gameHandle + ClientCharacterDtorRva, hClientCharacterDtor, &oClientCharacterDtor);
+    // written once it's gone; then the box (never on without the destructor's)
+    CreateHook("ClientCharacterDtor", (__int64)g_gameHandle + ClientCharacterDtorRva, hClientCharacterDtor, &oClientCharacterDtor,
+      true, HookGroup(ClientCharacterDtorGroup));
     if (oClientCharacterDtor && IsCharacterBoxCode((BYTE*)g_gameHandle))
-      CreateHook("CharacterBox", (__int64)g_gameHandle + CharacterBoxRva, hCharacterBox, &oCharacterBox);
+      CreateHook("CharacterBox", (__int64)g_gameHandle + CharacterBoxRva, hCharacterBox, &oCharacterBox, true,
+        NeedsGroup(ClientCharacterDtorGroup));
     else
       util::log::Warning("The characters' culling box isn't the code the tools know: KrugerSec the replay draws itself may vanish up "
         "close");
@@ -16685,8 +23731,12 @@ void util::hooks::Init()
     int types = 0;
     for (int t = 0; t < (int)_countof(KeptPeopleTypes); ++t)
       types += g_KeptPeopleTypeOk[t] = TypeInfoNamed((__int64)g_gameHandle + KeptPeopleTypes[t].TypeInfoRva, KeptPeopleTypes[t].Name);
+    // (the sub-levels it keeps go when the replay lets go of its people, at
+    // the latest once a loading screen waits on them: never on without
+    // LoadScreenEvent)
     if (types == (int)_countof(KeptPeopleTypes))
-      CreateHook("SubLevelUnload", (__int64)g_gameHandle + SubLevelUnloadRva, hSubLevelUnload, &oSubLevelUnload);
+      CreateHook("SubLevelUnload", (__int64)g_gameHandle + SubLevelUnloadRva, hSubLevelUnload, &oSubLevelUnload, true,
+        NeedsGroup(LoadScreenGroup));
     else
       util::log::Warning("The game's character classes aren't the ones the tools know, a chase's KrugerSec go from the replay when it ends");
   }
@@ -16719,15 +23769,19 @@ void util::hooks::Init()
   // Diagnostic (temporary): the world log's timelines and MagRope line. The
   // line's constructor / destructor (its registry) stay for the replay's
   // MagRope line when the world log goes.
+  // What each constructor's hook notes, its destructor's drops: neither
+  // constructor's goes on without it
   if (IsWorldLogCode((BYTE*)g_gameHandle))
   {
     if (util::DiagnosticsOn())   // the world log's only
     {
-      CreateHook("TimelineCtor", (__int64)g_gameHandle + TimelineCtorRva, hTimelineCtor, &oTimelineCtor);
-      CreateHook("TimelineDtor", (__int64)g_gameHandle + TimelineDtorRva, hTimelineDtor, &oTimelineDtor);
+      CreateHook("TimelineCtor", (__int64)g_gameHandle + TimelineCtorRva, hTimelineCtor, &oTimelineCtor, true,
+        NeedsGroup(TimelineDtorGroup));
+      CreateHook("TimelineDtor", (__int64)g_gameHandle + TimelineDtorRva, hTimelineDtor, &oTimelineDtor, true,
+        HookGroup(TimelineDtorGroup));
     }
-    CreateHook("RopeCtor", (__int64)g_gameHandle + RopeCtorRva, hRopeCtor, &oRopeCtor);
-    CreateHook("RopeDtor", (__int64)g_gameHandle + RopeDtorRva, hRopeDtor, &oRopeDtor);
+    CreateHook("RopeCtor", (__int64)g_gameHandle + RopeCtorRva, hRopeCtor, &oRopeCtor, true, NeedsGroup(RopeDtorGroup));
+    CreateHook("RopeDtor", (__int64)g_gameHandle + RopeDtorRva, hRopeDtor, &oRopeDtor, true, HookGroup(RopeDtorGroup));
   }
   else
     util::log::Warning("The timelines' and the MagRope line's code isn't what the tools know, the world can't be logged");
@@ -16769,6 +23823,7 @@ void util::hooks::Init()
     util::log::Warning("The sun shadows' setup isn't the code the tools know, Shadow distance can't go past a level's own");
   HookFarFlares();
   HookReflectionFaces();
+  HookReflectionCubes64();
   HookMissionCleanup();
   HookTodLighting();
   HookJobQueueFull();
@@ -16787,17 +23842,24 @@ void util::hooks::Init()
   else
     util::log::Warning("The entities' queued transform change isn't the code the tools know, a replayed vehicle may be drawn where "
       "the game has it");
-  // The replay's MagRope line: its update, and the line registry (the world log's)
+  // The replay's MagRope line: its update, and the line registry (the world
+  // log's). The line it records and draws is dropped by RopeDtor: never on
+  // without it
   if (oRopeCtor && IsMagropeReplayCode((BYTE*)g_gameHandle))
-    CreateHook("MagropeUpdate", (__int64)g_gameHandle + MagropeUpdateRva, hMagropeUpdate, &oMagropeUpdate);
+    CreateHook("MagropeUpdate", (__int64)g_gameHandle + MagropeUpdateRva, hMagropeUpdate, &oMagropeUpdate, true,
+      NeedsGroup(RopeDtorGroup));
   else
     util::log::Warning("The MagRope line's code isn't what the tools know, the replay doesn't draw it");
 
+  // (the groups ModelGroupProperty notes are dropped by ModelGroupDtor: never
+  // on without it)
   if (IsGroupPropertyCode((BYTE*)g_gameHandle) && IsGroupDtorCode((BYTE*)g_gameHandle))
   {
-    CreateHook("ModelGroupDtor", (__int64)g_gameHandle + GroupDtorRva, hGroupDtor, &oGroupDtor);
+    CreateHook("ModelGroupDtor", (__int64)g_gameHandle + GroupDtorRva, hGroupDtor, &oGroupDtor, true,
+      HookGroup(ModelGroupDtorGroup));
     if (oGroupDtor)
-      CreateHook("ModelGroupProperty", (__int64)g_gameHandle + GroupPropertyRva, hGroupProperty, &oGroupProperty);
+      CreateHook("ModelGroupProperty", (__int64)g_gameHandle + GroupPropertyRva, hGroupProperty, &oGroupProperty, true,
+        NeedsGroup(ModelGroupDtorGroup));
   }
   else
     util::log::Warning("The model groups' property code isn't what the tools know: the replay won't show mission items as they were");
@@ -16832,6 +23894,57 @@ void util::hooks::Init()
     CreateHook("LightMapId", (__int64)pLightMapId, hLightMapId, &oLightMapId);
   else
     util::log::Warning("Enlighten's light map id allocator isn't the code the tools know, with the whole city loaded its ids can run over");
+
+  // The replay bundles' loader hook: made here, in this batch, before the
+  // camera hook goes on (made at the camera's first frame it waited on MinHook:
+  // CT.previous.log 2026-11-21 00:01:50, "took 1.9 s")
+  replay_bundles::Init();
+  gameBatch.Commit();
+  // A hook the batch's end left off is no longer listed (CommitQueuedHooks):
+  // what was set above from its being made goes back to what a hook that
+  // couldn't be turned on left before batches (the caves are read once by
+  // their users on other threads: ReadCave). Nothing changes when they're all
+  // on.
+  if (g_FlareCave && !(IsHookCreated("FlareAlphaDistance") && IsHookCreated("FlareAlphaClamp") &&
+      IsHookCreated("FlareSizeDistance")))   // (the three sites: all on or none)
+    g_FlareCave = nullptr;
+  if (g_FlareSkipHooked && !IsHookCreated("FlareDrawSkip"))
+    g_FlareSkipHooked = false;
+  if (g_ReflectionCave && !IsHookCreated("ReflectionFaces"))
+    g_ReflectionCave = nullptr;
+  // (64 reflections: the array's making with its filtering guard, and the rebuild's two, each pair all on or none)
+  if (g_Cubes64Hooked && !(IsHookCreated("ReflectionCubeArray") && IsHookCreated("ReflectionCubeFilter")))
+    g_Cubes64Hooked = false;
+  if (g_Cubes64PokeKnown && !(IsHookCreated("ReflectionViewsBuild") && IsHookCreated("ReflectionSettingsApply")))
+    g_Cubes64PokeKnown = false;
+  if (g_CleanupCave && !IsHookCreated("MissionCleanupGuard"))
+    g_CleanupCave = nullptr;
+  if (g_JobQueueCave && !IsHookCreated("JobQueueFull"))
+    g_JobQueueCave = nullptr;
+  if (g_TodHooked && !IsHookCreated("TodLightingStep"))
+    g_TodHooked = false;
+  CheckAiHooks();
+  if (g_BatchAddHooked && !IsHookCreated("BatchAdd"))
+    g_BatchAddHooked = false;
+  if (g_CameraTriggerCodeOk.load() == 1 && !IsHookCreated("CameraTriggerInit"))
+    g_CameraTriggerCodeOk = 0;
+  // The Pose window's character sets (its "take the game's own"): the volume test hooked and the trigger update as read
+  {
+    bool updateKnown = CharacterSetUpdateKnown();
+    bool hooked = oLinkVolumeContains && IsHookCreated("CameraTriggerVolumeTest");
+    g_CharacterSetCode = updateKnown && hooked ? 1 : 0;
+    if (!updateKnown || !hooked)
+      util::log::Warning("Character sets: the camera triggers' %s: the Pose window can't bring the open-world character "
+        "sets in", !hooked ? "volume test isn't hooked" : "update isn't as the tools know it");
+  }
+  // (set from the two hooks' trampolines: a mission's world is kept only with both on)
+  if (g_WorldsCode && !(IsHookCreated("SubLevelDtor") && IsHookCreated("SubLevelEvent")))
+    g_WorldsCode = false;
+  // (its Available() was set as its hook was made, in its own file)
+  if (replay_bundles::Available() && !IsHookCreated("ReplayBundlesLoaderUpdate"))
+    replay_bundles::HookLeftOff();
+  // One CT.log line: how this function's hooks went on
+  LogStartHookBatches();
 }
 
 // Every second from the tools' loop: whether presents still pass the jump at
@@ -16859,8 +23972,17 @@ void util::hooks::CheckPresentHooks()
 }
 
 // In some cases it's useful or even required to disable all hooks or just certain ones
+bool util::hooks::CharacterDtorsHooked()
+{
+  return oServerCharacterDtor && oClientCharacterDtor && IsHookCreated("ServerCharacterDtor") &&
+    IsHookCreated("ClientCharacterDtor");
+}
+
 void util::hooks::SetHookState(bool enable, std::string const& name)
 {
+  // (all off: the Pose window's place holds first, while the destructors' hooks still let a held one go)
+  if (!enable && name.empty())
+    place_hold::Shutdown();
   // (the list under its lock while it's gone through: a hook another thread
   // makes meanwhile waits for this to be added. MinHook's own lock is never
   // held by a thread that asks for this one, so the two can't wait on each other)
@@ -16869,19 +23991,37 @@ void util::hooks::SetHookState(bool enable, std::string const& name)
   {
     if (enable)
     {
+      m_AllHooksOff = false;
       MH_STATUS status = MH_EnableHook(MH_ALL_HOOKS);
       if (status != MH_OK)
         util::log::Error("MinHook failed to enable all hooks, MH_STATUS 0x%X", status);
+      // The ones batches still have queued: on now (on already: MH_ERROR_ENABLED,
+      // nothing written), or if MinHook can't, not left queued (every later apply
+      // would stop at it); their batches' ends have nothing left to do
+      std::lock_guard<std::mutex> batchLock(m_HookBatchMutex);
+      for (QueuedHook const& q : m_QueuedHooks)
+      {
+        if (q.Why != Batch_On)
+          continue;   // (not queued in MinHook: decided as it was listed, or not made)
+        MH_STATUS one = MH_EnableHook(q.Target);
+        if (one != MH_OK && one != MH_ERROR_ENABLED)
+          MH_QueueDisableHook(q.Target);
+      }
+      m_QueuedHooks.clear();
     }
     else
     {
+      // (and the ones a batch still has queued left off at its end, the Keep ones aside)
+      m_AllHooksOff = true;
       // One by one, leaving the ones that must stay (the zone slots')
       for (auto& entry : m_CreatedHooks)
       {
         Hook& hook = entry.second;
         if (hook.Type != HookType::MinHook || hook.Keep) continue;
         MH_STATUS status = MH_DisableHook((LPVOID)hook.Address);
-        if (status != MH_OK && status != MH_ERROR_DISABLED)
+        if (status == MH_ERROR_DISABLED && hook.Address)
+          MH_QueueDisableHook((LPVOID)hook.Address);   // (still queued by a batch: not left queued)
+        else if (status != MH_OK)
           util::log::Error("MinHook failed to disable hook %s, MH_STATUS 0x%X", entry.first.c_str(), status);
       }
     }
@@ -16911,6 +24051,7 @@ void util::hooks::SetHookState(bool enable, std::string const& name)
     Hook& hook = result->second;
     if (hook.Type == HookType::MinHook)
     {
+      ForgetQueued((LPVOID)hook.Address);   // (on or off now, by itself, not at a batch's end)
       MH_STATUS status = enable ? MH_EnableHook((LPVOID)hook.Address) : MH_DisableHook((LPVOID)hook.Address);
       if (status != MH_OK)
         util::log::Error("MinHook failed to %s hook %s, MH_STATUS 0x%X", (enable ? "enable" : "disable"), name.c_str(), status);

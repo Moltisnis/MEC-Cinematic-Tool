@@ -355,6 +355,21 @@
       else
         k.Steps[i] = (unsigned char)(k.Steps[p] < MaxLooseSteps ? k.Steps[p] + 1 : MaxLooseSteps);
     }
+    // The arm each bone is in: the collarbone, upper arm, forearm, hand and what hangs from them (the fingers)
+    for (int i = 0; i < MaxBones; ++i)
+      k.Arm[i] = -1;
+    for (int n = 0; n < h.Count; ++n)
+    {
+      int i = (int)h.List[n], p = h.Parents[i];
+      for (int l = Limb_LeftArm; l <= Limb_RightArm; ++l)
+      {
+        KinLimb const& limb = k.Limbs[l];
+        if (limb.Upper >= 0 && (i == limb.Collar || i == limb.Upper || i == limb.Mid || i == limb.End))
+          k.Arm[i] = (signed char)l;
+      }
+      if (k.Arm[i] < 0 && i != h.Root && p >= 0 && h.InHeld[p])
+        k.Arm[i] = k.Arm[p];
+    }
     // Follow-through's bones: the arms' (upper arm, forearm, hand) and the head, parents first
     for (int n = 0; n < h.Count; ++n)
     {
@@ -374,8 +389,16 @@
     FindKinRig(h);
     for (int l = 0; l < LimbCount; ++l)
       h.Pins[l] = KinPin();
-    h.MotionWeight = 0.f;
+    h.MotionWeight = h.FootWeight = 0.f;
+    h.FootKeysOk = h.FootRawOk[0] = h.FootRawOk[1] = false;
+    h.FootKeys = pose_keys::Anim();
+    h.FootBlend[0] = h.FootBlend[1] = 1.f;
     h.KeysDt = 0.0;
+    h.KeysTailOn = h.KeysTailFrozen = false;
+    h.ArmStillWeight[0] = h.ArmStillWeight[1] = h.LooseShare = h.VoiceBreathWeight = 0.f;
+    h.ArmLooseShare[0] = h.ArmLooseShare[1] = h.LoopLifeWeight = 0.f;
+    h.LifeWrapped = 0.0;
+    h.MotionRising = false;
     for (int i = 0; i < MaxBones; ++i)
     {
       h.SpringOk[i] = false;

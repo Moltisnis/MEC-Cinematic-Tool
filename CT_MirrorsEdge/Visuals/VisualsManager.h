@@ -1,5 +1,6 @@
 #pragma once
 #include "GreenPlane.h"
+#include "../Camera/Looks.h"
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -54,7 +55,7 @@ public:
 
   // Game thread, from the visual environment update hook, before and after
   // the game's own update
-  void OnVisualEnvironmentUpdate(bool beforeGameUpdate);
+  void OnVisualEnvironmentUpdate(bool beforeGameUpdate, __int64 copyTo = 0);   // (copyTo: where the game's copy writes)
   // Render thread, from the Present hook
   void DrawUI();
   void DrawTimeOfDayUI();
@@ -120,6 +121,17 @@ public:
   void SetAutoFocus(bool on, float distance);
   // Whether the depth of field is changed here (auto-focus needs it)
   bool IsDofOverridden();
+  // Every reflection captured again with the world and the light as they are
+  // now (see RecaptureReflections), at the faster pace if GAME > Detail >
+  // Reflections allows it (reflection_captures). False: no level, or the
+  // reflections' code isn't what the tools know. Any thread but the game's
+  // visual update (it takes the lock).
+  bool RecaptureAllReflections(const char* why);
+  // The Looks row's mix at the Timeline's time, each frame; written at each visual update (empty: all given back)
+  void SetTimelineLook(looks::Mix const& mix);
+  // A Looks field's value under the looks now (the game's, or a change made here), for a section's "Take from VISUALS
+  // now": false without a level, for a field of the render settings, or with its effect switched off
+  bool ReadLookNow(int field, float out[3]);
 
 private:
   __int64 GetStateManager();
@@ -229,6 +241,13 @@ private:
 
   size_t m_FogIndex{ 0 };   // the Fog effect's place in m_Components
 
+  // The Timeline's looks (see SetTimelineLook): as given, what they hold of the state, the lens they want
+  looks::Mix m_LookMix;
+  looks::Layer m_LookLayer;
+  __int64 m_LookBlock{ 0 };   // the state its holds are in
+  looks::LensWish m_LookLens;
+  bool m_LookSaid{ false };   // their start said in the log (their end said once)
+
   // The lightning's fields (see ApplyWeatherLook): each one's value under it
   // (the game's, or a change made here), and what was written last
   static const int WeatherLookFloats = 8;
@@ -276,8 +295,17 @@ private:
   int m_LapseReflLogs{ 0 };
   int m_LapseReflWarnings{ 0 };
   int m_LapseQueueCount{ 0 };   // the run's requests so far (its job queue lines, see LapseLightAt)
+  ULONGLONG m_LapseReflLast{ 0 };   // the last look at them (the time the game's window was minimized isn't counted)
   LapseReflInfo m_LapseReflInfo{ false, 0, 0, 0 };
   void LapseReflections(ULONGLONG now);
+  // Reflections after the light is changed in VISUALS (see
+  // NoteLookForReflections): what Outdoor light and Clouds write as last
+  // seen, since when, and whether a capture is still to come for it
+  void NoteLookForReflections(ULONGLONG now);
+  unsigned __int64 m_LookHash{ 0 };
+  bool m_LookHashKnown{ false };
+  bool m_LookPending{ false };
+  ULONGLONG m_LookChangedTick{ 0 };
   // A playing replay's weather (see SetReplayWeatherLook): Clouds then Wind
   size_t m_CloudsIndex{ (size_t)-1 }, m_WindIndex{ (size_t)-1 };
   std::vector<BYTE> m_ReplayLookA, m_ReplayLookB;
@@ -311,6 +339,10 @@ private:
   // RecaptureMs)
   bool m_ResetAfterJumps{ false };
   ULONGLONG m_ReflectionsUntil{ 0 };
+  // and for as long as captures go on after that, but not past this (see
+  // RecaptureRoundMs)
+  ULONGLONG m_ReflectionsRoundUntil{ 0 };
+  int m_ReflectionsIdle{ 0 };   // updates in a row with no reflection being captured
   // What marks every reflection again during the catch-up (see
   // NoteReflectionMarks): the last look's waiting count and stored sun, and
   // how many were logged this time

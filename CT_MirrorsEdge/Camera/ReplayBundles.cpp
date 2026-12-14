@@ -2,6 +2,7 @@
 #include "ReplayStore.h"
 #include "../Main.h"
 #include "../Util/Util.h"
+#include "PoseLone.h"
 #include <Windows.h>
 #include <algorithm>
 #include <atomic>
@@ -236,7 +237,7 @@ namespace
   std::atomic<bool> g_Available{ false };
   std::atomic<__int64> g_Loader{ 0 };
   std::atomic<unsigned> g_LoaderThread{ 0 };
-  bool g_Tried = false;          // game thread
+  std::atomic<bool> g_Tried{ false };   // Init (the start-up thread) or the first Update (game thread): Hook once
   int g_Mode = 0;
   double g_LastSnapshot = -1e9;
   bool g_ThreadsLogged = false;
@@ -417,9 +418,11 @@ namespace
       Snapshot(loader, at);
     if (g_Work.exchange(false))
       Work(loader);
+    pose_lone::BeforeLoaderUpdate(loader);   // (the Pose window's lone bundles: asked and let go here, 2026-11-29)
     oLoaderUpdate(loader);
     if (g_Checking)
       CheckIn(loader);
+    pose_lone::AfterLoaderUpdate(loader);    // (... and seen in, found, checked)
   }
 
   bool CodeIs(Code const& code)
@@ -544,13 +547,25 @@ bool replay_bundles::Available()
   return g_Available;
 }
 
+void replay_bundles::Init()
+{
+  if (!g_Tried.exchange(true))
+    Hook();
+}
+
+void replay_bundles::HookLeftOff()
+{
+  if (!g_Available.exchange(false))
+    return;
+  util::log::Warning("Replay bundles: the game's bundle loader's hook was left off at the start (the lines before say why): "
+    "the recorded mission's bundles aren't loaded again");
+}
+
 void replay_bundles::Update(int mode, double clock, bool enabled, bool loading)
 {
-  if (!g_Tried)
-  {
-    g_Tried = true;
+  // (made at the start by Init; here only if it didn't run)
+  if (!g_Tried.load(std::memory_order_relaxed) && !g_Tried.exchange(true))
     Hook();
-  }
   if (!g_Available)
     return;
   if (util::DiagnosticsOn() && !g_ThreadsLogged && g_LoaderThread)

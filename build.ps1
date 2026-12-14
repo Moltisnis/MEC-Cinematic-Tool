@@ -90,6 +90,18 @@ if ($LASTEXITCODE -ne 0) { throw 'Loader build failed, see the MSBuild output ab
   /p:Configuration=$Configuration /p:Platform=x64 | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'EmotionHelper build failed, see the MSBuild output above' }
 
+# 3c. GameAnimsHelper.exe, for the Pose window's Game animations tab: it reads the game's own animations from the
+#     user's game files, outside the game, into Cinematic Tools\GameAnimations (nothing of the game's is built here)
+& $msbuild (Join-Path $root 'GameAnimsHelper\GameAnimsHelper.vcxproj') /nologo /v:minimal `
+  /p:Configuration=$Configuration /p:Platform=x64 | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'GameAnimsHelper build failed, see the MSBuild output above' }
+
+# 3d. GameVoicesHelper.exe, for the Timeline's "+" > Voices > Game lines: it reads the game's own voice lines from the
+#     user's game files, outside the game, into Cinematic Tools\GameVoices (nothing of the game's is built here)
+& $msbuild (Join-Path $root 'GameVoicesHelper\GameVoicesHelper.vcxproj') /nologo /v:minimal `
+  /p:Configuration=$Configuration /p:Platform=x64 | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'GameVoicesHelper build failed, see the MSBuild output above' }
+
 # 4. Everything that goes into the game folder
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
@@ -105,8 +117,18 @@ Copy-Item (Join-Path $root "EmotionHelper\x64\$Configuration\EmotionHelper.exe")
 Copy-Item (Join-Path $root 'tools\emotion_model\README_EmotionModel.txt') $emotion -Force
 Copy-Item (Join-Path $root 'tools\emotion_model\LICENSE.txt') $emotion -Force
 Copy-Item (Join-Path $root 'THIRD_PARTY_NOTICES.md') $emotion -Force
+# The Game animations tab's helper (it goes in Cinematic Tools\GameAnimations; it writes its list and clips there)
+$gameAnims = Join-Path $dist 'GameAnimations'
+New-Item -ItemType Directory -Force $gameAnims | Out-Null
+Copy-Item (Join-Path $root "GameAnimsHelper\x64\$Configuration\GameAnimsHelper.exe") $gameAnims -Force
+# The Timeline's game voice lines' helper (it goes in Cinematic Tools\GameVoices; it writes its list there)
+$gameVoices = Join-Path $dist 'GameVoices'
+New-Item -ItemType Directory -Force $gameVoices | Out-Null
+Copy-Item (Join-Path $root "GameVoicesHelper\x64\$Configuration\GameVoicesHelper.exe") $gameVoices -Force
 
 Write-Host ""
 Write-Host "Built $dist\CT_MirrorsEdge.dll and $dist\usp10.dll"
 Write-Host "Copy both next to MirrorsEdgeCatalyst.exe."
 Write-Host "The optional emotion model's folder: $emotion (add emotion_feel.onnx; it goes in Cinematic Tools\EmotionModel)"
+Write-Host "The Game animations helper: $gameAnims (it goes in Cinematic Tools\GameAnimations; in the main zip as Cinematic Tools/GameAnimations/GameAnimsHelper.exe)"
+Write-Host "The game voice lines' helper: $gameVoices (it goes in Cinematic Tools\GameVoices; in the main zip as Cinematic Tools/GameVoices/GameVoicesHelper.exe)"

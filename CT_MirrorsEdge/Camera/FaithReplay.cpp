@@ -3312,8 +3312,12 @@ void FaithReplay::StartPlaying()
     person->NoneLogged = false;
   }
   util::log::Write("Replay: playing %.1f s on Faith's body (her own pose's root goes along)", Length());
-  // The spawners' characters: the live ones' kinds, and stand-ins (see BorrowForGone)
-  util::hooks::WatchSpawners(m_PeopleOn && m_StandInsOn);
+  // The spawners' characters: the live ones' kinds, and stand-ins (see BorrowForGone; 2026-11-29: noted with the
+  // stand-ins off too, [Replay] StandIns, for the live ones' templates)
+  util::hooks::WatchSpawners(m_PeopleOn);
+  if (m_PeopleOn && !m_StandInsOn)
+    util::log::Write("Replay: stand-ins are off ([Replay] StandIns = false in config.ini): no spawner is asked for one in "
+      "this playback");
   StartStandInWait();
   // Its sound track in place of the game's sound (see ReplayAudio.h)
   m_SoundTrackPlaying = m_SoundTrackOn && replay_audio::StartPlaying();
@@ -3324,7 +3328,7 @@ void FaithReplay::StartPlaying()
     m_SeekTo = (float)m_Loads.back().End;
     util::log::Write("Replay: it starts at %.1f s, where the loading screen it crossed went", m_Loads.back().End);
   }
-  util::hooks::SetReplayPlaying(true);
+  util::hooks::SetReplayPlaying(true, m_StandInsOn);   // (its stand-ins on: the spawners' notes say where each lives)
   if (m_ModelsOn)
     m_Models.StartPlaying();
 }
@@ -3774,11 +3778,12 @@ void FaithReplay::RetargetPerson(PersonTrack& p, __int64 entity, __int64 animata
 // Stand-ins (2026-10-27, stage 2; the 01:13 playback borrowed 3 of 18). A
 // recorded character has its spawner's template from the recording (see
 // RecordPeople), and the live ones theirs from the hooks' notes of the
-// spawners' characters. With REPLAY > "Stand-ins" on, one with a template
+// spawners' characters. With [Replay] StandIns on (config.ini), one with a template
 // takes only a live one of the same data or template; with none, it asks the
 // game for a stand-in of that template (the hooks' AskStandIn: Spawn sent to a
-// free-roam spawner of it, or of its kind) and waits for it; once made, the
-// live one nearest that stand-in's server character (within StandInReach)
+// free-roam spawner of it, never one of a mission's world or approach world,
+// nor one whose place isn't known: 2026-11-29) and waits for it; once made,
+// the live one nearest that stand-in's server character (within StandInReach)
 // plays it, wherever it stands, and is left alone by ScanOthers meanwhile.
 // When no stand-in can be made it takes any of its class, as before. The
 // stand-ins go out of the level when the playback stops (StopPlaying).
@@ -3807,7 +3812,14 @@ void FaithReplay::StartStandInWait()
 
 bool FaithReplay::StandInsUsable() const
 {
-  return m_StandInsOn && m_PeopleOn && util::hooks::StandInsKnown() && faith_outfit::IsAvailable();
+  return m_StandInsOn && SpawnerNotesUsable();
+}
+
+// The spawners noted while it plays (the server's update, from faith_outfit's hook), stand-ins asked or not
+// (2026-11-29: [Replay] StandIns off asks none, the live ones' templates are still read)
+bool FaithReplay::SpawnerNotesUsable() const
+{
+  return m_PeopleOn && util::hooks::StandInsKnown() && faith_outfit::IsAvailable();
 }
 
 void FaithReplay::StandInPlaces(std::vector<float>& places) const
@@ -3855,6 +3867,7 @@ void FaithReplay::BorrowForGone(__int64 soldier, float const* center, double tim
     return false;
   };
   bool standIns = StandInsUsable();
+  bool notes = SpawnerNotesUsable();   // (the live ones' templates: with the stand-ins off too)
   std::vector<Candidate> candidates;
   auto add = [&](__int64 entity, __int64 vtable, __int64 animatable, PoseSlot const& slot, int bodyOffset)
   {
@@ -3863,7 +3876,7 @@ void FaithReplay::BorrowForGone(__int64 soldier, float const* center, double tim
       return;
     Candidate c{ entity, vtable, animatable, ReadEntityData(entity), slot.Bones, bodyOffset,
       { world[FloatsPerBone], world[FloatsPerBone + 1], world[FloatsPerBone + 2] }, false, {} };
-    if (standIns && bodyOffset == CharacterBodyOffset)
+    if (notes && bodyOffset == CharacterBodyOffset)
       util::hooks::SpawnTemplateNear(c.Place, TemplateReach, c.Template, sizeof(c.Template));
     candidates.push_back(c);
   };
@@ -3980,8 +3993,12 @@ void FaithReplay::BorrowForGone(__int64 soldier, float const* center, double tim
     if (states[w] != util::hooks::StandInNone || served[w])
       continue;   // played by its stand-in now, or waiting for it, or served in the first pass
     PersonTrack* person = wanting[w];
+    // (limited, unsure, cancelled, cancelUnknown, inMissions, whereUnread: its template's spawners with room the replay
+    // may not ask, 2026-11-29: see the hooks' StandInPossible)
+    int limited = 0, unsure = 0, cancelled = 0, cancelUnknown = 0, inMissions = 0, whereUnread = 0;
     int possible = standIns && person->Template[0] && person->StandIn == 0 && person->BodyOffset == CharacterBodyOffset ?
-      util::hooks::StandInPossible(person->Template) : 0;
+      util::hooks::StandInPossible(person->Template, &limited, &unsure, &cancelled, &cancelUnknown, &inMissions,
+      &whereUnread) : 0;
     int needed = pass == 0 ? 3 : 2;   // the least rank it takes now: the same data, then the same template
     size_t frame = std::upper_bound(person->Times.begin(), person->Times.end(), time) - person->Times.begin();
     frame = frame ? frame - 1 : 0;
@@ -4021,15 +4038,50 @@ void FaithReplay::BorrowForGone(__int64 soldier, float const* center, double tim
       continue;
     if (possible == 0)
     {
-      // Nothing for it (2026-10-27 14:22: the runners and Icarus were silently left out)
+      // Nothing for it (2026-10-27 14:22: the runners and Icarus were silently left out; 2026-11-29: why no stand-in)
       if (!person->NoneLogged)
       {
         person->NoneLogged = true;
         char const* slash = strrchr(person->Template, '/');
+        char why[1200];
+        if (!m_StandInsOn)
+          strcpy_s(why, "no stand-in is asked ([Replay] StandIns = false in config.ini)");
+        else if (limited + unsure + cancelled + cancelUnknown + inMissions + whereUnread > 0)
+        {
+          // (2026-11-29: the free-roam test's first, then the lifetime limits' and (round 2, its fix-up and round 3) those
+          // whose own spawning a Spawn would change, of the free-roam ones, as the hooks choose)
+          char missions[160] = "", unread[200] = "", limits[900] = "", cancels[400] = "", unknowns[200] = "";
+          if (inMissions > 0)
+            _snprintf_s(missions, sizeof(missions), _TRUNCATE, "%d in a mission's world or approach world: the replay's "
+              "stand-ins come from free-roam spawners only", inMissions);
+          if (whereUnread > 0)
+            _snprintf_s(unread, sizeof(unread), _TRUNCATE, "%s%d whose place couldn't be told (the free-roam test can't "
+              "run: its code or the game's missions aren't what the tools know, see CT.log)", missions[0] ? "; " : "",
+              whereUnread);
+          // (the round 2 fix-up and round 3: those whose own spawning a Spawn would change, or whose spawn state couldn't
+          // be told, each part only when there are some)
+          if (cancelled > 0)
+            _snprintf_s(cancels, sizeof(cancels), _TRUNCATE, ", %d whose own spawning a Spawn would change (its auto-spawn "
+              "cancelled, or its AutoSpawn on with no spawn on its way: it could spawn by itself after; or a spawn on its "
+              "way with its AutoSpawn off: the first one it makes would be taken from what asked for it)", cancelled);
+          if (cancelUnknown > 0)
+            _snprintf_s(unknowns, sizeof(unknowns), _TRUNCATE, ", %d whose spawn state couldn't be told (%s)", cancelUnknown,
+              util::hooks::SpawnRequestKnown() ? "its spawn state bits couldn't be read, or its AutoSpawn wasn't read the "
+              "game's way" : "the spawners' spawn state code isn't the code the tools know");
+          if (limited + unsure + cancelled + cancelUnknown > 0)
+            _snprintf_s(limits, sizeof(limits), _TRUNCATE, "%s%d in free roam with room left to the game: %d with a lifetime "
+              "limit, MaxCount 0 or more, %d whose MaxCount has a property connection (set or not yet) or can't be "
+              "read%s%s%s", missions[0] || unread[0] ? "; " : "", limited + unsure + cancelled + cancelUnknown, limited,
+              unsure, cancels, unknowns, util::hooks::SpawnerLimitsKnown() ? "" : "; the spawners' limits aren't read the "
+              "way the tools know");
+          _snprintf_s(why, sizeof(why), _TRUNCATE, "no spawner of its template with room that the replay asks (%s%s%s)",
+            missions, unread, limits);
+        }
+        else
+          strcpy_s(why, "no spawner of its template with room");
         util::log::Write("Replay: %s 0x%I64X (%s) isn't in the level any more, and there's no live one of its own data or template "
-          "within %.0f m of the replayed Faith and no spawner of its template with room: it isn't shown (not by another "
-          "model)", person->Label, person->Entity, person->Template[0] ? (slash ? slash + 1 : person->Template) :
-          "its template not known", BorrowRadius);
+          "within %.0f m of the replayed Faith and %s: it isn't shown (not by another model)", person->Label, person->Entity,
+          person->Template[0] ? (slash ? slash + 1 : person->Template) : "its template not known", BorrowRadius, why);
       }
       continue;
     }
@@ -7507,6 +7559,33 @@ bool FaithReplay::DrawUI()
     }
     else if (m_PeopleOn && m_StandInsOn && !StandInsUsable())
       ImGui::TextDisabled("Stand-ins: not available, the game's spawning code isn't what the tools know (see CT.log).");
+    else if (m_PeopleOn && !m_StandInsOn)
+    {
+      ImGui::PushTextWrapPos(0.f);
+      ImGui::TextDisabled("Stand-ins: off ([Replay] StandIns = false in config.ini): the game's spawners aren't asked for any.");
+      ImGui::PopTextWrapPos();
+    }
+    else if (m_PeopleOn && !util::hooks::SpawnerLimitsKnown())
+    {
+      ImGui::PushTextWrapPos(0.f);
+      ImGui::TextDisabled("Stand-ins: none are asked, the spawners' limits aren't read the way the tools know (see CT.log).");
+      ImGui::PopTextWrapPos();
+    }
+    else if (m_PeopleOn && !util::hooks::SpawnRequestKnown())
+    {
+      // (2026-11-29, round 2 fix-up: the replay asks none then, see the hooks' AutoCancelNow)
+      ImGui::PushTextWrapPos(0.f);
+      ImGui::TextDisabled("Stand-ins: none are asked, the spawners' spawn state code isn't the code the tools know (see "
+        "CT.log).");
+      ImGui::PopTextWrapPos();
+    }
+    else if (m_PeopleOn && !util::hooks::AutoSpawnReadKnown())
+    {
+      // (2026-11-29, round 3: the replay asks none then, see the hooks' AutoCancelNow)
+      ImGui::PushTextWrapPos(0.f);
+      ImGui::TextDisabled("Stand-ins: none are asked, the spawners' AutoSpawn isn't read the game's way (see CT.log).");
+      ImGui::PopTextWrapPos();
+    }
   }
   {
     int kept = util::hooks::KeptMissionWorlds();
@@ -7519,7 +7598,7 @@ bool FaithReplay::DrawUI()
       if (ImGui::Button("Let the mission's world go##Replay"))
         util::hooks::LetMissionWorldsGo("the menu's button");
       ImGui::HelpMarker("The game streams it out now, as it would have when the mission was over. The replay then draws "
-        "the mission's models itself and asks for stand-ins for its people.");
+        "the mission's models itself and, when [Replay] StandIns is on, asks for stand-ins for its people.");
     }
   }
   {

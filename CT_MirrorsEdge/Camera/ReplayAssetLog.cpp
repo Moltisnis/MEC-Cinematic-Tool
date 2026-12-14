@@ -1,12 +1,17 @@
 #include "ReplayAssetLog.h"
 #include "ReplayGameDraws.h"
+#include "PoseSpawnCatalog.h"   // (the Pose window's mission worlds: Worlds[])
+#include "PoseSpawn.h"          // (pose_spawn::Quitting)
+#include "StoryReads.h"         // (... their gates' reads)
 #include "../Main.h"
 #include "../Util/Util.h"
+#include "../Util/PlaythroughLog.h"
 #include "../Visuals/Weather.h"
 #include <Windows.h>
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -487,6 +492,7 @@ namespace
 
   void NoteBundle(int what, unsigned compartment, unsigned parent, int kind, char const* name)
   {
+    playlog::Bundle(what, compartment, parent, kind, name);
     if (g_Mode.load(std::memory_order_relaxed) == 0)
       return;
     BundleNote note{ what, compartment, parent, kind, g_Clock.load(), g_Loading.load(), GetCurrentThreadId(), "" };
@@ -782,6 +788,30 @@ namespace
   // sub rsp, 0x48; mov qword [rsp + 0x20], -2; cmp dword [rcx + 0x124], 0
   const BYTE MissionPreSubLevelBytes[] = { 0x48, 0x83, 0xEC, 0x48, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x83,
     0xB9, 0x24, 0x01, 0x00, 0x00, 0x00 };
+  // The Pose window's mission world (2026-11-23, see "The Pose window's mission world" below), checked here before the
+  // hooks (the entry holds the tools' own E9 once hooked): 0x143A7A0A0's first 40 bytes, the 17 above, then mov rax,
+  // [rcx + 0xD0]; test dl, dl; je (its out-path); test rax, rax; je; mov rcx, [rax] - its in-path builds the StreamIn and
+  // calls 0x14335EFB0, writing no mission field [read in image: Spawn_All_2026-11-22\decompile_research section 1 and the
+  // worlds reader's re-read, read_notoffered-world G0]. The game's mission update list [0x142584BB0]: 0x143A74150 adds a
+  // mission to it at 0x143A741DE (mov rdx, rcx; mov rcx, [the list]; call 0x143174F20; test al, al), 0x143174F20 finds
+  // one: its whole code, to its ret at 0x143174F82, is checked below. It looks in the list's [+ 0x28, + 0x30) (8-byte
+  // entries: 1 if there), then adds up the int at + 8 of each 16-byte entry of [+ 0x48, + 0x50) that is the mission's
+  // (the pending changes: 0x143174360, the add, pushes {mission, 1} there), and finds it when the two add up to more
+  // than 0 [read in image: GameImage_2026-11-15, 2026-11-23]
+  const BYTE MissionSubLevelLongBytes[40] = { 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF,
+    0xFF, 0x48, 0x89, 0xCB, 0x48, 0x8B, 0x81, 0xD0, 0x00, 0x00, 0x00, 0x84, 0xD2, 0x74, 0x53, 0x48, 0x85, 0xC0, 0x0F, 0x84, 0xC0,
+    0x00, 0x00, 0x00, 0x48, 0x8B, 0x08 };
+  const __int64 UpdateListRva = 0x2584BB0, UpdateListAddRva = 0x3A741DE, UpdateListFindRva = 0x3174F20;
+  const BYTE UpdateListAddBytes[16] = { 0x48, 0x89, 0xCA, 0x48, 0x8B, 0x0D, 0xC8, 0x09, 0xB1, 0xFE, 0xE8, 0x33, 0x0D, 0x70, 0xFF,
+    0x84 };
+  const BYTE UpdateListFindBytes[99] = { 0x48, 0x8B, 0x41, 0x28, 0x49, 0x89, 0xD0, 0x48, 0x8B, 0x51, 0x30, 0x45, 0x31, 0xD2,
+    0x48, 0x39, 0xD0, 0x74, 0x0E, 0x4C, 0x39, 0x00, 0x74, 0x09, 0x48, 0x83, 0xC0, 0x08, 0x48, 0x39, 0xD0, 0x75, 0xF2, 0x48,
+    0x39, 0xD0, 0x41, 0xB9, 0x0F, 0xA2, 0x90, 0xC3, 0x45, 0x89, 0xD3, 0x45, 0x8D, 0x89, 0xF2, 0x5D, 0x6F, 0x3C, 0x45, 0x0F,
+    0x45, 0xD9, 0x4C, 0x8B, 0x49, 0x50, 0x48, 0x8B, 0x49, 0x48, 0x44, 0x89, 0xD2, 0x4C, 0x39, 0xC9, 0x74, 0x11, 0x4C, 0x39,
+    0x01, 0x75, 0x03, 0x03, 0x51, 0x08, 0x48, 0x83, 0xC1, 0x10, 0x4C, 0x39, 0xC9, 0x75, 0xEF, 0x42, 0x8D, 0x0C, 0x1A, 0x85,
+    0xC9, 0x0F, 0x9F, 0xD0, 0xC3 };
+  bool g_PoseWorldCode = false;                              // (HookMissions: 0x143A7A0A0's 40 bytes as read)
+  bool g_UpdateListCode = false;                             // (HookMissions: the update list's add and find as read)
   const int MissionDataOffset = 0x28;          // the entity's data (PamMissionEntityData)
   const int MissionAssetOffset = 0x18;         // the data's Mission
   const int MissionStateFrom = 0x110, MissionStateSize = 0x18;
@@ -825,8 +855,18 @@ namespace
   // then. The missions are the ones running (+ 0x11F) while it recorded, by
   // name (kept in a saved recording too).
   std::atomic<bool> g_MissionWorld{ false };
-  std::vector<__int64> g_MissionAsked;                      // server update thread: the entities asked to stream in
+  // (2026-11-29, Research_Replay_Spawners W2: with the SubLevel entity it was asked on, its name, and whether its keep
+  // and request were read then; all checked again before it's streamed out)
+  struct MissionAsk
+  {
+    __int64 Entity;
+    __int64 Sub;
+    bool Checked;     // its world's keep and request read at the ask (the hooks' MissionWorldNow): only then read again
+    char Name[160];
+  };
+  std::vector<MissionAsk> g_MissionAsked;                   // server update thread: the missions asked to stream their world in
   int g_MissionServerMode = 0;                              // server update thread: the replay's mode seen last
+  ULONGLONG g_MissionMarkAt = 0;                            // server update thread: the next look for the recording's worlds
   bool g_MissionAskDone = false;                            // server update thread: this playback's ask made or given up
   bool g_MissionWaitLogged = false;                         // server update thread
 
@@ -921,6 +961,7 @@ namespace
     if (IsMission(entity))
     {
       LogMissionCall("destroyed", entity, "");
+      playlog::Note(playlog::K_MissionGone, entity);
       std::lock_guard<std::mutex> lock(g_MissionMutex);
       g_Missions.erase(std::remove(g_Missions.begin(), g_Missions.end(), entity), g_Missions.end());
       if (util::DiagnosticsOn())   // (the lines' counts)
@@ -957,6 +998,7 @@ namespace
   {
     NoteMission(entity);
     LogMissionCall("aborted (0x143A792D0)", entity, "");
+    playlog::Note(playlog::K_MissionAbort, entity);
     return oMissionAbort(entity);
   }
 
@@ -1010,6 +1052,7 @@ namespace
   {
     NoteMission(entity);
     LogStreamCall("SubLevel", entity, MissionSubLevelLink, in);
+    playlog::Note(playlog::K_MissionWorld, entity, in, 0);
     // (the weather's rain sound let go before that world goes, see Weather.h)
     if (!in)
       weather::WorldGoing("a mission's world streamed out");
@@ -1020,6 +1063,7 @@ namespace
   {
     NoteMission(entity);
     LogStreamCall("PreMissionSubLevel", entity, MissionPreSubLevelLink, in);
+    playlog::Note(playlog::K_MissionWorld, entity, in, 1);
     if (!in)
       weather::WorldGoing("a mission's pre-mission world streamed out");
     oMissionPreSubLevel(entity, in);
@@ -1039,6 +1083,21 @@ namespace
     {
       util::log::Warning("Replay missions: the game's mission entity code isn't what the tools know: the missions aren't logged");
       return;
+    }
+    // (the Pose window's mission world: 0x143A7A0A0's 40 bytes, before its hook's E9 is written; the update list's add
+    // and find, their rip-relative list and call read too)
+    {
+      BYTE entry[sizeof(MissionSubLevelLongBytes)] = {}, add[sizeof(UpdateListAddBytes)] = {},
+        find[sizeof(UpdateListFindBytes)] = {};
+      g_PoseWorldCode = ReadRaw(entry, base + MissionSubLevelRva, sizeof(entry)) && !memcmp(entry, MissionSubLevelLongBytes,
+        sizeof(entry));
+      g_UpdateListCode = ReadRaw(add, base + UpdateListAddRva, sizeof(add)) && !memcmp(add, UpdateListAddBytes, sizeof(add)) &&
+        ReadRaw(find, base + UpdateListFindRva, sizeof(find)) && !memcmp(find, UpdateListFindBytes, sizeof(find)) &&
+        UpdateListAddRva + 10 + *(int const*)(add + 6) == UpdateListRva &&
+        UpdateListAddRva + 15 + *(int const*)(add + 11) == UpdateListFindRva;
+      if (!g_PoseWorldCode || !g_UpdateListCode)
+        util::log::Warning("Pose: mission worlds: %s isn't as the tools read it: the Pose window doesn't bring mission worlds "
+          "in", !g_PoseWorldCode ? "0x143A7A0A0's in-path (its first 40 bytes)" : "the game's mission update list's add or find");
     }
     int made = 0;
     made += util::hooks::CreateGameHook("ReplayMissionMade", base + MissionCtorRva, (PVOID)hMissionCtor, (LPVOID*)&oMissionCtor);
@@ -1149,6 +1208,53 @@ namespace
         return entity;
     }
     return 0;
+  }
+
+  // Server update thread: why the playback doesn't stream out a world it asked in, nullptr if it does (2026-11-29,
+  // Research_Replay_Spawners W2): its mission entity live and still that mission (its name), its world link still the
+  // SubLevel entity it was asked on (a level reloaded can make another at the same address; one that makes the mission
+  // and its world again at the same addresses isn't told apart, as before), the mission not running
+  // (its world is the game's then); and when its keep and request were read at the ask: not kept for the replay (its
+  // StreamOut waits), with a request (+ 0x58: the game's handler drops a StreamOut without one [read in image:
+  // 0x14335F01C], while 0x143A7A0A0's out-path writes three of the mission's fields all the same [read in image:
+  // 0x143A7A14C - 0x143A7A15A]), and not going out already (the sub-level's phase, when StoryReads reads it)
+  char const* MissionAskLeft(MissionAsk const& ask, char* why, size_t size)
+  {
+    bool live = false;
+    {
+      std::lock_guard<std::mutex> lock(g_MissionMutex);
+      live = std::find(g_Missions.begin(), g_Missions.end(), ask.Entity) != g_Missions.end();
+    }
+    if (!live || !IsMission(ask.Entity))
+      return "its mission entity is gone (a level unloading?)";
+    char name[160];
+    MissionName(ask.Entity, name, sizeof(name));
+    if (strcmp(name, ask.Name))
+    {
+      sprintf_s(why, size, "its mission entity 0x%I64X is '%s' now (a level reloaded?)", ask.Entity, name);
+      return why;
+    }
+    __int64 sub = LinkedEntity(ask.Entity, MissionSubLevelLink);
+    if (sub != ask.Sub)
+    {
+      sprintf_s(why, size, "its world link reads 0x%I64X, not the SubLevel entity 0x%I64X it was asked on (a level "
+        "reloaded?)", sub, ask.Sub);
+      return why;
+    }
+    if (MissionRunning(ask.Entity))
+      return "the mission runs now: its world is the game's";
+    if (!ask.Checked)
+      return nullptr;
+    bool kept = false, requested = false;
+    if (!util::hooks::MissionWorldNow(sub, kept, requested))
+      return "its world can't be read as the tools know it now";
+    if (kept)
+      return "it's kept for the replay (its StreamOut waits)";
+    if (!requested)
+      return "it's out already (the game streamed it out meanwhile, or its StreamIn wasn't taken)";
+    if (story_reads::SubLevelPhase(sub, nullptr, 0) == story_reads::Phase_Going)
+      return "it's going out already (the game streams it out)";
+    return nullptr;
   }
 
   // Game thread: the Release mission's partitions looked up by guid in each loaded compartment's
@@ -2145,6 +2251,42 @@ void replay_assetlog::SetRecordedMissions(std::vector<std::string> const& names)
   g_RecordedMissions = names;
 }
 
+bool replay_assetlog::MissionsHooked()
+{
+  return g_MissionsHooked;
+}
+
+int replay_assetlog::MissionsNow(MissionNow* out, int most)
+{
+  std::vector<__int64> missions;
+  {
+    std::lock_guard<std::mutex> lock(g_MissionMutex);
+    missions = g_Missions;
+  }
+  int n = 0;
+  for (__int64 entity : missions)
+  {
+    if (n >= most)
+      break;
+    if (!IsMission(entity))
+      continue;
+    MissionNow& m = out[n];
+    m.Entity = entity;
+    MissionName(entity, m.Name, sizeof(m.Name));
+    m.Running = MissionRunning(entity);
+    int step = 0;
+    m.Step = ReadRaw(&step, entity + 0x124, sizeof(step)) ? step : 0;
+    __int64 data = Q(entity + MissionDataOffset);
+    __int64 asset = data ? Q(data + MissionAssetOffset) : 0;
+    int index = -1;
+    m.Index = asset && ReadRaw(&index, asset + 0x40, sizeof(index)) ? index : -1;
+    m.SubLevel = LinkedEntity(entity, MissionSubLevelLink);
+    m.PreSubLevel = LinkedEntity(entity, MissionPreSubLevelLink);
+    ++n;
+  }
+  return n;
+}
+
 bool replay_assetlog::MissionWorld()
 {
   return g_MissionWorld.load();
@@ -2237,14 +2379,1689 @@ namespace
   }
 }
 
+// ---- The Pose window's mission world: begin (Flicker_NotOffered_2026-11-23\pose_world_test.cpp compiles the lines
+// between this one and its end alone, cut out by extract_pose_world.py)
+// The Pose window's mission world (2026-11-23, route W; the user: "'not offered' should be spawnable everywhere";
+// Flicker_NotOffered_2026-11-23\design_notoffered.md section 4, read_notoffered-world.md sections 1.4 / 1.5,
+// Spawn_All_2026-11-22\decompile_design_2026-11-22.md section 3, its skeptic's A1-A7). A kind that only its mission's
+// world makes (pose_spawn_catalog::Worlds: Drone Works', for Scientist 01 (woman) and the Protector dummy, each from its
+// own spawner there, #58 / #76 [read in data]) is spawned by bringing that world in while a Pose spawn wants it
+// (WantPoseWorld: users, published under the list's lock by pose_spawn::Spawn; everything else here on the server's
+// update thread, before the replay's own missions' pass):
+// - Asked for only while every gate passes, the first that fails the refusal: the code as known (G0); no loading screen,
+//   no replay playing (its own mission's world may be asked for then) (G7, G8); its mission entity in this level with
+//   both its worlds' ServerSubLevelEntities, its world's bundle the catalog's (G1); no mission running (+ 0x11F) or
+//   being started or stopped (+ 0x124), Generated_ActiveMission 0 (G2); Drone Works not available and off the game's
+//   mission update list (its + 0x110 - + 0x124 as 0x143A74150's add rule reads them, and the list itself: otherwise the
+//   game's own update streams it by its sphere) (G3); its world and approach world out (G4); the flags its world acts on
+//   as it's made at 0 (Global_ForceRestartMission: pf_missioninteraction's CompareBool, TriggerOnStart; ReplayingMission;
+//   AllMissionsDisabled: its + 0x11C would go 0 and stream it straight out; the out-of-bounds restriction) and its music
+//   segment not 1, 2 or 6 (G5) - a busy read is asked again for 5 s, an absent flag is 0 as the game reads it; the real
+//   Faith 60 m or more beyond its player triggers' shapes (their box grown by their reach) and beyond its
+//   StreamingSphere's radius and padding (its layer9 area trigger writes CharacterState_Nomad on her entry: enabled only
+//   by its world's own interface input [read in data, design W-a]) (G6); the game's job queue at most half full and no
+//   time jump in the last 10 s (time jumps are noted with [Debug] Diagnostics on only) (G7). One world at a time (G9: the
+//   only one, 20.6 MB; no other new route counts against the design's 150 MB cap yet, so the cap isn't built).
+// - The ask: the 23 story flags StoryReads reads snapshotted (CharacterState_Nomad and Drone Works' own two among them;
+//   the whole table isn't walked: StoryReads has no such walk), the spawner fence opened (Util/Hooks.cpp), then the
+//   mission entity's own 0x143A7A0A0(entity, true) through its hook's trampoline, as the replay's mission world asks
+//   (its in-path builds the StreamIn and calls 0x14335EFB0 only: no mission field written [read in image]).
+// - Asked and in, every second (and 2 s after a loading screen, which decides nothing while it's up; in: also on the
+//   pass that first reads it in): its mission entity gone (a level unloading), or its world link no longer the
+//   sub-level entity it was asked on (a new entity at the same address after a level reload?): lost, nothing sent; its
+//   own mission being started (its + 0x124 2, as 0x143A74F17 and 0x143A79535 write it: that start sends its own world
+//   no StreamOut [read in image]) or running: the game's now (its spawns given up, nothing sent); another mission being
+//   started or stopped (a mission replay's start streams every other world out itself, 0x143A79520), or another
+//   running: let go; the real Faith within 30 m beyond its triggers or sphere, or her place not known: let go.
+// - Asked: in (the sub-level phase read: never yet seen in game but out, design W-d), or not in within 45 s: let go;
+//   still out 2 s after the ask (its StreamIn not taken), or let go by the checks while it still reads out: watched
+//   till 45 s after the ask with the fence kept (the game's handler drops a StreamOut while the world has no request,
+//   its + 0x58 0, and the code that makes the request has other callers [read in image]): a request made after all
+//   gets the StreamOut again, unless its own mission is being started or runs then (the game's, nothing more sent).
+// - In: it reads out or going with nothing sent by the tools: lost (the game streamed it out); no spawn of it for 2 s:
+//   let go. 10 s after it came in the fence is closed to the spawners of the world's 5 templates whose place (their
+//   data's BlueprintTransform) is in its streaming sphere (radius and padding) and to its known ones (Util/Hooks.cpp's
+//   CloseSpawnerFence: one of its templates whose place reads 0 0 0 or isn't a number counts as not read, and stays
+//   fenced). With
+//   Diagnostics on, its fields and the gates' flags are logged every 10 s when they changed.
+// - The let-go: weather::WorldGoing first (the rain sound's asset may be the world's: skeptic A1), then the plain
+//   StreamOut event alone through Util/Hooks.cpp's SendSubLevelStream (pass-through: the replay's "Keep the mission's
+//   world" never keeps it). Never 0x143A7A0A0(entity, false): its out-path writes + 0x120, + 0x11E and + 0x118 and looks
+//   at the availability again, and its return address is one the replay's keep keeps [read in image]. Out: the fence
+//   dropped; 10 s later the 23 flags read again against the snapshot (unchanged, or a warning naming each change).
+// The replay's own playback ask leaves a world the Pose window holds as it is (see ServerUpdate). pose_spawn polls
+// PoseWorldNow and takes its own spawns out: nothing here calls into it (skeptic A7). Not tried in game.
+namespace
+{
+  using pose_spawn_catalog::MissionWorld;
+  const int PoseWorldFenceKey = 0x5057;          // the spawner fence's key (any but 0)
+  const __int64 PoseSubLevelVTableRva = 0x1B47BC0;   // ServerSubLevelEntity (StoryReads' and Util/Hooks.cpp's, read in image)
+  const float PoseWorldAskBeyond = 60.f, PoseWorldKeepBeyond = 30.f;   // m beyond its player triggers and its sphere
+  const ULONGLONG PoseFaithFreshMs = 2000;       // Faith's place older than this: not known
+  const ULONGLONG PoseWorldGateEveryMs = 250;    // the gates read again while a busy read is waited for
+  const ULONGLONG PoseWorldBusyMs = 5000;        // a flag busy that long: refused
+  const ULONGLONG PoseWorldCheckEveryMs = 1000;  // the checks while it's held
+  const ULONGLONG PoseWorldBusyRetryMs = 100;    // a check that read busy or failed: read again this soon
+  const ULONGLONG PoseWorldNoHandleMs = 2000;    // asked, still out this long: its StreamIn wasn't taken
+  const ULONGLONG PoseWorldInMs = 45000;         // asked, not in this long (pose_spawn's ZoneInMs)
+  const ULONGLONG PoseWorldFenceMs = 10000;      // in this long: the fence closed (pose_spawn's ZoneSpawnersMs)
+  const ULONGLONG PoseWorldNoUsersMs = 2000;     // no spawn of it this long: let go
+  const ULONGLONG PoseWorldAfterLoadMs = 2000;   // a loading screen gone this long: the checks again
+  const ULONGLONG PoseWorldOutMs = 30000;        // its StreamOut sent, not out this long: left to the game (warned)
+  const ULONGLONG PoseWorldOwnWaitMs = 10000;    // going, its own mission not read this long: left to the game, none sent
+  const ULONGLONG PoseWorldAfterReadMs = 10000;  // out this long: the flags read again (a busy read: up to 5 s more)
+  const ULONGLONG PoseWorldLogEveryMs = 10000;   // held, Diagnostics on: its fields and the gates' flags when changed
+  const ULONGLONG PoseWorldJumpMs = 10000;       // a time jump this recent: not asked
+  // The flags its gates read (StoryReads.cpp's table; each NameHash = djb2-xor of its name [read in data])
+  const unsigned ActiveMissionFlag = 627307765u, MusicSegmentFlag = 1052910297u;
+  struct GateFlag
+  {
+    unsigned Hash;
+    char const* Name;
+    char const* Why;   // what it does at a value other than 0
+  };
+  const GateFlag GateFlags[] = {
+    { 3734327703u, "Global_ForceRestartMission", "its world would start its mission as it comes in (pf_missioninteraction's "
+      "CompareBool on it, TriggerOnStart [read in data])" },
+    { 3404585294u, "Global_ReplayingMission", "a mission replay is under way" },
+    { 2739492283u, "Generated_AllMissionsDisabled", "the game would stream it straight out again (its + 0x11C going 0, "
+      "0x143A770AF [read in image])" },
+    { 2114041742u, "Global_MissionOOBRestrictionEnabled", "a mission's out-of-bounds restriction is on" } };
+  // ... and the ones logged with them (its own two, and the one its layer9 area trigger writes)
+  const unsigned LoggedFlags[] = { 627307765u, 3734327703u, 3404585294u, 2739492283u, 2114041742u, 1052910297u, 3402394878u,
+    3449576818u, 1913967133u };
+
+  // Published (under g_PoseWorldMutex): the users (pose_spawn's), the want's cycle (bumped each time they go 0 -> 1),
+  // the state for the cycle it's for, why, when it came in
+  struct PoseWorldShared
+  {
+    int Users;
+    int Cycle;
+    int State;
+    int StateCycle;
+    char Why[300];
+    ULONGLONG InAt;
+  };
+  std::mutex g_PoseWorldMutex;
+  PoseWorldShared g_PoseWorldShared{};
+  // The real Faith's place (SetPoseFaithPlace, the camera's thread)
+  std::mutex g_PoseFaithMutex;
+  bool g_PoseFaithKnown = false;                 // under it
+  float g_PoseFaithPlace[3] = {};                // under it
+  ULONGLONG g_PoseFaithAt = 0;                   // under it
+  // The server's thread's own
+  struct PoseWorldServer
+  {
+    int State = replay_assetlog::PoseWorld_None;
+    int Cycle = 0;                               // the want's cycle its state is for
+    int WentCycle = 0;                           // the want whose world went last (not asked again for it)
+    int World = 0;                               // its Worlds[] row
+    __int64 Mission = 0, Sub = 0, Pre = 0;       // the mission entity, its world's and approach world's sub-level entities
+    ULONGLONG GateAt = 0, BusySince = 0, AskedAt = 0, InAt = 0, CheckAt = 0, NoUsersSince = 0, LoadGoneAt = 0, GoingAt = 0;
+    ULONGLONG LookAt = 0;
+    bool Loading = false, FenceClosed = false, OutSent = false;
+    bool GameOut = false;                        // PoseWorldKeep's (f): the game streamed it out (its StreamOut not read)
+    bool Untaken = false;                        // let go while it read out (its StreamIn not taken): watched till
+                                                 // PoseWorldInMs
+    int OutSends = 0;                            // the StreamOuts the tools sent it since the ask
+    ULONGLONG WaitAt = 0;                        // going: out waited for since (GoingAt: its last StreamOut)
+    char GoingWhy[300] = "";
+    int BeforeStatus[story_reads::StoryFlagCount] = {};
+    int BeforeValue[story_reads::StoryFlagCount] = {};
+    bool AfterPending = false;
+    ULONGLONG AfterAt = 0;
+    BYTE Looked[0x18] = {};                      // (Diagnostics: its fields and flags as last logged)
+    int LookedFlags[sizeof(LoggedFlags) / sizeof(LoggedFlags[0])] = {};
+    bool LookedOnce = false;
+    // (its StreamOut-save read as last logged for this stream-in, Sub and InAt; its save data due a pass after the tools'
+    // StreamOut)
+    __int64 SavesSub = 0;
+    ULONGLONG SavesInAt = 0;
+    int SavesLogged = -2;
+    bool SaveDataDue = false;
+    // (route W's asks in this stream-in: each spawner and its + 0xF4 then, for PoseWorldGameOwn's warning)
+    __int64 AskedSpawner[4] = {};
+    int AskedCount[4] = {};
+    char AskedTemplate[4][96] = {};
+    bool AskedWarned[4] = {};
+    int AskedN = 0;
+    bool RecheckAsked = false;                   // (the game's now: the asks' + 0xF4 compared again at the after-read)
+    bool QuitLeft = false;                       // (left to the game while it quits)
+  };
+  PoseWorldServer g_PoseWorld;
+
+  int PoseWorldIndex(char const* mission)
+  {
+    for (int k = 0; mission && k < pose_spawn_catalog::WorldCount; ++k)
+      if (!_stricmp(pose_spawn_catalog::Worlds[k].Mission, mission))
+        return k;
+    return -1;
+  }
+
+  void PublishPoseWorld(int state, int cycle, char const* why, ULONGLONG inAt)
+  {
+    std::lock_guard<std::mutex> lock(g_PoseWorldMutex);
+    g_PoseWorldShared.State = state;
+    g_PoseWorldShared.StateCycle = cycle;
+    strncpy_s(g_PoseWorldShared.Why, why ? why : "", _TRUNCATE);
+    g_PoseWorldShared.InAt = inAt;
+  }
+
+  int PoseWorldAnswer(int result, char* out, size_t size, char const* format, ...)
+  {
+    if (out && size)
+    {
+      va_list args;
+      va_start(args, format);
+      _vsnprintf_s(out, size, _TRUNCATE, format, args);
+      va_end(args);
+    }
+    return result;
+  }
+
+  void PoseWorldAppend(char* out, size_t size, char const* format, ...)
+  {
+    size_t used = strlen(out);
+    if (used + 1 >= size)
+      return;
+    va_list args;
+    va_start(args, format);
+    _vsnprintf_s(out + used, size - used, _TRUNCATE, format, args);
+    va_end(args);
+  }
+
+  // Faith's place as last handed, if it's at most PoseFaithFreshMs old at now (one handed on the camera's thread after
+  // the server's pass read its clock is newer than now: fresh, age 0)
+  bool PoseFaithNow(float* place, ULONGLONG now)
+  {
+    std::lock_guard<std::mutex> lock(g_PoseFaithMutex);
+    if (!g_PoseFaithKnown || (now > g_PoseFaithAt && now - g_PoseFaithAt > PoseFaithFreshMs))
+      return false;
+    memcpy(place, g_PoseFaithPlace, sizeof(g_PoseFaithPlace));
+    return true;
+  }
+
+  // How far a place is beyond its player triggers' shapes (their places' box grown by their reach; -1 inside)
+  float BeyondTriggers(MissionWorld const& w, float const* p)
+  {
+    float d2 = 0.f;
+    bool inside = true;
+    for (int i = 0; i < 3; ++i)
+    {
+      float lo = w.Min[i] - w.Reach, hi = w.Max[i] + w.Reach;
+      float out = p[i] < lo ? lo - p[i] : p[i] > hi ? p[i] - hi : 0.f;
+      inside = inside && out == 0.f;
+      d2 += out * out;
+    }
+    return inside ? -1.f : sqrtf(d2);
+  }
+
+  // ... beyond its StreamingSphere's radius and padding (negative inside)
+  float BeyondSphere(MissionWorld const& w, float const* p)
+  {
+    float dx = p[0] - w.Sphere[0], dy = p[1] - w.Sphere[1], dz = p[2] - w.Sphere[2];
+    return sqrtf(dx * dx + dy * dy + dz * dz) - (w.Radius + w.Padding);
+  }
+
+  bool MissionLive(__int64 entity)
+  {
+    {
+      std::lock_guard<std::mutex> lock(g_MissionMutex);
+      if (std::find(g_Missions.begin(), g_Missions.end(), entity) == g_Missions.end())
+        return false;
+    }
+    return IsMission(entity);
+  }
+
+  // The mission entities' run and step bytes (+ 0x11F, + 0x124): the first running and the first being started or
+  // stopped (0 none), with their names; how many were looked at
+  struct MissionsBusy
+  {
+    int Count;
+    __int64 Running;
+    char RunningName[96];
+    __int64 Stepping;
+    char SteppingName[96];
+    int Step;
+  };
+  void ReadMissionsBusy(MissionsBusy& out)
+  {
+    out = MissionsBusy{};
+    std::vector<__int64> missions;
+    {
+      std::lock_guard<std::mutex> lock(g_MissionMutex);
+      missions = g_Missions;
+    }
+    for (__int64 entity : missions)
+    {
+      if (!IsMission(entity))
+        continue;
+      ++out.Count;
+      BYTE running = 0;
+      int step = 0;
+      if (!out.Running && ReadRaw(&running, entity + MissionRunningOffset, 1) && running)
+      {
+        out.Running = entity;
+        MissionName(entity, out.RunningName, sizeof(out.RunningName));
+      }
+      if (!out.Stepping && ReadRaw(&step, entity + 0x124, sizeof(step)) && step)
+      {
+        out.Stepping = entity;
+        out.Step = step;
+        MissionName(entity, out.SteppingName, sizeof(out.SteppingName));
+      }
+    }
+  }
+
+  // A flag as the game reads it: 1 a value (an absent flag 0, as the game reads it [read in code: StoryReads.h]), 0
+  // busy (the game holds its lock: asked again), -1 not read (status says why)
+  int GateRead(unsigned hash, int& value, int& status)
+  {
+    value = 0;
+    status = story_reads::ReadFlag(hash, &value);
+    if (status == story_reads::Read_Value)
+      return 1;
+    value = 0;
+    if (status == story_reads::Read_Absent)
+      return 1;
+    return status == story_reads::Read_Busy ? 0 : -1;
+  }
+
+  char const* FlagNameOf(unsigned hash)
+  {
+    char const* name = story_reads::StoryFlagName(story_reads::StoryFlagIndex(hash));
+    return name && name[0] ? name : "a flag";
+  }
+
+  // Its own fields, + 0x110 - + 0x127 (false: not read)
+  struct MissionFields
+  {
+    UINT Wait;          // + 0x110 (1: wait till Faith leaves its area)
+    float Reenable;     // + 0x114
+    float StreamOutAt;  // + 0x118
+    UINT Flags;         // + 0x11C: enabled, + 0x11D available, + 0x11E completed (stream out when far), + 0x11F running
+    BYTE WaitFar;       // + 0x120
+    int Step;           // + 0x124
+  };
+  bool ReadMissionFields(__int64 entity, MissionFields& f)
+  {
+    BYTE st[0x18] = {};
+    if (!ReadRaw(st, entity + MissionStateFrom, sizeof(st)))
+      return false;
+    memcpy(&f.Wait, st, 4);
+    memcpy(&f.Reenable, st + 4, 4);
+    memcpy(&f.StreamOutAt, st + 8, 4);
+    memcpy(&f.Flags, st + 0xC, 4);
+    f.WaitFar = st[0x10];
+    memcpy(&f.Step, st + 0x14, 4);
+    return true;
+  }
+
+  // 1 the game's mission update list ([0x142584BB0]) has it as 0x143174F20 finds one, 0 not, -1 not read: 1 if it's in
+  // the list's [+ 0x28, + 0x30) (8-byte entries), plus the ints at + 8 of its 16-byte entries in [+ 0x48, + 0x50) (the
+  // pending changes, where the game's add puts {mission, 1}), more than 0 (added as 32-bit ints, as the game adds them)
+  int InUpdateList(__int64 entity)
+  {
+    if (!g_UpdateListCode)
+      return -1;
+    __int64 list = Q((__int64)g_gameHandle + UpdateListRva);
+    __int64 first = 0, last = 0, pending = 0, pendingEnd = 0;
+    if (list < 0x10000 || !ReadRaw(&first, list + 0x28, 8) || !ReadRaw(&last, list + 0x30, 8) ||
+        !ReadRaw(&pending, list + 0x48, 8) || !ReadRaw(&pendingEnd, list + 0x50, 8))
+      return -1;
+    unsigned found = 0, sum = 0;
+    if (first || last)
+    {
+      if (first < 0x10000 || last < first || (last - first) % 8 || last - first > 8 * 4096)
+        return -1;
+      for (__int64 at = first; at < last && !found; at += 8)
+      {
+        __int64 v = 0;
+        if (!ReadRaw(&v, at, 8))
+          return -1;
+        found = v == entity ? 1u : 0u;
+      }
+    }
+    if (pending || pendingEnd)
+    {
+      if (pending < 0x10000 || pendingEnd < pending || (pendingEnd - pending) % 16 || pendingEnd - pending > 16 * 4096)
+        return -1;
+      for (__int64 at = pending; at < pendingEnd; at += 16)
+      {
+        BYTE e[16] = {};
+        if (!ReadRaw(e, at, sizeof(e)))
+          return -1;
+        __int64 v = 0;
+        int count = 0;
+        memcpy(&v, e, 8);
+        memcpy(&count, e + 8, 4);
+        if (v == entity)
+          sum += (unsigned)count;
+      }
+    }
+    return (int)(sum + found) > 0 ? 1 : 0;
+  }
+
+  // The 23 story flags (StoryReads' table, by its index) read now
+  void ReadStoryFlags(int* status, int* value)
+  {
+    for (int i = 0; i < story_reads::StoryFlagCount; ++i)
+    {
+      value[i] = 0;
+      status[i] = story_reads::ReadFlag(story_reads::StoryFlagHash(i), &value[i]);
+    }
+  }
+
+  void FlagValueText(int status, int value, char* out, size_t size)
+  {
+    if (status == story_reads::Read_Value)
+      _snprintf_s(out, size, _TRUNCATE, "%d", value);
+    else
+      _snprintf_s(out, size, _TRUNCATE, "%s", story_reads::StatusText(status));
+  }
+
+  // Those of hashes as read: "Name 0, Name 1, ..."
+  void FlagsText(int const* status, int const* value, unsigned const* hashes, int n, char* out, size_t size)
+  {
+    out[0] = 0;
+    for (int k = 0; k < n; ++k)
+    {
+      int i = story_reads::StoryFlagIndex(hashes[k]);
+      if (i < 0)
+        continue;
+      char v[64];
+      FlagValueText(status[i], value[i], v, sizeof(v));
+      PoseWorldAppend(out, size, "%s%s %s", out[0] ? ", " : "", story_reads::StoryFlagName(i), v);
+    }
+  }
+
+  // The story flags that read otherwise now than before ("X 0 -> 1"): how many; unread: how many couldn't be compared
+  int FlagChanges(int const* beforeStatus, int const* beforeValue, int const* status, int const* value, char* out, size_t size,
+    int& unread)
+  {
+    int changed = 0;
+    unread = 0;
+    out[0] = 0;
+    for (int i = 0; i < story_reads::StoryFlagCount; ++i)
+    {
+      bool was = beforeStatus[i] == story_reads::Read_Value || beforeStatus[i] == story_reads::Read_Absent;
+      bool is = status[i] == story_reads::Read_Value || status[i] == story_reads::Read_Absent;
+      if (!was || !is)
+      {
+        ++unread;
+        continue;
+      }
+      if (beforeStatus[i] == status[i] && (status[i] == story_reads::Read_Absent || beforeValue[i] == value[i]))
+        continue;
+      char a[48], b[48];
+      FlagValueText(beforeStatus[i], beforeValue[i], a, sizeof(a));
+      FlagValueText(status[i], value[i], b, sizeof(b));
+      PoseWorldAppend(out, size, "%s%s %s -> %s", changed ? ", " : "", story_reads::StoryFlagName(i), a, b);
+      ++changed;
+    }
+    return changed;
+  }
+
+  // The ask's gates, in order (the first that fails is the refusal): 0 they pass (entity, sub, pre: the mission entity
+  // and its worlds' sub-level entities; gates: what was read, for the log), 1 refused (why), 2 a flag reads busy:
+  // asked again (why)
+  int PoseWorldGates(MissionWorld const& w, ULONGLONG now, __int64& entity, __int64& sub, __int64& pre, char* why,
+    size_t size, char* gates, size_t gatesSize)
+  {
+    __int64 base = (__int64)g_gameHandle;
+    entity = sub = pre = 0;
+    gates[0] = 0;
+    // G0, G7, G8
+    if (!replay_assetlog::PoseWorldsAvailable() || !oMissionSubLevel)
+      return PoseWorldAnswer(1, why, size, "The missions' or sub-levels' code isn't as the tools know it (see CT.log): %s' "
+        "world isn't brought in", w.Mission);
+    if (util::hooks::LoadScreenShown())
+      return PoseWorldAnswer(1, why, size, "A loading screen is up: %s' world isn't asked for (try again after it)", w.Mission);
+    if (g_Mode.load() == 2)
+      return PoseWorldAnswer(1, why, size, "Not while a replay plays (its own mission's world may be asked for then)");
+    // G1
+    entity = MissionNamed(w.Mission);
+    if (!entity)
+      return PoseWorldAnswer(1, why, size, "%s has no mission entity with its world in this level", w.Mission);
+    sub = LinkedEntity(entity, MissionSubLevelLink);
+    pre = LinkedEntity(entity, MissionPreSubLevelLink);
+    if (Q(sub) != base + PoseSubLevelVTableRva || Q(pre) != base + PoseSubLevelVTableRva)
+      return PoseWorldAnswer(1, why, size, "%s' world or approach world isn't a ServerSubLevelEntity as the tools know it "
+        "(0x%I64X, 0x%I64X)", w.Mission, sub, pre);
+    char bundle[160] = "", preBundle[160] = "";
+    int phase = story_reads::SubLevelPhase(sub, bundle, sizeof(bundle));
+    int prePhase = story_reads::SubLevelPhase(pre, preBundle, sizeof(preBundle));
+    if (_stricmp(bundle, w.Bundle))
+      return PoseWorldAnswer(1, why, size, "%s' world streams '%s', not '%s' (the catalog's): not asked", w.Mission,
+        bundle[0] ? bundle : "(not read)", w.Bundle);
+    // G2
+    MissionsBusy busy;
+    ReadMissionsBusy(busy);
+    if (busy.Running)
+      return PoseWorldAnswer(1, why, size, "'%s' runs now: not while a mission runs", busy.RunningName);
+    if (busy.Stepping)
+      return PoseWorldAnswer(1, why, size, "'%s' is being started or stopped (its step %d): not now", busy.SteppingName,
+        busy.Step);
+    int value = 0, status = 0;
+    int read = GateRead(ActiveMissionFlag, value, status);
+    if (read == 0)
+      return PoseWorldAnswer(2, why, size, "Generated_ActiveMission reads busy (the game holds its lock): asked again");
+    if (read < 0)
+      return PoseWorldAnswer(1, why, size, "Generated_ActiveMission couldn't be read (%s): not asked",
+        story_reads::StatusText(status));
+    if (value)
+      return PoseWorldAnswer(1, why, size, "A mission runs now (Generated_ActiveMission %d): not while a mission runs", value);
+    // G3
+    MissionFields f{};
+    if (!ReadMissionFields(entity, f))
+      return PoseWorldAnswer(1, why, size, "%s' own fields couldn't be read: not asked", w.Mission);
+    BYTE enabled = (BYTE)(f.Flags & 0xFF), available = (BYTE)((f.Flags >> 8) & 0xFF), completed = (BYTE)((f.Flags >> 16) & 0xFF);
+    int listed = InUpdateList(entity);
+    if (f.Wait == 1 || f.Reenable > 0.f || f.StreamOutAt > 0.f || available || completed || f.WaitFar || listed != 0)
+      return PoseWorldAnswer(1, why, size, "%s is available or on the game's mission update list (+ 0x110 %u, + 0x114 %.2f, "
+        "+ 0x118 %.2f, + 0x11C %08X, + 0x120 %02X, the update list %s): the game would stream its world itself", w.Mission,
+        f.Wait, f.Reenable, f.StreamOutAt, f.Flags, f.WaitFar, listed > 0 ? "has it" : listed < 0 ? "not read" : "hasn't it");
+    // G4
+    if (phase == story_reads::Phase_Unknown || prePhase == story_reads::Phase_Unknown)
+      return PoseWorldAnswer(1, why, size, "%s' world's or approach world's state couldn't be read: not asked", w.Mission);
+    if (phase != story_reads::Phase_Out)
+      return PoseWorldAnswer(1, why, size, "%s' world is in already (%s: the game's, or the replay's): not asked", w.Mission,
+        story_reads::PhaseText(phase));
+    if (prePhase != story_reads::Phase_Out)
+      return PoseWorldAnswer(1, why, size, "Its approach world (%s) is in (%s): its mission may be on its way", preBundle,
+        story_reads::PhaseText(prePhase));
+    // G5
+    char flags[600] = "Generated_ActiveMission 0";
+    for (GateFlag const& g : GateFlags)
+    {
+      read = GateRead(g.Hash, value, status);
+      if (read == 0)
+        return PoseWorldAnswer(2, why, size, "%s reads busy (the game holds its lock): asked again", g.Name);
+      if (read < 0)
+        return PoseWorldAnswer(1, why, size, "%s couldn't be read (%s): not asked", g.Name, story_reads::StatusText(status));
+      if (value)
+        return PoseWorldAnswer(1, why, size, "%s is %d: %s", g.Name, value, g.Why);
+      PoseWorldAppend(flags, sizeof(flags), ", %s 0", g.Name);
+    }
+    read = GateRead(MusicSegmentFlag, value, status);
+    if (read == 0)
+      return PoseWorldAnswer(2, why, size, "Music_MusicSegment reads busy (the game holds its lock): asked again");
+    if (read < 0)
+      return PoseWorldAnswer(1, why, size, "Music_MusicSegment couldn't be read (%s): not asked",
+        story_reads::StatusText(status));
+    if (value == 1 || value == 2 || value == 6)
+      return PoseWorldAnswer(1, why, size, "Music_MusicSegment is %d: its mission music could start (missionmusic_progression_pf "
+        "reads it; whether a segment event starts a stopped sound isn't known)", value);
+    PoseWorldAppend(flags, sizeof(flags), ", Music_MusicSegment %d", value);
+    // G6
+    float faith[3];
+    if (!PoseFaithNow(faith, now))
+      return PoseWorldAnswer(1, why, size, "Where the real Faith is isn't known now (her place isn't read: not spawned, or the "
+        "Pose window's update isn't running)");
+    float box = BeyondTriggers(w, faith), sphere = BeyondSphere(w, faith);
+    if (box < PoseWorldAskBeyond)
+      return PoseWorldAnswer(1, why, size, "The real Faith (%.0f %.0f %.0f) is %s %s' player triggers (%.0f m beyond their area; "
+        "%.0f m needed: they'd start its story for her)", faith[0], faith[1], faith[2], box < 0.f ? "among" : "near", w.Mission,
+        box < 0.f ? 0.f : box, PoseWorldAskBeyond);
+    if (sphere < PoseWorldAskBeyond)
+      return PoseWorldAnswer(1, why, size, "The real Faith (%.0f %.0f %.0f) is %.0f m beyond %s' streaming sphere (%.0f m "
+        "needed)", faith[0], faith[1], faith[2], sphere < 0.f ? 0.f : sphere, w.Mission, PoseWorldAskBeyond);
+    // G7
+    int count = 0, room = 0;
+    if (!util::hooks::JobQueueNow(count, room))
+      return PoseWorldAnswer(1, why, size, "The game's job queue couldn't be read: not asked");
+    if (count > room / 2)
+      return PoseWorldAnswer(1, why, size, "The game's job queue holds %d of %d jobs (more than half): not asked now", count, room);
+    ULONGLONG jump = util::hooks::LastTimeJumpAt();
+    if (jump && now >= jump && now - jump < PoseWorldJumpMs)
+      return PoseWorldAnswer(1, why, size, "A time jump was %.1f s ago: not asked within %.0f s of one", (now - jump) / 1000.0,
+        PoseWorldJumpMs / 1000.0);
+    _snprintf_s(gates, gatesSize, _TRUNCATE, "the gates: %d mission entities, none running or being started or stopped; %s; "
+      "%s + 0x110 %u, + 0x114 %.2f, + 0x118 %.2f, + 0x11C %08X (enabled %d), + 0x120 %02X, + 0x124 %d, not on the update list; "
+      "its world '%s' and approach world '%s' out; the real Faith at %.0f %.0f %.0f, %.0f m beyond its player triggers' area "
+      "and %.0f m beyond its streaming sphere; the job queue %d of %d; %s", busy.Count, flags, w.Mission, f.Wait, f.Reenable,
+      f.StreamOutAt, f.Flags, enabled, f.WaitFar, f.Step, bundle, preBundle, faith[0], faith[1], faith[2], box, sphere, count,
+      room, jump ? "no time jump in the last 10 s" : "no time jump noted (they're noted with [Debug] Diagnostics on only)");
+    return 0;
+  }
+
+  // Its world's StreamOut-save test as the game's handler makes it (0x14335EFDE .. 0x14335F075): content state 3, or 2
+  // with + 0x6C bit 0 clear; [sub + 0x120] bit 0; [sub + 0x88] set; its context's + 0x8C 2 [read in image]
+  struct StreamOutRead
+  {
+    int Result;                // 1 it would save, 0 it wouldn't, -1 not read
+    char Why[120];             // (-1: why)
+    int ContentRead;           // [sub + 0x58]: 1 there, 0 null, -1 not read
+    int State;                 // [content + 8], -1 not read
+    int Content6C, Bit120;     // [content + 0x6C] (read for state 2 only), [sub + 0x120] (bytes; -1 not read)
+    int LinkRead;              // [sub + 0x88]: 1 read, -1 not
+    __int64 Link88;
+    int Mode;                  // [ctx + 0x8C], -1 not read
+  };
+  int g_StreamOutCode = -1;    // (-1 not checked yet, 0 not as known, 1 as known)
+  bool StreamOutCodeKnown()
+  {
+    if (g_StreamOutCode >= 0)
+      return g_StreamOutCode == 1;
+    static const BYTE eventId[] = { 0x3D, 0x77, 0xF6, 0xF3, 0x21 };
+    static const BYTE content[] = { 0x48, 0x8D, 0x4B, 0x58, 0xE8, 0xC4, 0x47, 0xF9, 0xFF, 0x84, 0xC0, 0x74, 0x70, 0xF6, 0x83, 0x20,
+      0x01, 0x00, 0x00, 0x01, 0x74, 0x67, 0x48, 0x8B, 0x8B, 0x88, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x74, 0x5B, 0xE8, 0x66, 0xD5,
+      0xDE, 0xFF, 0x83, 0xB8, 0x8C, 0x00, 0x00, 0x00, 0x02, 0x75, 0x4D };
+    static const BYTE state[] = { 0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x16, 0x8B, 0x48, 0x08, 0x83, 0xF9, 0x03, 0x74, 0x0B,
+      0x83, 0xF9, 0x02, 0x75, 0x09, 0xF6, 0x40, 0x6C, 0x01, 0x75, 0x03, 0xB0, 0x01, 0xC3 };
+    static const BYTE context[] = { 0x48, 0x8B, 0x01, 0x48, 0x8B, 0x40, 0x38, 0xC3 };
+    __int64 base = (__int64)g_gameHandle;
+    BYTE a[sizeof(eventId)] = {}, b[sizeof(content)] = {}, c[sizeof(state)] = {}, d[sizeof(context)] = {};
+    bool ok = ReadRaw(a, base + 0x335EFDE, sizeof(a)) && !memcmp(a, eventId, sizeof(a)) &&
+      ReadRaw(b, base + 0x335F053, sizeof(b)) && !memcmp(b, content, sizeof(b)) &&
+      ReadRaw(c, base + 0x32F3820, sizeof(c)) && !memcmp(c, state, sizeof(c)) &&
+      ReadRaw(d, base + 0x314C5E0, sizeof(d)) && !memcmp(d, context, sizeof(d));
+    g_StreamOutCode = ok ? 1 : 0;
+    if (!ok)
+      util::log::Warning("Pose: mission worlds: the game's StreamOut save test (0x14335EFDE - 0x14335F080, 0x1432F3820, "
+        "0x14314C5E0) isn't as the tools know it: whether a world's StreamOut keeps its spawners' state can't be read, so "
+        "route W asks none of its spawners");
+    return ok;
+  }
+  void ReadStreamOut(__int64 sub, StreamOutRead& r)
+  {
+    r = StreamOutRead{};
+    r.Result = -1;
+    r.ContentRead = r.State = r.Content6C = r.Bit120 = r.LinkRead = r.Mode = -1;
+    __int64 base = (__int64)g_gameHandle;
+    if (!StreamOutCodeKnown())
+    {
+      strcpy_s(r.Why, "the game's StreamOut save test isn't as the tools know it");
+      return;
+    }
+    if (!sub || Q(sub) != base + PoseSubLevelVTableRva)
+    {
+      _snprintf_s(r.Why, sizeof(r.Why), _TRUNCATE, "its SubLevel entity 0x%I64X isn't a ServerSubLevelEntity now", sub);
+      return;
+    }
+    // (the game's order, nothing read after the first false: 0x1432F3820 on + 0x58 (content null false, state 3 true, 2
+    // true if + 0x6C bit 0 is clear, else false), + 0x120 bit 0, + 0x88 not null, [[+ 0x88]] + 0x38's + 0x8C 2)
+    __int64 content = 0;
+    if (!ReadRaw(&content, sub + 0x58, sizeof(content)))
+    {
+      strcpy_s(r.Why, "its + 0x58 (its content) couldn't be read");
+      return;
+    }
+    r.ContentRead = content ? 1 : 0;
+    if (!content)
+    {
+      r.Result = 0;
+      return;
+    }
+    unsigned st = 0;
+    if (!ReadRaw(&st, content + 8, sizeof(st)))
+    {
+      strcpy_s(r.Why, "its content's state (+ 8) couldn't be read");
+      return;
+    }
+    r.State = (int)st;
+    if (st != 3)
+    {
+      BYTE f6c = 0;
+      if (st != 2)
+      {
+        r.Result = 0;
+        return;
+      }
+      if (!ReadRaw(&f6c, content + 0x6C, 1))
+      {
+        strcpy_s(r.Why, "its content's + 0x6C couldn't be read");
+        return;
+      }
+      r.Content6C = f6c;
+      if (f6c & 1)
+      {
+        r.Result = 0;
+        return;
+      }
+    }
+    BYTE bit = 0;
+    if (!ReadRaw(&bit, sub + 0x120, 1))
+    {
+      strcpy_s(r.Why, "its + 0x120 couldn't be read");
+      return;
+    }
+    r.Bit120 = bit;
+    if (!(bit & 1))
+    {
+      r.Result = 0;
+      return;
+    }
+    if (!ReadRaw(&r.Link88, sub + 0x88, sizeof(r.Link88)))
+    {
+      strcpy_s(r.Why, "its + 0x88 couldn't be read");
+      return;
+    }
+    r.LinkRead = 1;
+    if (!r.Link88)
+    {
+      r.Result = 0;
+      return;
+    }
+    __int64 object = 0, ctx = 0;
+    unsigned mode = 0;
+    if (!ReadRaw(&object, r.Link88, sizeof(object)) || !ReadRaw(&ctx, object + 0x38, sizeof(ctx)) || !ctx ||
+        !ReadRaw(&mode, ctx + 0x8C, sizeof(mode)))
+    {
+      strcpy_s(r.Why, "its + 0x88 link's context couldn't be read");
+      return;
+    }
+    r.Mode = (int)mode;
+    r.Result = mode == 2 ? 1 : 0;
+  }
+  // The read as a clause: "its StreamOut would SAVE ..." (1), "... would not save ..." (0) or "whether ... isn't
+  // known (...)" (-1); what was read in brackets, "-" for a part the game's test stops before
+  void StreamOutText(StreamOutRead const& r, char* out, size_t size)
+  {
+    if (r.Result < 0)
+    {
+      _snprintf_s(out, size, _TRUNCATE, "whether its StreamOut would keep its spawners' state isn't known (not read: %s)",
+        r.Why);
+      return;
+    }
+    char state[16] = "-", f6c[16] = "-", bit[16] = "-", link[32] = "-", mode[16] = "-";
+    if (r.State >= 0)
+      sprintf_s(state, "%d", r.State);
+    if (r.Content6C >= 0)
+      sprintf_s(f6c, "%02X", r.Content6C);
+    if (r.Bit120 >= 0)
+      sprintf_s(bit, "%02X", r.Bit120);
+    if (r.LinkRead > 0)
+      sprintf_s(link, "0x%I64X", r.Link88);
+    if (r.Mode >= 0)
+      sprintf_s(mode, "%d", r.Mode);
+    _snprintf_s(out, size, _TRUNCATE, "its StreamOut would %s (content %s, its state %s, + 0x6C %s, + 0x120 %s, + 0x88 %s, "
+      "mode + 0x8C %s; '-': not read, the game's test stops before it)", r.Result ? "SAVE its spawners' state for its next "
+      "stream-in" : "not save its spawners' state", r.ContentRead > 0 ? "there" : "null", state, f6c, bit, link, mode);
+  }
+  // Its save data (+ 0x108, + 0x110) after the tools' StreamOut, logged (when: the words)
+  void LogSaveData(char const* mission, __int64 sub, char const* when)
+  {
+    __int64 data = 0;
+    unsigned size = 0;
+    bool read = sub && Q(sub) == (__int64)g_gameHandle + PoseSubLevelVTableRva && ReadRaw(&data, sub + 0x108, sizeof(data)) &&
+      ReadRaw(&size, sub + 0x110, sizeof(size));
+    if (read)
+      util::log::Write("Pose: %s' world %s: [sub + 0x108] 0x%I64X, [sub + 0x110] %u (its saved state's blob and size: its "
+        "constructor zeroes them; that they're save data is inferred)", mission, when, data, size);
+    else
+      util::log::Write("Pose: %s' world %s: its SubLevel entity 0x%I64X's + 0x108 / + 0x110 not read (not one now)", mission,
+        when, sub);
+  }
+
+  int PoseWorldSpawnCount(__int64 spawner);
+
+  // The state changes (the server's thread)
+  void PoseWorldLost(char const* why, ULONGLONG now)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    util::hooks::DropSpawnerFence(PoseWorldFenceKey);
+    util::log::Warning("Pose: %s' world lost: %s (%s; its spawns of it given up)", pose_spawn_catalog::Worlds[p.World].Mission,
+      why, p.OutSends ? "nothing more sent by the tools after its StreamOut" : "nothing sent by the tools");
+    // (a route W spawn of this stream-in whose count rose, or can't be read now, while its StreamOut would save or isn't
+    // read; a world the game streamed out reads as one that wouldn't save, so its StreamOut is taken as not read)
+    StreamOutRead r{};
+    r.Result = -1;
+    bool gameOut = p.GameOut;
+    p.GameOut = false;
+    if (p.AskedN > 0 && MissionLive(p.Mission) && !gameOut)
+      ReadStreamOut(p.Sub, r);
+    for (int i = 0; i < p.AskedN && r.Result != 0; ++i)
+    {
+      int count = PoseWorldSpawnCount(p.AskedSpawner[i]);
+      if (p.AskedCount[i] < 0 || (count >= 0 && count <= p.AskedCount[i]))
+        continue;
+      char countText[32] = "not readable";
+      if (count >= 0)
+        sprintf_s(countText, "%d", count);
+      util::log::Warning("Pose: %s' world lost with its spawner 0x%I64X (%s) used by the Pose window in this stream-in (its "
+        "+ 0xF4 %d at the ask, %s now; its StreamOut %s): the mission's own spawn from it may be refused this run; if its %s "
+        "is missing, restart the mission (or load a save from before)", pose_spawn_catalog::Worlds[p.World].Mission,
+        p.AskedSpawner[i], p.AskedTemplate[i], p.AskedCount[i], countText, r.Result == 1 ? "would keep its spawners' state" :
+        gameOut ? "was the game's (not read)" : "not read", p.AskedTemplate[i]);
+    }
+    p.AskedN = 0;
+    p.State = replay_assetlog::PoseWorld_Lost;
+    p.AfterPending = true;
+    p.AfterAt = now + PoseWorldAfterReadMs;
+    PublishPoseWorld(p.State, p.Cycle, why, 0);
+  }
+
+  // A route W spawner's + 0xF4 now (-1 not read, or not a spawner any more)
+  const __int64 PoseSpawnerVTableRva = 0x1C4B388;
+  int PoseWorldSpawnCount(__int64 spawner)
+  {
+    __int64 vtable = 0;
+    int count = -1;
+    if (!ReadRaw(&vtable, spawner, sizeof(vtable)) || vtable != (__int64)g_gameHandle + PoseSpawnerVTableRva ||
+        !ReadRaw(&count, spawner + 0xF4, sizeof(count)))
+      return -1;
+    return count;
+  }
+
+  // A route W spawn of this stream-in that spent its spawner's count (+ 0xF4, 0x143390EC4), the mission's own: warned once
+  void WarnAskedSpent(char const* when)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    for (int i = 0; i < p.AskedN; ++i)
+    {
+      int count = PoseWorldSpawnCount(p.AskedSpawner[i]);
+      if (p.AskedWarned[i] || p.AskedCount[i] < 0 || count <= p.AskedCount[i])
+        continue;
+      p.AskedWarned[i] = true;
+      util::log::Warning("Pose: %s' world %s with its spawner 0x%I64X (%s) used by the Pose window in this stream-in (its + "
+        "0xF4 %d at the ask, %d now): the mission's own spawn from it may be refused this run; if its %s is missing, restart "
+        "the mission (or load a save from before)", pose_spawn_catalog::Worlds[p.World].Mission, when, p.AskedSpawner[i],
+        p.AskedTemplate[i], p.AskedCount[i], count, p.AskedTemplate[i]);
+    }
+  }
+
+  // (sent: what the tools sent it, for the line; null: nothing. unread: its own mission couldn't be read, let go as the
+  // game's)
+  void PoseWorldGameOwn(char const* why, ULONGLONG now, char const* sent = nullptr, bool unread = false)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    util::hooks::DropSpawnerFence(PoseWorldFenceKey);
+    util::log::Write("Pose: %s' world %s: %s (%s; its spawns of it given up)", pose_spawn_catalog::Worlds[p.World].Mission,
+      unread ? "let go as the game's" : "is the game's now", why, sent ? sent : "nothing sent by the tools");
+    WarnAskedSpent(unread ? "let go as the game's" : "is the game's now");
+    p.RecheckAsked = p.AskedN > 0;
+    p.State = replay_assetlog::PoseWorld_GameOwn;
+    p.AfterPending = true;
+    p.AfterAt = now + PoseWorldAfterReadMs;
+    PublishPoseWorld(p.State, p.Cycle, why, 0);
+  }
+
+  // (untaken: let go while it still reads out, its StreamIn not taken: watched till PoseWorldInMs after the ask, see
+  // ServePoseWorld's Going)
+  void PoseWorldGoing(char const* why, bool untaken = false)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    p.State = replay_assetlog::PoseWorld_Going;
+    p.OutSent = false;
+    p.GoingAt = 0;
+    p.Untaken = untaken;
+    strncpy_s(p.GoingWhy, why, _TRUNCATE);
+  }
+
+  // Its mission entity's world link not the sub-level entity it was asked on (a level reloaded behind a loading screen
+  // can make a new mission entity at the same address): true, why (its world is then neither read nor sent to)
+  bool PoseWorldRelinked(MissionWorld const& w, char* why, size_t size)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    __int64 linked = LinkedEntity(p.Mission, MissionSubLevelLink);
+    if (linked == p.Sub)
+      return false;
+    PoseWorldAnswer(2, why, size, "%s' mission entity's world link reads 0x%I64X, not the SubLevel entity 0x%I64X it was asked "
+      "on (a level reloaded?): that one isn't read or sent to any more", w.Mission, linked, p.Sub);
+    return true;
+  }
+
+  // Out (or given up): its want's spawns still there (users) keep reading it let go (Going, its why) and it isn't asked
+  // again for that want (WentCycle); a new want's is, once the flags are read again
+  void PoseWorldOut(char const* how, ULONGLONG now, int users)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    util::hooks::DropSpawnerFence(PoseWorldFenceKey);
+    util::log::Write("Pose: %s' world %s %.1f s after its StreamOut (the spawner fence dropped; the flags read again in %.0f s)",
+      pose_spawn_catalog::Worlds[p.World].Mission, how, (now - p.GoingAt) / 1000.0, PoseWorldAfterReadMs / 1000.0);
+    p.State = replay_assetlog::PoseWorld_None;
+    p.Mission = p.Sub = p.Pre = 0;
+    p.AfterPending = true;
+    p.AfterAt = now + PoseWorldAfterReadMs;
+    p.WentCycle = p.Cycle;
+    if (users > 0)
+      PublishPoseWorld(replay_assetlog::PoseWorld_Going, p.Cycle, p.GoingWhy, 0);
+    else
+      PublishPoseWorld(p.State, p.Cycle, "", 0);
+  }
+
+  // Diagnostics, while it's held: its fields and the gates' flags, logged when changed (every PoseWorldLogEveryMs)
+  void LookAtPoseWorld(MissionWorld const& w, ULONGLONG now)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    if (!util::DiagnosticsOn() || (p.LookAt && now - p.LookAt < PoseWorldLogEveryMs))
+      return;
+    p.LookAt = now;
+    BYTE fields[0x18] = {};
+    if (!ReadRaw(fields, p.Mission + MissionStateFrom, sizeof(fields)))
+      return;
+    int status[story_reads::StoryFlagCount], value[story_reads::StoryFlagCount];
+    ReadStoryFlags(status, value);
+    const int n = (int)(sizeof(LoggedFlags) / sizeof(LoggedFlags[0]));
+    int now_[n];
+    for (int k = 0; k < n; ++k)
+    {
+      int i = story_reads::StoryFlagIndex(LoggedFlags[k]);
+      now_[k] = i < 0 ? INT_MIN : status[i] == story_reads::Read_Value ? value[i] : status[i] == story_reads::Read_Absent ? 0 :
+        INT_MIN + 1 + status[i];
+    }
+    if (p.LookedOnce && !memcmp(fields, p.Looked, sizeof(fields)) && !memcmp(now_, p.LookedFlags, sizeof(now_)))
+      return;
+    bool first = !p.LookedOnce;
+    p.LookedOnce = true;
+    memcpy(p.Looked, fields, sizeof(fields));
+    memcpy(p.LookedFlags, now_, sizeof(now_));
+    char flags[700];
+    FlagsText(status, value, LoggedFlags, n, flags, sizeof(flags));
+    MissionFields f{};
+    ReadMissionFields(p.Mission, f);
+    util::log::Write("Pose: %s' world held (%s): + 0x110 %u, + 0x114 %.2f, + 0x118 %.2f, + 0x11C %08X, + 0x120 %02X, + 0x124 %d; %s",
+      w.Mission, first ? "first look" : "changed", f.Wait, f.Reenable, f.StreamOutAt, f.Flags, f.WaitFar, f.Step, flags);
+  }
+
+  // The flags 10 s after it went, against the snapshot at the ask
+  void PoseWorldAfterRead(ULONGLONG now)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    if (!p.AfterPending || now < p.AfterAt || util::hooks::LoadScreenShown())
+      return;
+    int status[story_reads::StoryFlagCount], value[story_reads::StoryFlagCount];
+    ReadStoryFlags(status, value);
+    bool busy = false;
+    for (int i = 0; i < story_reads::StoryFlagCount; ++i)
+      busy = busy || status[i] == story_reads::Read_Busy;
+    if (busy && now < p.AfterAt + PoseWorldBusyMs)
+      return;
+    p.AfterPending = false;
+    if (p.RecheckAsked)
+    {
+      char when[64];
+      _snprintf_s(when, sizeof(when), _TRUNCATE, "became the game's %.0f s ago", (now - p.AfterAt +
+        PoseWorldAfterReadMs) / 1000.0);
+      WarnAskedSpent(when);
+    }
+    p.RecheckAsked = false;
+    p.AskedN = 0;
+    char changes[900];
+    int unread = 0;
+    int changed = FlagChanges(p.BeforeStatus, p.BeforeValue, status, value, changes, sizeof(changes), unread);
+    char unreadText[96] = "";
+    if (unread)
+      _snprintf_s(unreadText, sizeof(unreadText), _TRUNCATE, " (%d not compared: not read then or now)", unread);
+    char const* mission = pose_spawn_catalog::Worlds[p.World].Mission;
+    if (changed)
+      util::log::Warning("Pose: the progression (read only) %.0f s after %s' world went: CHANGED since it was asked for: %s%s",
+        (now - p.AfterAt + PoseWorldAfterReadMs) / 1000.0, mission, changes, unreadText);
+    else
+      util::log::Write("Pose: the progression (read only) %.0f s after %s' world went: the %d story flags the tools read are "
+        "unchanged since it was asked for%s (the whole table isn't read)", (now - p.AfterAt + PoseWorldAfterReadMs) / 1000.0,
+        mission, story_reads::StoryFlagCount - unread, unreadText);
+  }
+
+  // Whether its own mission's index (its asset's + 0x40) reads value (false: another, or not read)
+  bool PoseWorldOwnIndexIs(int value)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    __int64 data = Q(p.Mission + MissionDataOffset);
+    __int64 asset = data ? Q(data + MissionAssetOffset) : 0;
+    int index = -1;
+    return asset && ReadRaw(&index, asset + 0x40, sizeof(index)) && index == value;
+  }
+
+  // (d) the real Faith near it, or where she is not known: 1 (let go), why; else 0
+  int PoseWorldFaithNear(MissionWorld const& w, ULONGLONG now, char* why, size_t size)
+  {
+    float faith[3];
+    if (!PoseFaithNow(faith, now))
+      return PoseWorldAnswer(1, why, size, "where the real Faith is isn't known any more");
+    float box = BeyondTriggers(w, faith), sphere = BeyondSphere(w, faith);
+    if (box < PoseWorldKeepBeyond || sphere < PoseWorldKeepBeyond)
+      return PoseWorldAnswer(1, why, size, "the real Faith (%.0f %.0f %.0f) came within %.0f m of its %s (%.0f m beyond)",
+        faith[0], faith[1], faith[2], PoseWorldKeepBeyond, box < PoseWorldKeepBeyond ? "player triggers' area" :
+        "streaming sphere", box < PoseWorldKeepBeyond ? (box < 0.f ? 0.f : box) : (sphere < 0.f ? 0.f : sphere));
+    return 0;
+  }
+
+  // The checks of what could act on it while it's asked for or in ((b), (c), (d); every second, and once 2 s after a
+  // loading screen; its mission entity live): 0 none; -1 a read busy or failed (read again next pass; (d) still read);
+  // else let go (1 Going) or the game's (3), why
+  int PoseWorldRisks(MissionWorld const& w, ULONGLONG now, char* why, size_t size)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    // (b) its own mission being started: + 0x124 2, as the game's start writes it (0x143A74F17 for the mission it starts,
+    // after 0x143A79520(m, 0) on every other one; 0x143A79535 for 0x143A79520(m, true)); that start sends its own world
+    // no StreamOut [read in image]: the game's, nothing sent
+    int ownStep = 0;
+    if (!ReadRaw(&ownStep, p.Mission + 0x124, sizeof(ownStep)))
+      return PoseWorldFaithNear(w, now, why, size) ? 1 : PoseWorldAnswer(-1, why, size, "its own mission's step "
+        "(+ 0x124) can't be read now");
+    if (ownStep == 2)
+      return PoseWorldAnswer(3, why, size, "its own mission is being started (its step 2)");
+    // (b) another mission being started or stopped (or it at another step: 0x143A79520(it, false) writes 1 and sends its
+    // world a StreamOut itself), (c)
+    MissionsBusy busy;
+    ReadMissionsBusy(busy);
+    if (busy.Stepping)
+      return PoseWorldAnswer(1, why, size, "'%s' is being started or stopped (its step %d): the game streams the other "
+        "missions' worlds out then", busy.SteppingName, busy.Step);
+    if (busy.Running == p.Mission)
+      return PoseWorldAnswer(3, why, size, "its own mission runs now");
+    if (busy.Running)
+      return PoseWorldAnswer(1, why, size, "'%s' runs now", busy.RunningName);
+    int value = 0, status = 0;
+    int read = GateRead(ActiveMissionFlag, value, status);
+    if (read < 0)
+      return PoseWorldAnswer(1, why, size, "Generated_ActiveMission can't be read now (%s)", story_reads::StatusText(status));
+    if (!read)
+      return PoseWorldFaithNear(w, now, why, size) ? 1 : PoseWorldAnswer(-1, why, size, "Generated_ActiveMission is "
+        "busy now");
+    if (value)
+    {
+      if (PoseWorldOwnIndexIs(value))
+        return PoseWorldAnswer(3, why, size, "its own mission runs now (Generated_ActiveMission %d)", value);
+      return PoseWorldAnswer(1, why, size, "a mission runs now (Generated_ActiveMission %d)", value);
+    }
+    // (d)
+    return PoseWorldFaithNear(w, now, why, size);
+  }
+
+  // PoseWorldRisks' own-mission answers alone, whatever the other missions do: its own mission being started (+ 0x124
+  // 2) or running (+ 0x11F, or Generated_ActiveMission its index): 1, why; 0 neither; -1 a read failed or busy (why)
+  int PoseWorldOwnMission(char* why, size_t size)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    int ownStep = 0;
+    if (!ReadRaw(&ownStep, p.Mission + 0x124, sizeof(ownStep)))
+      return PoseWorldAnswer(-1, why, size, "its own mission's step (+ 0x124) can't be read now");
+    if (ownStep == 2)
+      return PoseWorldAnswer(1, why, size, "its own mission is being started (its step 2)");
+    BYTE running = 0;
+    if (!ReadRaw(&running, p.Mission + MissionRunningOffset, 1))
+      return PoseWorldAnswer(-1, why, size, "whether its own mission runs (+ 0x11F) can't be read now");
+    if (running)
+      return PoseWorldAnswer(1, why, size, "its own mission runs now");
+    int value = 0, status = 0;
+    int read = GateRead(ActiveMissionFlag, value, status);
+    if (read <= 0)
+      return PoseWorldAnswer(-1, why, size, "Generated_ActiveMission can't be read now (%s)", read < 0 ?
+        story_reads::StatusText(status) : "busy");
+    if (!value)
+      return 0;
+    __int64 data = Q(p.Mission + MissionDataOffset);
+    __int64 asset = data ? Q(data + MissionAssetOffset) : 0;
+    int index = -1;
+    if (!asset || !ReadRaw(&index, asset + 0x40, sizeof(index)))
+      return PoseWorldAnswer(-1, why, size, "its own mission's index can't be read now (Generated_ActiveMission %d)", value);
+    if (index == value)
+      return PoseWorldAnswer(1, why, size, "its own mission runs now (Generated_ActiveMission %d)", value);
+    return 0;
+  }
+
+  // (f) its world out or going with nothing sent by the tools, the game's stream-out: true, why (phase: its own, read now)
+  bool PoseWorldGameOut(MissionWorld const& w, int phase, char* why, size_t size)
+  {
+    if (phase != story_reads::Phase_Out && phase != story_reads::Phase_Going)
+      return false;
+    g_PoseWorld.GameOut = true;
+    PoseWorldAnswer(2, why, size, "the game streamed %s' world out (it reads %s; the tools sent nothing)", w.Mission,
+      story_reads::PhaseText(phase));
+    return true;
+  }
+
+  // The checks while it's in (every second, once 2 s after a loading screen, and on the pass that first reads it in;
+  // (g) is ServePoseWorld's): 0 kept; -1 not read (read again next pass); else let go (1 Going), lost (2: nothing sent)
+  // or the game's (3), why
+  int PoseWorldKeep(MissionWorld const& w, ULONGLONG now, char* why, size_t size)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    // (a) its entity gone: a level unloading; its world link another (a level reloaded?): nothing read or sent
+    if (!MissionLive(p.Mission))
+      return PoseWorldAnswer(2, why, size, "%s' mission entity went (a level unloading?)", w.Mission);
+    if (PoseWorldRelinked(w, why, size))
+      return 2;
+    // (f)
+    int phase = story_reads::SubLevelPhase(p.Sub, nullptr, 0);
+    if (PoseWorldGameOut(w, phase, why, size))
+      return 2;
+    if (phase == story_reads::Phase_Unknown)
+      return PoseWorldAnswer(1, why, size, "%s' world's state can't be read any more", w.Mission);
+    // (b), (c), (d)
+    return PoseWorldRisks(w, now, why, size);
+  }
+
+  // The server's update, each pass, before the replay's missions'
+  void ServePoseWorld()
+  {
+    using namespace replay_assetlog;
+    if (g_shutdown || pose_spawn_catalog::WorldCount < 1)
+      return;
+    PoseWorldServer& p = g_PoseWorld;
+    MissionWorld const& w = pose_spawn_catalog::Worlds[p.World];
+    ULONGLONG now = GetTickCount64();
+    int users = 0, cycle = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_PoseWorldMutex);
+      users = g_PoseWorldShared.Users;
+      cycle = g_PoseWorldShared.Cycle;
+    }
+    // (the game quitting: nothing asked, sent or let go by the tools; served again if the close is taken as cancelled)
+    if (pose_spawn::Quitting())
+    {
+      if (!p.QuitLeft && (p.State == PoseWorld_Asked || p.State == PoseWorld_In || p.State == PoseWorld_Going))
+      {
+        p.QuitLeft = true;
+        util::log::Write("Pose: %s' world left to the game: the game is quitting (%s; served again if the close is taken as "
+          "cancelled)", w.Mission, p.OutSends ? "nothing more sent by the tools after its StreamOut" : "nothing sent by the tools");
+      }
+      return;
+    }
+    if (p.QuitLeft)
+    {
+      p.QuitLeft = false;
+      util::log::Write("Pose: %s' world served again: the game's close was taken as cancelled", w.Mission);
+    }
+    PoseWorldAfterRead(now);
+    char why[400] = "";
+    switch (p.State)
+    {
+    case PoseWorld_Refused:
+    case PoseWorld_Lost:
+    case PoseWorld_GameOwn:
+      // (kept for its want's spawns; a new want, or none: decided again)
+      if (users > 0 && p.Cycle == cycle)
+        return;
+      p.State = PoseWorld_None;
+      PublishPoseWorld(PoseWorld_None, cycle, "", 0);
+      if (users <= 0)
+        return;
+      // fall through
+    case PoseWorld_None:
+    {
+      if (users <= 0)
+      {
+        p.BusySince = 0;
+        return;
+      }
+      // (its world went for this want: its spawns read it let go; not asked again till a new want)
+      if (p.WentCycle == cycle)
+        return;
+      if (p.AfterPending)
+      {
+        PublishPoseWorld(PoseWorld_None, cycle, "Its last let-go's flags are read 10 s after it went: it's asked for after that",
+          0);
+        return;
+      }
+      if (p.GateAt && now - p.GateAt < PoseWorldGateEveryMs)
+        return;
+      p.GateAt = now;
+      __int64 entity = 0, sub = 0, pre = 0;
+      char gates[1200];
+      int gate = PoseWorldGates(w, now, entity, sub, pre, why, sizeof(why), gates, sizeof(gates));
+      if (gate == 2 && (!p.BusySince || now - p.BusySince < PoseWorldBusyMs))
+      {
+        if (!p.BusySince)
+          p.BusySince = now;
+        PublishPoseWorld(PoseWorld_None, cycle, why, 0);
+        return;
+      }
+      p.BusySince = 0;
+      if (gate)
+      {
+        if (gate == 2)
+          PoseWorldAppend(why, sizeof(why), " - for %.0f s: not asked", PoseWorldBusyMs / 1000.0);
+        p.State = PoseWorld_Refused;
+        p.Cycle = cycle;
+        util::log::Write("Pose: %s' world not asked for: %s", w.Mission, why);
+        PublishPoseWorld(PoseWorld_Refused, cycle, why, 0);
+        return;
+      }
+      // The ask
+      ReadStoryFlags(p.BeforeStatus, p.BeforeValue);
+      util::hooks::OpenSpawnerFence(PoseWorldFenceKey);
+      char kind[96];
+      ClassName(sub, kind, sizeof(kind));
+      oMissionSubLevel(entity, 1);
+      int phase = story_reads::SubLevelPhase(sub, nullptr, 0);
+      p.State = PoseWorld_Asked;
+      p.Cycle = cycle;
+      p.Mission = entity;
+      p.Sub = sub;
+      p.Pre = pre;
+      p.AskedAt = p.CheckAt = now;
+      p.InAt = p.NoUsersSince = p.LoadGoneAt = p.GoingAt = p.WaitAt = p.LookAt = 0;
+      p.Loading = p.FenceClosed = p.OutSent = p.LookedOnce = p.Untaken = false;
+      p.OutSends = 0;
+      p.AskedN = 0;
+      p.RecheckAsked = false;
+      char before[400];
+      const unsigned own[] = { 3402394878u, 3449576818u, 1913967133u };
+      FlagsText(p.BeforeStatus, p.BeforeValue, own, 3, before, sizeof(before));
+      util::log::Write("Pose: %s' world asked for: 0x143A7A0A0(entity 0x%I64X, true), its SubLevel entity 0x%I64X (%s; %s right "
+        "after), on the server's update thread %u; %s; the story flags before (the 23 the tools read kept for the read after "
+        "it goes): %s; the spawner fence open", w.Mission, entity, sub, kind, story_reads::PhaseText(phase),
+        GetCurrentThreadId(), gates, before);
+      PublishPoseWorld(PoseWorld_Asked, cycle, "", 0);
+      return;
+    }
+    case PoseWorld_Asked:
+    case PoseWorld_In:
+    {
+      if (users > 0)
+      {
+        p.Cycle = cycle;   // (a new want while it's held: shared)
+        p.NoUsersSince = 0;
+      }
+      else if (!p.NoUsersSince)
+        p.NoUsersSince = now;
+      if (util::hooks::LoadScreenShown())
+      {
+        // (e) a loading screen: nothing decided while it's up
+        p.Loading = true;
+        return;
+      }
+      bool afterLoad = false;
+      if (p.Loading)
+      {
+        p.Loading = false;
+        p.LoadGoneAt = now;
+      }
+      if (p.LoadGoneAt)
+      {
+        if (now - p.LoadGoneAt < PoseWorldAfterLoadMs)
+          return;
+        p.LoadGoneAt = 0;
+        afterLoad = true;
+      }
+      if (p.State == PoseWorld_Asked)
+      {
+        if (!MissionLive(p.Mission))
+        {
+          PoseWorldLost("its mission entity went before its world came in (a level unloading?)", now);
+          return;
+        }
+        if (PoseWorldRelinked(w, why, sizeof(why)))
+        {
+          PoseWorldLost(why, now);
+          return;
+        }
+        int phase = story_reads::SubLevelPhase(p.Sub, nullptr, 0);
+        if (phase == story_reads::Phase_In)
+        {
+          // (in: its checks below on this very pass)
+          p.State = PoseWorld_In;
+          p.InAt = now;
+          p.CheckAt = 0;
+          util::log::Write("Pose: %s' world in %.1f s after it was asked for (its SubLevel entity 0x%I64X: %s)", w.Mission,
+            (now - p.AskedAt) / 1000.0, p.Sub, story_reads::PhaseText(phase));
+        }
+        else
+        {
+          if (phase == story_reads::Phase_Unknown)
+            PoseWorldGoing("its world's state can't be read");
+          else if (phase == story_reads::Phase_Out && now - p.AskedAt >= PoseWorldNoHandleMs)
+            PoseWorldGoing("its StreamIn wasn't taken (it still reads out 2 s after the ask: see CT.log)", true);
+          else if (now - p.AskedAt >= PoseWorldInMs)
+          {
+            _snprintf_s(why, sizeof(why), _TRUNCATE, "it didn't come in within %.0f s (it reads %s)", PoseWorldInMs / 1000.0,
+              story_reads::PhaseText(phase));
+            PoseWorldGoing(why);
+          }
+          else if (users <= 0 && now - p.NoUsersSince >= PoseWorldNoUsersMs)
+            PoseWorldGoing("no spawn uses it any more");
+          else
+          {
+            // (b), (c), (d) while it comes in: every second, and once 2 s after a loading screen
+            int risk = 0;
+            if (afterLoad || now - p.CheckAt >= PoseWorldCheckEveryMs)
+            {
+              p.CheckAt = now;
+              risk = PoseWorldRisks(w, now, why, sizeof(why));
+            }
+            if (risk < 0)
+            {
+              p.CheckAt = now - PoseWorldCheckEveryMs + PoseWorldBusyRetryMs;
+              risk = 0;
+            }
+            if (risk == 3)
+            {
+              PoseWorldGameOwn(why, now);
+              return;
+            }
+            if (!risk)
+            {
+              PublishPoseWorld(PoseWorld_Asked, p.Cycle, story_reads::PhaseText(phase), 0);
+              return;
+            }
+            // (let go while it still reads out, before 2 s: its StreamIn not taken yet, watched as the 2 s let-go is)
+            PoseWorldGoing(why, phase == story_reads::Phase_Out);
+          }
+          break;   // (to Going)
+        }
+      }
+      // In: (g) no spawn of it for 2 s: let go (looked at each pass, not only at the checks); streamed out by the game
+      // already (f): lost, nothing sent
+      if (users <= 0 && p.NoUsersSince && now - p.NoUsersSince >= PoseWorldNoUsersMs)
+      {
+        if (MissionLive(p.Mission) && !PoseWorldRelinked(w, why, sizeof(why)) &&
+            PoseWorldGameOut(w, story_reads::SubLevelPhase(p.Sub, nullptr, 0), why, sizeof(why)))
+        {
+          PoseWorldLost(why, now);
+          return;
+        }
+        PoseWorldGoing("no spawn uses it any more");
+        break;   // (to Going)
+      }
+      if (!p.FenceClosed && now - p.InAt >= PoseWorldFenceMs)
+      {
+        // (to its templates' spawners whose place, their data's BlueprintTransform, is in its streaming sphere, and its
+        // known spawners)
+        p.FenceClosed = true;
+        util::hooks::FenceSpawner known[pose_spawn_catalog::MaxWorldSpawners];
+        int knownCount = 0;
+        for (int i = 0; i < w.SpawnerCount && knownCount < pose_spawn_catalog::MaxWorldSpawners; ++i)
+          known[knownCount++] = { w.Spawners[i].Template, { w.Spawners[i].X, w.Spawners[i].Y, w.Spawners[i].Z } };
+        int dropped = 0, unread = 0;
+        int kept = util::hooks::CloseSpawnerFence(PoseWorldFenceKey, w.Templates, w.TemplateCount, w.Sphere,
+          w.Radius + w.Padding, known, knownCount, &dropped, &unread);
+        util::log::Write("Pose: %s' world: the spawner fence closed %.0f s after it came in: %d spawners kept fenced (%d of its "
+          "templates with their place (their data's BlueprintTransform) within %.0f m of its streaming sphere's centre, or "
+          "known as its own; %d whose data or place couldn't be read: a place 0 0 0 or not a number counts as not read), %d "
+          "others made meanwhile let go", w.Mission, (now - p.InAt) / 1000.0, kept, kept - unread, w.Radius + w.Padding,
+          unread, dropped);
+      }
+      if (!afterLoad && now - p.CheckAt < PoseWorldCheckEveryMs)
+        return;
+      p.CheckAt = now;
+      int keep = PoseWorldKeep(w, now, why, sizeof(why));
+      if (keep < 0)
+      {
+        p.CheckAt = now - PoseWorldCheckEveryMs + PoseWorldBusyRetryMs;
+        if (afterLoad)
+          p.LoadGoneAt = now - PoseWorldAfterLoadMs + PoseWorldBusyRetryMs;
+        return;
+      }
+      if (!keep && afterLoad && users <= 0)
+        keep = PoseWorldAnswer(1, why, sizeof(why), "a loading screen came and no spawn of it is left");
+      if (keep == 2)
+      {
+        PoseWorldLost(why, now);
+        return;
+      }
+      if (keep == 3)
+      {
+        PoseWorldGameOwn(why, now);
+        return;
+      }
+      if (keep == 1)
+      {
+        PoseWorldGoing(why);
+        break;   // (to Going)
+      }
+      if (afterLoad)
+        util::log::Write("Pose: %s' world: kept after the loading screen (its checks pass, a spawn of it is left)", w.Mission);
+      LookAtPoseWorld(w, now);
+      PublishPoseWorld(PoseWorld_In, p.Cycle, "", p.InAt);
+      return;
+    }
+    default:
+      break;
+    }
+    if (p.State != PoseWorld_Going)
+      return;
+    // Going: the plain StreamOut alone, once (its mission entity live, its world link the one asked on and its own mission
+    // neither being started nor running, else nothing sent); then out. Let go while it still read out, its StreamIn not
+    // taken (2 s after the ask, or by the checks before that): the game's handler drops a StreamOut while the world has no
+    // request (its + 0x58 0: 0x14335F01C), and 0x143363C00, which makes the request, has two more callers (0x143365232,
+    // 0x143365EE4) [read in image]: so it's watched till PoseWorldInMs after the ask with the fence kept, and a request
+    // made meanwhile (it reads asked, its bundle loading, being made or in) gets the StreamOut again, unless its own mission
+    // is being started or runs then (PoseWorldOwnMission: the game's, nothing more sent)
+    if (!p.OutSent)
+    {
+      if (!p.GoingAt)
+      {
+        p.GoingAt = p.WaitAt = now;
+        PublishPoseWorld(PoseWorld_Going, p.Cycle, p.GoingWhy, 0);
+      }
+      if (!MissionLive(p.Mission))
+      {
+        PoseWorldOut("is gone with its mission entity (a level unloading?)", now, users);
+        return;
+      }
+      if (PoseWorldRelinked(w, why, sizeof(why)))
+      {
+        PoseWorldLost(why, now);
+        return;
+      }
+      // (its own mission being started or running: the game's, nothing sent; not read: read again each pass, up to
+      // PoseWorldOwnWaitMs)
+      int own = PoseWorldOwnMission(why, sizeof(why));
+      if (own < 0 && now - p.GoingAt < PoseWorldOwnWaitMs)
+        return;
+      if (own)
+      {
+        if (own < 0)
+          PoseWorldAppend(why, sizeof(why), " for %.0f s", PoseWorldOwnWaitMs / 1000.0);
+        PoseWorldGameOwn(why, now, nullptr, own < 0);
+        return;
+      }
+      p.OutSent = true;
+      p.GoingAt = p.WaitAt = now;
+      weather::WorldGoing("the Pose window's mission world streamed out");
+      // (its StreamOut-save read again just before it; sent all the same: holding the world only puts off the game's own)
+      {
+        StreamOutRead r;
+        ReadStreamOut(p.Sub, r);
+        char text[400];
+        StreamOutText(r, text, sizeof(text));
+        util::log::Write("Pose: %s' world: just before the tools' StreamOut, %s", w.Mission, text);
+        if (r.Result == 1)
+          util::log::Warning("Pose: %s' world: its StreamOut now WOULD keep its spawners' state: the spawn used this "
+            "stream-in may stay used", w.Mission);
+      }
+      if (util::hooks::SendSubLevelStream(p.Sub, false))
+      {
+        LogSaveData(w.Mission, p.Sub, "right after the tools' StreamOut");
+        p.SaveDataDue = true;
+        ++p.OutSends;
+        util::log::Write("Pose: %s' world let go (%s): StreamOut sent to its SubLevel entity 0x%I64X (the event alone, through the "
+          "hooks' own send: no mission field written), on the server's update thread %u%s", w.Mission, p.GoingWhy, p.Sub,
+          GetCurrentThreadId(), p.Untaken ? "; it still reads out, its StreamIn not taken: the game's handler drops a "
+          "StreamOut while the world has no request (its + 0x58 0) [read in image]: it's watched till 45 s after the ask, "
+          "the spawner fence kept, and sent the StreamOut again if it's requested after all (its StreamIn taken late, or a "
+          "request of the game's), not if its own mission is being started or runs then" : "");
+      }
+      else
+        util::log::Warning("Pose: %s' world let go (%s): its StreamOut couldn't be sent (the worlds' code isn't as known, or its "
+          "SubLevel entity 0x%I64X isn't one now): left to the game", w.Mission, p.GoingWhy, p.Sub);
+      return;
+    }
+    if (!MissionLive(p.Mission))
+    {
+      PoseWorldOut("is gone with its mission entity (a level unloading?)", now, users);
+      return;
+    }
+    if (PoseWorldRelinked(w, why, sizeof(why)))
+    {
+      PoseWorldLost(why, now);
+      return;
+    }
+    // (its save data a server update after the tools' StreamOut: the job runs inside the game's update, 0x14334460B)
+    if (p.SaveDataDue)
+    {
+      p.SaveDataDue = false;
+      LogSaveData(w.Mission, p.Sub, "a server update after the tools' StreamOut");
+    }
+    int phase = story_reads::SubLevelPhase(p.Sub, nullptr, 0);
+    if (p.Untaken)
+    {
+      if (phase == story_reads::Phase_Out || phase == story_reads::Phase_Unknown)
+      {
+        if (now - p.AskedAt < PoseWorldInMs)
+          return;
+        if (phase == story_reads::Phase_Out)
+          PoseWorldOut("still out 45 s after the ask (its StreamIn not taken by then),", now, users);
+        else
+        {
+          util::log::Warning("Pose: %s' world's state can't be read %.0f s after the ask (its StreamIn not taken when it was "
+            "let go): left to the game", w.Mission, PoseWorldInMs / 1000.0);
+          PoseWorldOut("left to the game", now, users);
+        }
+        return;
+      }
+      // (a request made after all: going out already, its own mission being started or running (the game's), or the
+      // StreamOut again; then waited for as any let-go)
+      p.Untaken = false;
+      p.WaitAt = now;
+      if (phase == story_reads::Phase_Going)
+      {
+        util::log::Write("Pose: %s' world reads going %.1f s after the ask (its StreamIn not taken when it was let go): "
+          "nothing more sent, its going out waited for", w.Mission, (now - p.AskedAt) / 1000.0);
+        return;
+      }
+      // (its own mission being started or running: the request may be the game's own, for it: nothing more sent; not
+      // read now: read again next pass, till PoseWorldInMs after the ask)
+      int own = PoseWorldOwnMission(why, sizeof(why));
+      if (own < 0 && now - p.AskedAt < PoseWorldInMs)
+      {
+        p.Untaken = true;
+        return;
+      }
+      if (own)
+      {
+        if (own < 0)
+          PoseWorldAppend(why, sizeof(why), " for %.0f s after the ask", PoseWorldInMs / 1000.0);
+        PoseWorldGameOwn(why, now, p.OutSends ? "one StreamOut sent by the tools while it read out (the game's handler "
+          "drops a StreamOut while the world's + 0x58 is 0 [read in image]; + 0x58 itself wasn't read, so whether this one "
+          "was dropped isn't known); nothing more sent" : nullptr, own < 0);
+        return;
+      }
+      {
+        StreamOutRead r;
+        ReadStreamOut(p.Sub, r);
+        char text[400];
+        StreamOutText(r, text, sizeof(text));
+        util::log::Write("Pose: %s' world: just before the tools' StreamOut, %s", w.Mission, text);
+        if (r.Result == 1)
+          util::log::Warning("Pose: %s' world: its StreamOut now WOULD keep its spawners' state: the spawn used this "
+            "stream-in may stay used", w.Mission);
+      }
+      if (util::hooks::SendSubLevelStream(p.Sub, false))
+      {
+        LogSaveData(w.Mission, p.Sub, "right after the tools' StreamOut");
+        p.SaveDataDue = true;
+        p.GoingAt = now;
+        ++p.OutSends;
+        util::log::Write("Pose: %s' world requested after all (it reads %s %.1f s after the ask: its StreamIn taken late, or a "
+          "request of the game's): StreamOut sent%s to its SubLevel entity 0x%I64X, on the server's update thread %u",
+          w.Mission, story_reads::PhaseText(phase), (now - p.AskedAt) / 1000.0, p.OutSends > 1 ? " again" : "", p.Sub,
+          GetCurrentThreadId());
+      }
+      else
+        util::log::Warning("Pose: %s' world requested after all (it reads %s %.1f s after the ask: its StreamIn taken late, or a "
+          "request of the game's): its StreamOut couldn't be sent%s (the worlds' code isn't as known, or its SubLevel entity "
+          "0x%I64X isn't one now): left to the game", w.Mission, story_reads::PhaseText(phase), (now - p.AskedAt) / 1000.0,
+          p.OutSends ? " again" : "", p.Sub);
+      return;
+    }
+    if (phase == story_reads::Phase_Out)
+      PoseWorldOut("out", now, users);
+    else if (now - p.WaitAt >= PoseWorldOutMs)
+    {
+      util::log::Warning("Pose: %s' world still reads %s %.0f s after its StreamOut: left to the game", w.Mission,
+        story_reads::PhaseText(phase), (now - p.GoingAt) / 1000.0);
+      PoseWorldOut("left to the game", now, users);
+    }
+  }
+
+  // The replay's playback ask: a world the Pose window has asked for, holds or lets go now (the server's thread)
+  bool PoseHolds(__int64 entity)
+  {
+    int state = g_PoseWorld.State;
+    return entity && g_PoseWorld.Mission == entity && (state == replay_assetlog::PoseWorld_Asked ||
+      state == replay_assetlog::PoseWorld_In || state == replay_assetlog::PoseWorld_Going);
+  }
+}
+
+bool replay_assetlog::PoseWorldsAvailable()
+{
+  return g_MissionsHooked && g_PoseWorldCode && g_UpdateListCode && util::hooks::MissionWorldsKnown() &&
+    story_reads::ProgressionKnown() && story_reads::SubLevelsKnown();
+}
+
+int replay_assetlog::WantPoseWorld(char const* mission, bool on, int* cycle)
+{
+  if (PoseWorldIndex(mission) < 0)
+    return -1;
+  std::lock_guard<std::mutex> lock(g_PoseWorldMutex);
+  if (on && g_PoseWorldShared.Users++ == 0)
+    ++g_PoseWorldShared.Cycle;
+  else if (!on && g_PoseWorldShared.Users > 0)
+    --g_PoseWorldShared.Users;
+  if (cycle)
+    *cycle = g_PoseWorldShared.Cycle;
+  return g_PoseWorldShared.Users;
+}
+
+int replay_assetlog::PoseWorldNow(char const* mission, int cycle, char* why, size_t whySize, ULONGLONG* inAt)
+{
+  if (why && whySize)
+    why[0] = 0;
+  if (inAt)
+    *inAt = 0;
+  if (PoseWorldIndex(mission) < 0)
+  {
+    if (why && whySize)
+      strncpy_s(why, whySize, "Not a mission world the tools bring in", _TRUNCATE);
+    return PoseWorld_Refused;
+  }
+  std::lock_guard<std::mutex> lock(g_PoseWorldMutex);
+  PoseWorldShared const& s = g_PoseWorldShared;
+  int state = s.State;
+  char const* text = s.Why;
+  if (s.StateCycle != cycle)
+  {
+    // (another want's: its refusal or loss decided again, its let-go waited for, its world shared)
+    text = state == PoseWorld_Going ? "Its world is going out after its last spawn: it's asked for again once it's out" : "";
+    state = state == PoseWorld_In || state == PoseWorld_Asked ? PoseWorld_Asked : PoseWorld_None;
+  }
+  if (why && whySize)
+    strncpy_s(why, whySize, text, _TRUNCATE);
+  if (inAt && state == PoseWorld_In)
+    *inAt = s.InAt;
+  return state;
+}
+
+int replay_assetlog::PoseWorldSpawners(char const* mission, char const* templateName, __int64* out, int most)
+{
+  // (none before the fence's close, PoseWorldFenceMs after it came in: till then it holds every spawner made meanwhile;
+  // -1 in, the fence not closed yet. Not one the close kept unread)
+  if (PoseWorldIndex(mission) != g_PoseWorld.World || g_PoseWorld.State != PoseWorld_In)
+    return 0;
+  if (!g_PoseWorld.FenceClosed)
+    return -1;
+  __int64 found[16];
+  int n = util::hooks::FencedSpawnersOfTemplate(PoseWorldFenceKey, templateName, found, (std::min)(most, 16));
+  int kept = 0;
+  for (int i = 0; i < n; ++i)
+    if (util::hooks::IsInFenceRead(PoseWorldFenceKey, found[i]))
+      out[kept++] = found[i];
+  return kept;
+}
+
+namespace
+{
+  // Route W's gate now: 0 may be asked, 1 its StreamOut would save, -1 another no, -2 its own mission not read now
+  // (asked again); why: a clause; read: the StreamOut read (Result -2 not made)
+  int PoseWorldGate(int world, char* why, size_t size, StreamOutRead& read)
+  {
+    PoseWorldServer& p = g_PoseWorld;
+    read = StreamOutRead{};
+    read.Result = -2;
+    char const* mission = world >= 0 && world < pose_spawn_catalog::WorldCount ? pose_spawn_catalog::Worlds[world].Mission :
+      "?";
+    if (world < 0 || world != p.World || p.State != replay_assetlog::PoseWorld_In || !p.Sub)
+      return PoseWorldAnswer(-1, why, size, "%s' world isn't held in by the tools now", mission);
+    if (!MissionLive(p.Mission))
+      return PoseWorldAnswer(-1, why, size, "%s' mission entity isn't live (a level unloading?)", mission);
+    char own[300] = "";
+    int ownMission = PoseWorldOwnMission(own, sizeof(own));
+    if (ownMission < 0)
+      return PoseWorldAnswer(-2, why, size, "%s: asked again", own);
+    if (ownMission)
+      return PoseWorldAnswer(-1, why, size, "%s (the mission's world now, its spawners its own)", own);
+    ReadStreamOut(p.Sub, read);
+    StreamOutText(read, why, size);
+    return read.Result;
+  }
+}
+
+// Whether route W may ask the held world's own spawner now (PoseWorldGate's answer; server thread, right before the
+// ask). Its StreamOut read logged once a stream-in, and again when its answer changes
+int replay_assetlog::PoseWorldStreamOutSaves(char const* mission, char* why, size_t size)
+{
+  char text[600] = "";
+  StreamOutRead r;
+  int result = PoseWorldGate(PoseWorldIndex(mission), text, sizeof(text), r);
+  if (why && size)
+    strncpy_s(why, size, text, _TRUNCATE);
+  PoseWorldServer& p = g_PoseWorld;
+  if (r.Result != -2 && (p.SavesSub != p.Sub || p.SavesInAt != p.InAt || p.SavesLogged != r.Result))
+  {
+    bool again = p.SavesSub == p.Sub && p.SavesInAt == p.InAt;
+    p.SavesSub = p.Sub;
+    p.SavesInAt = p.InAt;
+    p.SavesLogged = r.Result;
+    util::log::Write("Pose: %s' world: %s%s", mission, text, again ? " (changed in this stream-in)" :
+      " (this stream-in's first read)");
+  }
+  return result;
+}
+
+// PoseWorldGate for the world held now, just before a route W Spawn is sent (Util/Hooks.cpp's PoseSendDecision, server
+// thread): 0 the Spawn may go. Not logged here: the send's "not sent" line says it
+int replay_assetlog::PoseWorldSendCheck(char* why, size_t size)
+{
+  char text[600] = "";
+  StreamOutRead r;
+  int result = PoseWorldGate(g_PoseWorld.World, text, sizeof(text), r);
+  if (why && size)
+    strncpy_s(why, size, text, _TRUNCATE);
+  return result;
+}
+
+void replay_assetlog::PoseWorldAskedOf(__int64 spawner, char const* templateName)
+{
+  PoseWorldServer& p = g_PoseWorld;
+  if (!spawner || p.AskedN >= (int)_countof(p.AskedSpawner))
+    return;
+  p.AskedSpawner[p.AskedN] = spawner;
+  p.AskedCount[p.AskedN] = PoseWorldSpawnCount(spawner);
+  p.AskedWarned[p.AskedN] = false;
+  char const* slash = templateName ? strrchr(templateName, '/') : nullptr;
+  strncpy_s(p.AskedTemplate[p.AskedN], slash ? slash + 1 : templateName ? templateName : "?", _TRUNCATE);
+  ++p.AskedN;
+}
+
+void replay_assetlog::SetPoseFaithPlace(bool known, float const* place)
+{
+  std::lock_guard<std::mutex> lock(g_PoseFaithMutex);
+  g_PoseFaithKnown = known && place && std::isfinite(place[0]) && std::isfinite(place[1]) && std::isfinite(place[2]);
+  if (g_PoseFaithKnown)
+  {
+    memcpy(g_PoseFaithPlace, place, sizeof(g_PoseFaithPlace));
+    g_PoseFaithAt = GetTickCount64();
+  }
+}
+// ---- The Pose window's mission world: end
+
 // Server update thread, before each server frame (see the mission's world)
 void replay_assetlog::ServerUpdate()
 {
+  // The Pose window's mission world first (its gates refuse when the missions aren't hooked)
+  ServePoseWorld();
   if (!g_MissionsHooked || g_shutdown)
     return;
   int mode = g_Mode.load();
   int was = g_MissionServerMode;
   g_MissionServerMode = mode;
+  // The recording's missions' worlds (2026-11-29, Research_Replay_Spawners W1): once a second while it records, the
+  // world and approach world of each mission running (+ 0x11F) are the recording's (the hooks keep only those). Here,
+  // on the server's thread, where the game destroys its sub-levels and missions (the playthrough of 2026-11-24: all of
+  // them), so a world isn't marked after it went [inferred: its + 0xD0 / + 0xD8 links are cleared when the sub-level
+  // goes; one left pointing at a gone one would be marked]
+  if (mode == 1 && GetTickCount64() >= g_MissionMarkAt)
+  {
+    g_MissionMarkAt = GetTickCount64() + MissionLookMs;
+    std::vector<__int64> missions;
+    {
+      std::lock_guard<std::mutex> lock(g_MissionMutex);
+      missions = g_Missions;
+    }
+    for (__int64 entity : missions)
+      if (IsMission(entity) && MissionRunning(entity))
+      {
+        char name[160];
+        MissionName(entity, name, sizeof(name));
+        util::hooks::NoteRecordedMissionWorlds(LinkedEntity(entity, MissionSubLevelLink),
+          LinkedEntity(entity, MissionPreSubLevelLink), name);
+      }
+  }
   if (mode == 2 && was != 2)
   {
     g_MissionAskDone = false;
@@ -2262,21 +4079,19 @@ void replay_assetlog::ServerUpdate()
         break;
     if (refused)
     {
-      for (__int64 entity : g_MissionAsked)
+      for (MissionAsk const& ask : g_MissionAsked)
       {
-        bool live = false;
+        char left[300];
+        if (char const* reason = MissionAskLeft(ask, left, sizeof(left)))
         {
-          std::lock_guard<std::mutex> lock(g_MissionMutex);
-          live = std::find(g_Missions.begin(), g_Missions.end(), entity) != g_Missions.end();
-        }
-        if (!live || !IsMission(entity) || MissionRunning(entity))
+          util::log::Write("Replay missions: '%s''s world isn't streamed out again during the playback (%s): %s", ask.Name,
+            refused, reason);
           continue;
-        char name[160];
-        MissionName(entity, name, sizeof(name));
+        }
         util::log::Write("Replay missions: '%s''s world streamed out again during the playback (0x143A7A0A0(entity 0x%I64X, false)): "
-          "%s", name, entity, refused);
+          "%s", ask.Name, ask.Entity, refused);
         weather::WorldGoing("the replay's mission world streamed out");
-        oMissionSubLevel(entity, 0);
+        oMissionSubLevel(ask.Entity, 0);
       }
       g_MissionAsked.clear();
     }
@@ -2314,38 +4129,68 @@ void replay_assetlog::ServerUpdate()
         util::log::Write("Replay missions: '%s' runs now: its world is the game's already", name.c_str());
         continue;
       }
+      // (2026-11-23: a world the Pose window has asked for or holds is left as it has it: not asked, so the playback's
+      // end doesn't stream it out under its spawns)
+      if (PoseHolds(entity))
+      {
+        util::log::Write("Replay missions: '%s''s world is the Pose window's now (asked for or held for its spawns): not asked "
+          "for the playback, left as it is", name.c_str());
+        continue;
+      }
       __int64 sub = LinkedEntity(entity, MissionSubLevelLink);
+      // (2026-11-29, Research_Replay_Spawners W2: asked only while its world is out with no request, its + 0x58 0 - the
+      // game's handler drops a StreamIn while it's set unless a Preload waits [read in image: 0x14335F0EF - 0x14335F0FD]:
+      // one in, coming in or preloaded is the game's, one going out is on its way out, and one kept for the replay is in
+      // already (a StreamIn would let its kept StreamOut go first; the hooks' keep can be stale, so its phase is said
+      // too). So the playback's end streams out only a world it asked in whose mission entity, name, + 0xD0 link and
+      // SubLevel entity are the same since (MissionAskLeft). When they can't be read (the worlds' code isn't as the tools
+      // know it), it's asked as before)
+      bool kept = false, requested = false;
+      bool checked = util::hooks::MissionWorldNow(sub, kept, requested);
+      int phase = checked ? story_reads::SubLevelPhase(sub, nullptr, 0) : story_reads::Phase_Unknown;
+      if (checked && (kept || requested || phase == story_reads::Phase_Going))
+      {
+        char what[200];
+        if (kept && (phase == story_reads::Phase_Out || phase == story_reads::Phase_Going))
+          sprintf_s(what, "is kept for the replay but it reads %s (another way than its kept StreamOut)",
+            story_reads::PhaseText(phase));
+        else if (kept)
+          sprintf_s(what, "is kept for the replay (its StreamOut waits; it reads %s)", story_reads::PhaseText(phase));
+        else
+          strcpy_s(what, requested ? "has a request of the game's (in, coming in or preloaded: its + 0x58 set)" :
+            "is going out (the game streams it out)");
+        util::log::Write("Replay missions: '%s''s world (its SubLevel entity 0x%I64X) %s: not asked for the playback, left as it "
+          "is", name.c_str(), sub, what);
+        continue;
+      }
+      if (!checked)
+        util::log::Write("Replay missions: '%s''s world (its SubLevel entity 0x%I64X): its keep and request can't be read (the "
+          "worlds' code isn't as the tools know it, or it isn't a ServerSubLevelEntity): asked as before", name.c_str(), sub);
       char kind[96];
       ClassName(sub, kind, sizeof(kind));
       util::log::Write("Replay missions: the game asked to stream '%s''s world in for the playback: 0x143A7A0A0(entity 0x%I64X, "
         "true), its SubLevel entity 0x%I64X (%s), on the server's update thread %u", name.c_str(), entity, sub, kind,
         GetCurrentThreadId());
       oMissionSubLevel(entity, 1);
-      g_MissionAsked.push_back(entity);
+      MissionAsk ask{ entity, sub, checked, {} };
+      strncpy_s(ask.Name, name.c_str(), _TRUNCATE);
+      g_MissionAsked.push_back(ask);
     }
   }
   else if (mode != 2 && was == 2 && !g_MissionAsked.empty())
   {
-    for (__int64 entity : g_MissionAsked)
+    for (MissionAsk const& ask : g_MissionAsked)
     {
-      bool live = false;
+      char left[300];
+      if (char const* reason = MissionAskLeft(ask, left, sizeof(left)))
       {
-        std::lock_guard<std::mutex> lock(g_MissionMutex);
-        live = std::find(g_Missions.begin(), g_Missions.end(), entity) != g_Missions.end();
-      }
-      char name[160];
-      if (!live || !IsMission(entity))
-        continue;
-      MissionName(entity, name, sizeof(name));
-      if (MissionRunning(entity))
-      {
-        util::log::Write("Replay missions: '%s' runs now: its world stays as the playback ends", name);
+        util::log::Write("Replay missions: the playback ended: '%s''s world is left as it is: %s", ask.Name, reason);
         continue;
       }
       util::log::Write("Replay missions: the playback ended: the game asked to stream '%s''s world out again (0x143A7A0A0(entity "
-        "0x%I64X, false), as an abort does)", name, entity);
+        "0x%I64X, false), as an abort does)", ask.Name, ask.Entity);
       weather::WorldGoing("the replay's mission world streamed out");
-      oMissionSubLevel(entity, 0);
+      oMissionSubLevel(ask.Entity, 0);
     }
     g_MissionAsked.clear();
   }

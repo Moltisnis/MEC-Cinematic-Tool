@@ -51,7 +51,7 @@
 //   another; boats use the same behaviour and are left alone (their MemberRadius 12, a walker's 0.2 - 0.5);
 // - the standing crowds (the Idle behaviour, vtable 0x141CCEEA0, no step) through the placement's per-frame update
 //   0x143B9B7E0(placement, dt, time, ...), after the game's: only the time of day's share;
-// - the time of day's share (DayShare): the game's clock ([[[OFFSET_TIMEOFDAY] + 8] + 0x28] + 0x30, seconds, as the
+// - the time of day's share (DayShare): the game's clock (util::ServerTimeOfDaySeconds, seconds, as the
 //   tools' time of day menu reads it); all of a crowd shows by day, CarsAtNight / PeopleAtNight of it at night. What
 //   goes or comes for it does so out of sight of the view the game's walker step goes by (0x143B8CFE5: 0x143278E10 on
 //   [0x142415E50], ids 0, 0; its translation and forward rows), read here without the game's lock (a frame off at worst,
@@ -244,7 +244,7 @@ namespace
   bool Plausible(__int64 p) { return p > 0x10000 && p < 0x7FFFFFFFFFFF && (p & 7) == 0; }
 
   // ---- the time of day and the view ----
-  __int64 g_ClockPointer = 0;                // OFFSET_TIMEOFDAY (0: none)
+  bool g_ClockKnown = false;                 // this build has a way to the game's clock (util::ServerTimeOfDayClockKnown)
   bool g_ViewCode = false;                   // the view's code is what the tools know (Init)
   std::atomic<float> g_LastClock{ -1.f };    // for the log
   std::atomic<int> g_LastView{ -1 };         // 1 read, 0 not, -1 never tried
@@ -253,22 +253,7 @@ namespace
   // The game's time of day in seconds, -1 unknown
   float ReadClock()
   {
-    if (!g_ClockPointer) return -1.f;
-    __try
-    {
-      __int64 p = *(__int64*)g_ClockPointer;
-      if (!Plausible(p)) return -1.f;
-      p = *(__int64*)(p + 8);
-      if (!Plausible(p)) return -1.f;
-      p = *(__int64*)(p + 0x28);
-      if (!Plausible(p)) return -1.f;
-      float c = *(float*)(p + 0x30);
-      return (c >= 0.f && c <= 86400.f) ? c : -1.f;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-      return -1.f;
-    }
+    return util::ServerTimeOfDaySeconds();
   }
 
   struct View { float X, Y, Z, AX, AY, AZ; };
@@ -1410,12 +1395,13 @@ void road_traffic::Init()
 {
   QueryPerformanceFrequency(&g_Freq);
   // the time of day's share: the clock, the view and the game's respawn minimum
-  g_ClockPointer = util::offsets::GetOffset("OFFSET_TIMEOFDAY");
+  util::InitServerTimeOfDayClock();
+  g_ClockKnown = util::ServerTimeOfDayClockKnown();
   g_ViewCode = CodeIs(ViewCallRva, ViewCallBytes, sizeof(ViewCallBytes)) &&
     CodeIs(ViewLookupRva, ViewLookupBytes, sizeof(ViewLookupBytes)) && CodeIs(ViewCopyRva, ViewCopyBytes, sizeof(ViewCopyBytes));
   g_RespawnCode = CodeIs(RespawnMinRva, RespawnMinBytes, sizeof(RespawnMinBytes)) &&
     CodeIs(MinimumWriteRva, MinimumWriteBytes, sizeof(MinimumWriteBytes));
-  if (!g_ViewCode || !g_ClockPointer)
+  if (!g_ViewCode || !g_ClockKnown)
     util::log::Warning("Road traffic: %s isn't what the tools know: no time of day's share (all the cars and people show "
       "day and night)", !g_ViewCode ? "the game's view lookup" : "the time of day's offset");
   if (!g_RespawnCode)
@@ -1497,7 +1483,7 @@ void road_traffic::Init()
       util::log::Warning("Road traffic: the crowd factories' hooks aren't in%s: the crowds keep the level's members",
         swarms ? " (only the crowds' room is raised)" : "");
   }
-  if (g_ViewCode && g_ClockPointer)
+  if (g_ViewCode && g_ClockKnown)
     util::log::Write("Road traffic: the time of day's share: all the cars and people by day, %.0f%% of the cars and %.0f%% "
       "of the people at night (05:00 - 08:00 up, 18:00 - 23:00 down); they go and come out of sight",
       100.f * CarsAtNight, 100.f * PeopleAtNight);

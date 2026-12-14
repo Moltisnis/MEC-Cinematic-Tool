@@ -1,4 +1,5 @@
 #include "Util.h"
+#include "PlaythroughLog.h"
 #include <mutex>
 #include <share.h>
 #include <stdarg.h>
@@ -219,6 +220,7 @@ namespace
   {
     if (IsDiagnosticLine(format, args))
       return;
+    playlog::MirrorCt(type, format, args);
     // Block other threads from writing at the same time
     std::lock_guard<std::mutex> lock(g_logMutex);
     PrintHeld(color, type, format, args);
@@ -285,6 +287,7 @@ void log::Ok(const char* format, ...)
 }
 void log::CrashNote(const char* text)
 {
+  playlog::CrashLine(text);
   // No lock: the crashing thread might be the one holding it
   OpenLogForLastWords();
   if (pfileout)
@@ -328,6 +331,8 @@ bool log::TryWarning(const char* format, ...)
     return false;
   }
   PrintHeld(FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY, "[WARNING] ", format, args);
+  lock.unlock();
+  playlog::MirrorCt("[WARNING] ", format, args);   // (the playthrough log: after the log's lock is let go)
   va_end(args);
   return true;
 }

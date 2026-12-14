@@ -85,6 +85,30 @@ namespace util
     // the farther from the camera the lower a volume ranks (see
     // hReflectionScore). False if the score isn't hooked.
     bool SetNearReflections(bool on);
+    // Reflection volumes whose reflection shows the wrong thing are hidden
+    // (see the hooks' HideReflectionFlags; the table there: Regatta Bay's
+    // terrace, captured by the level from inside a building). On by default;
+    // off has the game capture and show them again. Any thread; works only
+    // with the score hooked (ReflectionScore).
+    void SetReflectionCaptureFixes(bool on);
+    bool GetReflectionCaptureFixes();
+    // Reflection cubemaps: 64 instead of the game's 32 (see the hooks'
+    // Cubes64Swap). Taken when the game next makes its cubemap array (a
+    // level's start). Any thread. ReflectionCubesNow: what the last array
+    // made has (0 none made since the tools started, 32, 64); why: 0, or why
+    // it's 32 (1 off, 2 the game's pixel-shader filtering, 3 no cube arrays,
+    // 4 the game's code couldn't be changed; -1 not hooked).
+    void SetReflectionCubes64(bool on);
+    bool GetReflectionCubes64();
+    int ReflectionCubesNow(int* why);
+    // A line in CT.log the first time a cubemap past its array was left
+    // unfiltered (see hCubeFilter). Any thread.
+    void LogReflectionCubeSkips();
+    // With 64 wanted and the array made with 32 (before the tools' settings
+    // were read, or before the hooks were on): has the game make it again (see
+    // the hooks' ReflectionCubes64Poke). The camera update, with the world
+    // renderer (0: none).
+    void ReflectionCubes64Poke(__int64 worldRenderer);
 
     // The sun shadows' reach from the camera (the tools' Shadow distance, 0
     // for the game's): also over a reach the level sets itself, which the
@@ -100,9 +124,14 @@ namespace util
     void SetFarFlareFade(bool on);
 
     // Reflection captures: a whole cubemap a frame instead of the game's
-    // faces-per-frame setting while on (see the hooks' "Reflection captures
-    // after a time jump"). Any thread.
-    void SetReflectionCatchUp(bool on);
+    // faces-per-frame setting while any of the askers wants it (see the
+    // hooks' "Reflection captures after a time jump"): the time of day's
+    // catch-up and the time-lapse (VisualsManager), the camera's cuts and
+    // GAME > Detail > Reflections (reflection_captures). Any thread. False
+    // when the captures' code isn't hooked (nothing changes then).
+    enum ReflectionAsker { ReflectionAsker_TimeJumps = 0, ReflectionAsker_Camera = 1 };
+    bool SetReflectionCatchUp(bool on, int asker = ReflectionAsker_TimeJumps);
+    bool ReflectionCatchUpHooked();
 
     // The time of day's lighting after a jump (see the hooks' "The time of
     // day's lighting after a jump"), any thread: whether its update is
@@ -194,8 +223,10 @@ namespace util
     bool ReplayHasVoiceLines();
     // A replay plays (or not any more): meanwhile the live game's sounds near
     // the real Faith (her own, the guns' and the KrugerSec's, and the
-    // bullets' impacts) are left out (see the hooks' g_ReplayPlaying)
-    void SetReplayPlaying(bool playing);
+    // bullets' impacts) are left out (see the hooks' g_ReplayPlaying);
+    // standIns (2026-11-29): its stand-ins are on ([Replay] StandIns), so the
+    // spawners' notes say where each lives (see "The free-roam test")
+    void SetReplayPlaying(bool playing, bool standIns = true);
 
     // Diagnostic (temporary): records the sounds the game makes and every
     // event their voices get, with callers and distances from Faith (see
@@ -239,10 +270,117 @@ namespace util
     bool StandInsKnown();
     void WatchSpawners(bool on);
     bool SpawnTemplateNear(float const* place, float radius, char* out, size_t size);
-    // StandInPossible: 2 a spawner of that template has room for one, 0 none
-    // (its kind isn't asked: another body). SpawnTemplatesMatch: 2 the same template, 1 the
-    // same folder and kind, 0 neither.
-    int StandInPossible(char const* templateName);
+    // Who asked for a stand-in (2026-11-22): the replay (AskStandIn, WatchSpawners), GAME > Faith in the streets > KSEC
+    // in the streets, GAME > Pose's "Spawn a character" (PoseSpawn.cpp). RemoveStandIns takes out the replay's only.
+    // AskStandInFor: AskStandIn for that owner; spawner non-zero: only that spawner is asked, once; refused (if
+    // given): why 0 came back. A Pose one isn't kept for the replay (KeepGuard, HoldsAIDespawn) but by itself from the
+    // game's two auto-despawn checks, whatever the replay holds (not from the game's other ways out: its AI pool making
+    // room, a level unloading). WatchSpawnersFor: the server's update notes the spawners while any owner watches.
+    // ListSpawnTemplates: the noted spawners' templates (not Faith's nor the projections'), one entry each: how many
+    // spawners of it, on, on with room for one more; how many written. SpawnersOfTemplate: the noted spawners of that
+    // very template, on with room for one more, that no stand-in is asked of now; how many written (busy: how many more
+    // were left out as asked of by a stand-in). Neither gives a template that couldn't be read. StandInEnded: why
+    // a gone one ended (the last 1024 ends). IsPoseStandIn: a server character the Pose window had made (lock-free, any
+    // thread). PoseKeepHooked: both auto-despawn checks hooked. TakePoseDespawnsHeld: how many times they were held back
+    // for the Pose window's since the last call.
+    enum { StandInOwner_Replay = 0, StandInOwner_Streets = 1, StandInOwner_Pose = 2 };
+    enum { StandInRefused_No = 0, StandInRefused_Unknown, StandInRefused_Template, StandInRefused_Full,
+      StandInRefused_Stopping, StandInRefused_Names,
+      StandInRefused_Kept, StandInRefused_NotThere, StandInRefused_Owned };   // (TakeGameCharacter's)
+    enum { StandInEnd_Unknown = 0, StandInEnd_NoneMade, StandInEnd_NoSpawner, StandInEnd_AllTried, StandInEnd_NotSent,
+      StandInEnd_Destroyed, StandInEnd_NotLive, StandInEnd_Removed,
+      StandInEnd_OtherTemplate,     // (the Pose window's ask of a given spawner: it makes another template now)
+      StandInEnd_Quitting };        // (its Spawn not sent: the game is quitting)
+    struct SpawnTemplateInfo
+    {
+      char Name[128];
+      int Spawners;
+      int On;
+      int WithRoom;
+    };
+    int AskStandInFor(char const* templateName, int owner, __int64 spawner = 0, int* refused = nullptr);
+    void WatchSpawnersFor(int owner, bool on);
+    // KSEC in the streets: while on (and that owner watches), the server's update reads the template each spawner with a
+    // Template2 or Template3 really makes too (EffectiveTemplate), so ListSpawnTemplates and SpawnersOfTemplate(...,
+    // effective) give it, and that owner's asks of a given spawner match it
+    void WantRealTemplates(int owner, bool on);
+    int ListSpawnTemplates(SpawnTemplateInfo* out, int most);
+    int SpawnersOfTemplate(char const* templateName, __int64* out, int most, int* busy = nullptr,
+      __int64* busyOut = nullptr, bool effective = false);   // (effective: by the template each really makes, read while the
+                                                             // Pose window watches or asks; ListSpawnTemplates lists by it)
+    bool SpawnerLimitsKnown();   // (the spawners' MaxCount / at-once limits read: else every one that's on has room)
+    bool SpawnRequestKnown();    // (the spawners' spawn state code as known: else the replay asks none; 2026-11-29)
+    bool AutoSpawnReadKnown();   // (the spawners' AutoSpawn read the game's way: else the replay asks none; round 3)
+    bool SpawnerNotesForPose();  // (the latest spawner notes were built for the Pose window: with its template read)
+    int StandInEnded(int id);
+    bool IsPoseStandIn(__int64 serverCharacter);
+    bool PoseKeepHooked();
+    int TakePoseDespawnsHeld();
+    // The Pose window's "take the game's own" (2026-11-22): the game's own characters of that template in the latest
+    // notes (a spawner whose real template it is: TemplateMatch 2), not anyone's stand-in, not the replay's kept ones,
+    // not the Pose window's kept ones, not of a spawner a stand-in is asked of; how many written (excluded: how many
+    // were left out so). idle: the noted spawners of it with no character. Server thread.
+    // TakeGameCharacter: that one (checked live now: its spawner's list has it, its place reads) taken as a Pose
+    // stand-in that's never taken out by the tools: RemoveStandIn gives it back (kept no more); kept from the
+    // auto-despawn checks from now on. Its id, 0 refused (refused: StandInRefused_...). Server thread.
+    // ContainerChainNames: the names of the containers that hold it (up to 4, "/"-joined; a diagnostic).
+    struct GameCharacter
+    {
+      __int64 Entity;
+      __int64 Spawner;
+      float Place[3];
+      bool SpawnerOn;
+    };
+    struct GameSpawner
+    {
+      __int64 Spawner;
+      bool Enabled;
+      bool Room;
+    };
+    int GameCharactersOfTemplate(char const* templateName, GameCharacter* out, int most, GameSpawner* idle = nullptr,
+      int mostIdle = 0, int* excluded = nullptr);
+    int TakeGameCharacter(char const* templateName, __int64 entity, __int64 spawner, int* refused = nullptr);
+    bool ContainerChainNames(__int64 entity, char* out, size_t size);
+    bool CharacterDtorsHooked();   // (both characters' destructors hooked: PlaceHold.h relies on them)
+    // The character sets (Hooks.cpp's table of 38 rows, by their camera triggers' prefab reference's Flags: the 16
+    // *_OM_Characters sets, Dt_OM_Characters_Trainstation, LairCharacters and layer56's story places; the catalog's
+    // Sets[] is the same rows in the same order), held in for the Pose window by answering "in" for their camera
+    // triggers' own test while it says out (as if the camera were there; nothing sent to the trigger, never while a
+    // loading screen is up or Faith isn't spawned). CharacterSetMode: the row's Set_Hold / Set_Enable, 0 for Flags
+    // the tools don't know; CharacterSetForceable: its Set_Hold. WantCharacterSet: any Set_Hold row (a bit each, 64 at
+    // most). CharacterSetTrigger: -1 its trigger isn't set up (noted), 0 off (not registered: installing, or the
+    // story), 1 on. CharacterSetForcedAt: when the tools last answered "in" for it (0 never since it was wanted).
+    enum { Set_Hold = 1, Set_Enable = 2 };
+    bool CharacterSetsAvailable();
+    int CharacterSetMode(unsigned flags);
+    bool CharacterSetForceable(unsigned flags);               // (CharacterSetMode(flags) & Set_Hold)
+    bool WantCharacterSet(unsigned flags, bool on);
+    int CharacterSetTrigger(unsigned flags, __int64* entity = nullptr);
+    ULONGLONG CharacterSetForcedAt(unsigned flags);
+    // One locked pass over all the noted camera triggers (uncapped): states[i] -1 not set up (noted), 0 off, 1 on;
+    // entities[i] the trigger or 0 (entities may be null). Returns how many of the n were found set up.
+    int CharacterSetTriggers(unsigned const* flags, int n, int* states, __int64* entities);
+    // Any thread: ask the camera hook's thread to switch a Set_Enable row's camera trigger on (the game's own Enable,
+    // 0x8BA423E4, as the Unbroken Shard tick does) or off again (its Disable, 0xF90216B1: only a trigger the tools
+    // switched on, and not when storyHasItOn). False: not a Set_Enable row, or the camera triggers' code isn't as known.
+    bool EnableCharacterSet(unsigned flags, bool on, bool storyHasItOn = false);
+    // 1 switched on by the tools, 2 the game had it on already (nothing sent), 0 no record, -1 asked and not done yet,
+    // -2 refused or not sent (see CT.log). (A switch-off asked leaves it as it is until it's done, then 0.)
+    int CharacterSetEnabled(unsigned flags);
+    // The camera hook's thread, each frame (CameraManager.cpp, right after UpdateLandmarkTriggers): the asks done
+    void UpdateCharacterSetEnables();
+    // StandInPossible: 2 a free-roam spawner of that template has room for one and the replay may ask it (no lifetime
+    // limit, nor one whose own spawning a Spawn would change, and not of a mission's world or approach world:
+    // 2026-11-29), or one of that template with room isn't known yet to be in free roam (the replay may ask: the hooks
+    // wait for its place), 0 none (its kind isn't asked: another body; or only ones whose place the free-roam test
+    // can't tell at all); limited, unsure, cancelled, cancelUnknown, inMissions, unread (if given): when 0, how many of
+    // that template with room were left out: of the free-roam ones, for a lifetime limit (MaxCount 0 or more), for a
+    // MaxCount with a property connection (set or not yet) or not read, for what a Spawn would do to their own spawning
+    // (its auto-spawn cancelled, its AutoSpawn on with no spawn on its way, or a spawn on its way with its AutoSpawn
+    // off) and for a spawn state not told; in a mission's world or approach world; whose place the test can't tell.
+    // SpawnTemplatesMatch: 2 the same template, 1 the same folder and kind, 0 neither.
+    int StandInPossible(char const* templateName, int* limited = nullptr, int* unsure = nullptr, int* cancelled = nullptr,
+      int* cancelUnknown = nullptr, int* inMissions = nullptr, int* unread = nullptr);
     int SpawnTemplatesMatch(char const* a, char const* b);
     // A template no stand-in is made of nor taken from: the runner projections
     // (the city's replay markers' ghosts) and Faith's own
@@ -250,6 +388,12 @@ namespace util
     int AskStandIn(char const* templateName);
     int StandInState(int id, float* place);
     void RemoveStandIns();
+    // The made stand-in's server character (0: not made or gone); that one stand-in out of the level at the server's
+    // next update
+    __int64 StandInCharacter(int id);
+    // The client characters destroyed since the last call with keep on (their addresses: a new one may be made there)
+    void ClientCharactersGone(bool keep, std::vector<__int64>& out);
+    void RemoveStandIn(int id);
     void ReplayServerUpdate();
     // The recorded mission's world kept once the mission is over (see the
     // hooks' "The recorded mission's world"). MissionWorldsKnown: the code is
@@ -264,6 +408,15 @@ namespace util
     void MissionWorldsRecording(int state);
     void LetMissionWorldsGo(char const* why);
     int KeptMissionWorlds();
+    // NoteRecordedMissionWorlds: a mission running while the replay records
+    // (ReplayAssetLog's ServerUpdate, the server's thread): its world and
+    // approach world (sub-level entities, 0 none) are the recording's, the
+    // only ones kept (Research_Replay_Spawners W1). MissionWorldNow (the server's
+    // thread): a sub-level entity kept for the replay, and whether it has a
+    // request (+ 0x58: in, coming in or preloaded); false if it can't be read
+    // (the playback's ask, W2)
+    void NoteRecordedMissionWorlds(__int64 world, __int64 approach, char const* mission);
+    bool MissionWorldNow(__int64 subEntity, bool& kept, bool& requested);
     // While held: where the recorded people are (x y z each), and how near
     // one a character the game wants out of the level has to be to be kept
     // (see the hooks' KeepGuard); the kept ones go back to the game when the
@@ -342,6 +495,7 @@ namespace util
     // switch it meanwhile) and no longer the replay's.
     bool IsBodyDead(__int64 body);
     bool ForceBodyUpdate(__int64 body);
+    bool BodySwitchHooked();   // (whether ForceBodyUpdate can switch any body on: the switch is hooked)
     bool GameSwitchedBody(__int64 body);
     void ReleaseBodyUpdate(__int64 body, bool switchOff);
 
@@ -516,6 +670,17 @@ namespace util
   // injector or its version.dll. The tools leave the time of day alone then.
   // Looked up at most once a second, from any thread.
   bool IsMecmpLoaded();
+
+  // The level's server time of day clock: the game's ServerTimeOfDayClockEntity, its time of day (seconds, 0
+  // midnight) at + 0x30 (see Util.cpp's "The server's time of day clock"). InitServerTimeOfDayClock looks its offsets
+  // up (after offsets::Scan; again while one is still 0, so a call before it doesn't leave the clock off; the modules
+  // that use it call it as they start). Then any thread, reads only, faults caught: the clock (0: none, or nothing
+  // that is surely one); its time (-1: none, or not 0 - 86400); whether this build has a way to it at all (hardcoded
+  // offsets: the same build only).
+  void InitServerTimeOfDayClock();
+  bool ServerTimeOfDayClockKnown();
+  __int64 ServerTimeOfDayClock();
+  float ServerTimeOfDaySeconds();
 
   // The tools' diagnostics (lines in CT.log and the research-only work behind them: extra hooks, GPU read-backs,
   // dumps): off unless config.ini has [Debug] Diagnostics = true. Read once at start-up (Main::Initialize), before

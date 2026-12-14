@@ -1,18 +1,26 @@
 #include "TrackPlayer.h"
+#include "TrackFiles.h"
+#include "TimelineWindow.h"
+#include "PoseEditor.h"
 #include "../Main.h"
+#include "../Visuals/HeightFog.h"
+#include "../Visuals/VolumetricFog.h"
+#include "../Visuals/VisualsFog.h"
 #include "../Util/Util.h"
 #include "../imgui/imgui.h"
 #include "../Util/ImGuiEXT.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <string>
 
 using namespace DirectX;
 
 namespace
 {
-  const float g_minSegmentDuration = 0.05f;
+  const float g_minSegmentDuration = TrackPlayer::KeyReach;
   const size_t MaxUndoSteps = 100;
 
   // Pitch / yaw / roll in degrees, matching XMQuaternionRotationRollPitchYaw
@@ -623,6 +631,7 @@ TrackPlayer::TrackPlayer() :
 {
   m_Tracks.emplace_back("Track #1");
   UpdateNameList();
+  m_AutosaveCheckAt = GetTickCount64() + AutosaveEveryMs;
 }
 
 TrackPlayer::~TrackPlayer()
@@ -638,7 +647,7 @@ CatmullRomNode TrackPlayer::NodeFromCamera(Camera const& camera)
   node.Position = camera.Position;
   node.TimeStamp = 0;
   node.Interpolation = m_DefaultInterpolation;
-  node.MotionBlur = camera.MotionBlur;
+  node.MotionBlur = !(camera.MotionBlur > 0.f) ? 0.f : (camera.MotionBlur > 10.f ? 10.f : camera.MotionBlur);
   node.TimeOfDay = camera.TimeOfDay;
   node.Orbit = camera.Orbiting && camera.OrbitDistance > 0.f;
   // (round the focus where it was: see CatmullRomNode::OrbitFocus)
@@ -651,6 +660,25 @@ CatmullRomNode TrackPlayer::NodeFromCamera(Camera const& camera)
   node.GameSpeed = !(camera.GameSpeed > GameSpeedMin) ? GameSpeedMin :
     (camera.GameSpeed > GameSpeedMax ? GameSpeedMax : camera.GameSpeed);
   return node;
+}
+
+CatmullRomNode TrackPlayer::NodeSetFromCamera(CatmullRomNode const& node, Camera const& camera)
+{
+  CatmullRomNode now = NodeFromCamera(camera);
+  now.TimeStamp = node.TimeStamp;
+  now.Interpolation = node.Interpolation;
+  now.TimeOfDayBackward = node.TimeOfDayBackward;
+  if (now.TimeOfDay < 0)
+    now.TimeOfDay = node.TimeOfDay;
+  now.Handles = node.Handles;
+  now.HandlesFree = node.HandlesFree;
+  now.HandleIn = node.HandleIn;
+  now.HandleOut = node.HandleOut;
+  now.OrbitWay = node.OrbitWay;
+  now.OrbitTurns = node.OrbitTurns;
+  now.OrbitLift = node.OrbitLift;
+  now.OrbitBulge = node.OrbitBulge;
+  return now;
 }
 
 void TrackPlayer::CreateNode(Camera const& camera)
@@ -698,7 +726,7 @@ void TrackPlayer::DeleteNode()
 
 void TrackPlayer::PushUndo()
 {
-  m_Undo.push_back({ m_SelectedTrack, m_Tracks[m_SelectedTrack].Nodes });
+  m_Undo.push_back({ m_SelectedTrack, m_Tracks[m_SelectedTrack].Nodes, m_NextSerial++ });
   if (m_Undo.size() > MaxUndoSteps)
     m_Undo.erase(m_Undo.begin());
   m_Redo.clear();
@@ -724,7 +752,7 @@ void TrackPlayer::NoteChanges()
   {
     if (!m_Changing)
     {
-      m_Undo.push_back({ m_SelectedTrack, m_Shadow });   // as it was before the change
+      m_Undo.push_back({ m_SelectedTrack, m_Shadow, m_NextSerial++ });   // as it was before the change
       if (m_Undo.size() > MaxUndoSteps)
         m_Undo.erase(m_Undo.begin());
       m_Redo.clear();
@@ -742,9 +770,31 @@ bool TrackPlayer::Undo()
     return false;
   UndoStep step = std::move(m_Undo.back());
   m_Undo.pop_back();
+  if (step.IsCuts)
+  {
+    UndoStep back{ -1, {}, step.Serial, true, m_CutsNow };
+    m_Redo.push_back(std::move(back));
+    m_CutsNow = std::move(step.Cuts);
+    util::log::Write("Camera cuts: undone (%d cuts)", (int)m_CutsNow.Cuts.size());
+    return true;
+  }
+  if (step.IsLooks)
+  {
+    m_Redo.push_back(LooksStep(step.Serial, m_LooksNow));
+    m_LooksNow = std::move(step.Looks);
+    util::log::Write("Looks: undone (%d sections)", (int)m_LooksNow.Sections.size());
+    return true;
+  }
+  if (step.IsLights)
+  {
+    m_Redo.push_back(LightsStep(step.Serial, m_LightsNow));
+    m_LightsNow = std::move(step.Lights);
+    util::log::Write("Timeline lights: undone (%d lights)", (int)m_LightsNow.Lights.size());
+    return true;
+  }
   if (step.Track < 0 || step.Track >= (int)m_Tracks.size())
     return false;
-  m_Redo.push_back({ step.Track, m_Tracks[step.Track].Nodes });
+  m_Redo.push_back({ step.Track, m_Tracks[step.Track].Nodes, step.Serial });
   m_Tracks[step.Track].Nodes = std::move(step.Nodes);
   m_SelectedTrack = step.Track;
   SyncShadow();
@@ -759,9 +809,31 @@ bool TrackPlayer::Redo()
     return false;
   UndoStep step = std::move(m_Redo.back());
   m_Redo.pop_back();
+  if (step.IsCuts)
+  {
+    UndoStep back{ -1, {}, step.Serial, true, m_CutsNow };
+    m_Undo.push_back(std::move(back));
+    m_CutsNow = std::move(step.Cuts);
+    util::log::Write("Camera cuts: redone (%d cuts)", (int)m_CutsNow.Cuts.size());
+    return true;
+  }
+  if (step.IsLooks)
+  {
+    m_Undo.push_back(LooksStep(step.Serial, m_LooksNow));
+    m_LooksNow = std::move(step.Looks);
+    util::log::Write("Looks: redone (%d sections)", (int)m_LooksNow.Sections.size());
+    return true;
+  }
+  if (step.IsLights)
+  {
+    m_Undo.push_back(LightsStep(step.Serial, m_LightsNow));
+    m_LightsNow = std::move(step.Lights);
+    util::log::Write("Timeline lights: redone (%d lights)", (int)m_LightsNow.Lights.size());
+    return true;
+  }
   if (step.Track < 0 || step.Track >= (int)m_Tracks.size())
     return false;
-  m_Undo.push_back({ step.Track, m_Tracks[step.Track].Nodes });
+  m_Undo.push_back({ step.Track, m_Tracks[step.Track].Nodes, step.Serial });
   m_Tracks[step.Track].Nodes = std::move(step.Nodes);
   m_SelectedTrack = step.Track;
   SyncShadow();
@@ -789,6 +861,7 @@ void TrackPlayer::PlaySequence()
   m_SequencePos = pos;
   m_SelectedTrack = m_Sequence[pos];
   m_SequencePlaying = true;
+  m_CutsPlaying = false;
   m_SequenceOffset = 0.0;
   m_Cut = false;
   m_IsPlaying = true;
@@ -839,6 +912,14 @@ void TrackPlayer::Toggle()
     PlaySequence();
     return;
   }
+  // The Timeline's camera cuts, when its row is on with cuts (from 0 s, as a track plays from its start)
+  if (m_CutsNow.Row && m_CutsNow.On && !m_CutsNow.Cuts.empty())
+  {
+    std::string why;
+    if (!PlayCuts(0.0, why))
+      util::log::Warning("Can't play the camera cuts: %s", why.c_str());
+    return;
+  }
 
   std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
   if (nodes.size() <= 1)
@@ -850,6 +931,7 @@ void TrackPlayer::Toggle()
   m_IsPlaying = true;
   m_IsPaused = false;
   m_SequencePlaying = false;
+  m_CutsPlaying = false;
   m_CurrentTime = 0;
   m_CurrentNode = 0;
   util::log::Write("Playing %s, %.2f seconds", m_Tracks[m_SelectedTrack].Name.c_str(), nodes.back().TimeStamp / m_PlaybackSpeed);
@@ -862,6 +944,7 @@ void TrackPlayer::Stop()
   m_IsPlaying = false;
   m_IsPaused = false;
   m_SequencePlaying = false;
+  m_CutsPlaying = false;
   util::log::Write("Track stopped");
 }
 
@@ -875,6 +958,16 @@ void TrackPlayer::TogglePause()
 
 void TrackPlayer::Seek(double time)
 {
+  // The cuts playing: their clock (the camera of the cut there is taken at the next PlayForward)
+  if (m_IsPlaying && m_CutsPlaying)
+  {
+    m_CutsTime = !(time > 0.0) ? 0.0 : time > (double)m_CutsNow.End ? (double)m_CutsNow.End : time;
+    m_Sought = true;
+    m_SoughtTime = m_CutsTime;
+    m_SoughtCuts = true;
+    m_SoughtSequence = false;
+    return;
+  }
   std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
   if (nodes.size() < 2)
     return;
@@ -886,6 +979,7 @@ void TrackPlayer::Seek(double time)
     m_IsPlaying = true;
     m_IsPaused = true;
     m_SequencePlaying = false;
+    m_CutsPlaying = false;
     m_CurrentNode = 0;
     util::log::Write("Playing %s from %.2f s, paused", m_Tracks[m_SelectedTrack].Name.c_str(), m_CurrentTime);
   }
@@ -895,6 +989,7 @@ void TrackPlayer::Seek(double time)
   m_SoughtLocal = m_CurrentTime;
   m_SoughtSequence = m_SequencePlaying;
   m_SoughtSequencePos = m_SequencePos;
+  m_SoughtCuts = false;
 }
 
 bool TrackPlayer::TakeSeek(double& time, double& gameTime, float sliderSpeed)
@@ -903,6 +998,11 @@ bool TrackPlayer::TakeSeek(double& time, double& gameTime, float sliderSpeed)
     return false;
   m_Sought = false;
   time = m_SoughtTime;
+  if (m_SoughtCuts)
+  {
+    gameTime = CutsGameTimeAt(m_SoughtTime, sliderSpeed);
+    return true;
+  }
   // A sequence's earlier shots (the ones it plays: 2 keyframes or more), then this one
   gameTime = 0.0;
   if (m_SoughtSequence)
@@ -931,6 +1031,20 @@ double TrackPlayer::GameTimeAt(int track, double time, float sliderSpeed)
   double step = time / steps, sum = 0.0;
   for (int i = 0; i < steps; ++i)
     sum += NodesGameSpeedAt(nodes, (i + 0.5) * step, sliderSpeed);
+  return sum * step;
+}
+
+double TrackPlayer::GameTimeBetween(int track, double from, double to, float sliderSpeed, int steps)
+{
+  if (!(to > from))
+    return 0.0;
+  if (!m_LockGameSpeed || track < 0 || track >= (int)m_Tracks.size() || m_Tracks[track].Nodes.size() < 2)
+    return (to - from) * sliderSpeed;
+  std::vector<CatmullRomNode> const& nodes = m_Tracks[track].Nodes;
+  steps = steps < 1 ? 1 : steps;
+  double step = (to - from) / steps, sum = 0.0;
+  for (int i = 0; i < steps; ++i)
+    sum += NodesGameSpeedAt(nodes, from + (i + 0.5) * step, sliderSpeed);
   return sum * step;
 }
 
@@ -1055,8 +1169,93 @@ static CatmullRomNode InterpolateSegment(std::vector<CatmullRomNode> const& node
   return result;
 }
 
+double TrackPlayer::TimeStep(double dt, bool ignoreManual)
+{
+  if (!m_ManualPlay || ignoreManual)
+    return dt * m_PlaybackSpeed;
+  InputSystem* pInput = g_mainHandle->GetInputSystem();
+  // (Move down waits while a light's dot or the Timeline takes Ctrl and it's on Ctrl, as the camera's)
+  float down = pInput->GetActionState(Action::Camera_Down);
+  int downKey = pInput->GetKeyboardBinding(Action::Camera_Down);
+  auto isCtrl = [](int key) { return key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL; };
+  if (down > 0.f && (isCtrl(downKey & 0xFF) || isCtrl(downKey >> 8)) &&
+    (g_mainHandle->GetLightManager()->HoldsCtrl() || timeline::HoldsCtrl()))
+    down = 0.f;
+  float input = pInput->GetActionState(Action::Camera_Up) - down;
+  // Quadratic response that keeps the direction, so it can go backwards too
+  return dt * input * std::fabs(input) * m_PlaybackSpeed;
+}
+
+CatmullRomNode TrackPlayer::SampleSelected(double time)
+{
+  std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  if (nodes.empty())
+    return CatmullRomNode();
+  XMFLOAT3 const* liveFocus = m_LiveFocusOk ? &m_LiveFocus : nullptr;
+  double endTime = nodes.back().TimeStamp;
+  m_CurrentTime = !(time > 0.0) ? 0.0 : time > endTime ? endTime : time;
+  // (at an end, or its one keyframe: that keyframe, an orbit one round its point as the segment from it starts)
+  bool front = nodes.size() < 2 || m_CurrentTime <= 0.0;
+  if (front || m_CurrentTime >= endTime)
+  {
+    m_CurrentNode = front ? 0u : (unsigned int)nodes.size() - 2;
+    CatmullRomNode end = front ? nodes.front() : nodes.back();
+    end.Orbit = Placeable(end, liveFocus);
+    if (end.Orbit)
+      NormalizeOrbit(end, liveFocus, m_LiveBaseYaw);
+    return end;
+  }
+  unsigned int lastSegment = (unsigned int)nodes.size() - 2;
+  if (m_CurrentNode > lastSegment)
+    m_CurrentNode = lastSegment;
+  while (m_CurrentNode < lastSegment && m_CurrentTime >= nodes[m_CurrentNode + 1].TimeStamp)
+    m_CurrentNode++;
+  while (m_CurrentNode > 0 && m_CurrentTime < nodes[m_CurrentNode].TimeStamp)
+    m_CurrentNode--;
+  return InterpolateSegment(nodes, m_CurrentNode, m_CurrentTime, liveFocus, m_LiveBaseYaw);
+}
+
 CatmullRomNode TrackPlayer::PlayForward(double dt, bool ignoreManual /* = false */)
 {
+  // The camera cuts: the camera of the cut at their clock's time; at their end they stop as a track does
+  if (m_CutsPlaying)
+  {
+    std::vector<track_files::Cut> const& cuts = m_CutsNow.Cuts;
+    if (cuts.empty())
+    {
+      m_IsPlaying = false;
+      m_IsPaused = false;
+      m_CutsPlaying = false;
+      return SampleSelected(m_CutsTime);
+    }
+    if (!m_IsPaused)
+      m_CutsTime += TimeStep(dt, ignoreManual);
+    double end = m_CutsNow.End;
+    if (!(m_CutsTime > 0.0))
+      m_CutsTime = 0.0;
+    if (m_CutsTime >= end)
+    {
+      m_CutsTime = end;
+      if (!m_ManualPlay && !m_IsPaused)
+      {
+        m_IsPlaying = false;
+        m_IsPaused = false;
+        m_CutsPlaying = false;
+        util::log::Write("Camera cuts finished");
+      }
+    }
+    int k = CutAt(m_CutsTime);
+    int track = cuts[(size_t)(k < 0 ? 0 : k)].Track;
+    if (track >= 0 && track < (int)m_Tracks.size() && track != m_SelectedTrack)
+    {
+      m_SelectedTrack = track;
+      m_CurrentNode = 0;
+      m_Cut = true;
+      util::log::Write("Camera cuts: cut to %s at %.2f s", m_Tracks[track].Name.c_str(), m_CutsTime);
+    }
+    return SampleSelected(m_CutsTime);
+  }
+
   std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
   if (nodes.size() < 2)
   {
@@ -1069,17 +1268,7 @@ CatmullRomNode TrackPlayer::PlayForward(double dt, bool ignoreManual /* = false 
   // actions (triggers on a gamepad). IgnoreManual is for previews.
   // Paused, it stays where it is and the camera holds on that frame.
   if (!m_IsPaused)
-  {
-    if (!m_ManualPlay || ignoreManual)
-      m_CurrentTime += dt * m_PlaybackSpeed;
-    else
-    {
-      InputSystem* pInput = g_mainHandle->GetInputSystem();
-      float input = pInput->GetActionState(Action::Camera_Up) - pInput->GetActionState(Action::Camera_Down);
-      // Quadratic response that keeps the direction, so it can go backwards too
-      m_CurrentTime += dt * input * std::fabs(input) * m_PlaybackSpeed;
-    }
-  }
+    m_CurrentTime += TimeStep(dt, ignoreManual);
 
   // Clamp to the ends of the track
   double endTime = nodes.back().TimeStamp;
@@ -1132,64 +1321,16 @@ CatmullRomNode TrackPlayer::PlayForward(double dt, bool ignoreManual /* = false 
   return InterpolateSegment(nodes, m_CurrentNode, m_CurrentTime, m_LiveFocusOk ? &m_LiveFocus : nullptr, m_LiveBaseYaw);
 }
 
-void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
+// CAMERA > Camera tracks: the Timeline's button, Save / Load, the play row, the shot sequence (the cameras and their
+// keyframes are in the Timeline: DrawProperties)
+void TrackPlayer::DrawUI(bool cameraEnabled)
 {
   InputSystem* pInput = g_mainHandle->GetInputSystem();
   float fontSize = ImGui::GetFontSize();
   char label[256];
-  // Changes made outside the menu since (the hotkeys) are their own steps already
-  if (m_ShadowTrack != m_SelectedTrack)
-    SyncShadow();
 
-  // Track picker, or the name box while renaming
-  static bool s_focusRename = false;
-  ImGui::PushItemWidth(fontSize * 10.f);
-  if (m_RenamingTrack == m_SelectedTrack)
-  {
-    if (s_focusRename)
-    {
-      ImGui::SetKeyboardFocusHere();
-      s_focusRename = false;
-    }
-    bool done = ImGui::InputText("##TrackName", m_RenameBuffer, sizeof(m_RenameBuffer),
-      ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
-    ImGui::SameLine();
-    done |= ImGui::Button("Done");
-    if (done)
-    {
-      if (m_RenameBuffer[0])
-        m_Tracks[m_SelectedTrack].Name = m_RenameBuffer;
-      m_RenamingTrack = -1;
-      UpdateNameList();
-    }
-  }
-  else
-  {
-    m_RenamingTrack = -1;
-    if (ImGui::Combo("##CameraTrackList", &m_SelectedTrack, m_TrackNames.data(), (int)m_TrackNames.size()))
-    {
-      Stop();
-      m_CurrentTime = 0;
-      m_CurrentNode = 0;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Rename") && !m_IsPlaying)
-    {
-      strcpy_s(m_RenameBuffer, m_Tracks[m_SelectedTrack].Name.c_str());
-      m_RenamingTrack = m_SelectedTrack;
-      s_focusRename = true;
-    }
-  }
-  ImGui::PopItemWidth();
-  ImGui::SameLine();
-  if (ImGui::Button("New track"))
-    CreateTrack();
-  if (m_Tracks.size() > 1)
-  {
-    ImGui::SameLine();
-    if (ImGui::ConfirmButton("Delete track"))
-      DeleteTrack();
-  }
+  // (before the keyframes are looked at: a load adds tracks)
+  DrawFileRow();
 
   std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
   float trackLength = nodes.empty() ? 0.f : nodes.back().TimeStamp;
@@ -1197,9 +1338,13 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
   if (IsSequencePlaying())
     ImGui::TextColored(ImVec4(0.45f, 0.9f, 0.45f, 1.f), "Shot sequence: shot %d of %d", (int)m_SequencePos + 1,
       (int)m_Sequence.size());
+  if (IsCutsPlaying())
+    ImGui::TextColored(ImVec4(0.45f, 0.9f, 0.45f, 1.f), "The Timeline's camera cuts: cut %d of %d, %.1f / %.1f s",
+      (std::max)(0, CutAt(m_CutsTime)) + 1, (int)m_CutsNow.Cuts.size(), m_CutsTime, (double)m_CutsNow.End);
 
-  // Play / stop and where the track is
-  if (cameraEnabled && nodes.size() >= 2)
+  // Play / stop and where the track is (the cuts: the camera edited follows them, any keyframe count)
+  bool cutsPlaying = IsCutsPlaying();
+  if (cameraEnabled && (nodes.size() >= 2 || cutsPlaying))
   {
     sprintf_s(label, "%s  (%s)###PlayTrack", m_IsPlaying ? "Stop" : "Play", pInput->GetKeyName(Action::Track_Play).c_str());
     if (ImGui::Button(label, ImVec2(fontSize * 8.f, 0)))
@@ -1217,12 +1362,13 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
       ImGui::ItemTooltip(IsPaused() ? "Carries on playing from here."
         : "Holds the track where it is: the camera stays on this frame until Resume (Stop ends the track).");
     ImGui::SameLine();
-    // Where the track is; dragged, it goes there
-    float shownTime = (float)(m_IsPlaying ? m_CurrentTime : 0.0);
+    // Where the track is (the cuts' clock while they play); dragged, it goes there
+    float shownLength = cutsPlaying ? m_CutsNow.End : trackLength;
+    float shownTime = (float)(cutsPlaying ? m_CutsTime : m_IsPlaying ? m_CurrentTime : 0.0);
     char format[64];
-    sprintf_s(format, "%%.2f / %.2f s%s", trackLength, IsPaused() ? "  (paused)" : "");
+    sprintf_s(format, "%%.2f / %.2f s%s", shownLength, IsPaused() ? "  (paused)" : "");
     ImGui::PushItemWidth(-1);
-    if (ImGui::SliderFloat("##TrackPosition", &shownTime, 0.f, trackLength, format))
+    if (ImGui::SliderFloat("##TrackPosition", &shownTime, 0.f, shownLength, format))
       Seek(shownTime);
     ImGui::PopItemWidth();
     ImGui::ItemTooltip("Drag to go to any moment of the track. A stopped track starts there, paused: Resume "
@@ -1236,11 +1382,61 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
     m_PlaybackSpeed = 0.1f;
   ImGui::HelpMarker("1x plays the keyframes at their own times. At 0.5x the track takes twice as long.");
 
+  ImGui::PushTextWrapPos(0.f);
+  ImGui::TextDisabled(cameraEnabled ? "The cameras and their keyframes are in the Timeline: the \"+\" by a camera's name "
+    "adds a keyframe, a double click on its name opens its Properties." :
+    "Turn the camera on to add keyframes and play tracks.");
+  ImGui::PopTextWrapPos();
+
+  DrawSequenceUI(cameraEnabled);
+  // (Properties closed while a field was being changed)
+  if (!ImGui::IsAnyItemActive())
+    m_Changing = false;
+}
+
+// The edited camera's Properties in the Timeline window: its name, its keyframes, the Keyframe options
+void TrackPlayer::DrawProperties(Camera& camera, bool cameraEnabled)
+{
+  InputSystem* pInput = g_mainHandle->GetInputSystem();
+  float fontSize = ImGui::GetFontSize();
+  char label[256];
+  // Changes made outside Properties since (the hotkeys) are their own steps already
+  if (m_ShadowTrack != m_SelectedTrack)
+    SyncShadow();
+  // (a field being typed in is one camera's: another picked gets its own)
+  ImGui::PushID(m_SelectedTrack);
+
+  char name[64];
+  strncpy_s(name, m_Tracks[m_SelectedTrack].Name.c_str(), _TRUNCATE);
+  bool typed = ImGui::InputText("Name", name, sizeof(name), ImGuiInputTextFlags_AutoSelectAll | (m_IsPlaying ?
+    ImGuiInputTextFlags_ReadOnly : 0));
+  if (m_NameTrack != m_SelectedTrack || (!typed && !ImGui::IsItemActive()))
+  {
+    m_NameBefore = m_Tracks[m_SelectedTrack].Name;
+    m_NameTrack = m_SelectedTrack;
+  }
+  // (erased whole: the name it had)
+  if (typed && !m_IsPlaying)
+  {
+    m_Tracks[m_SelectedTrack].Name = name[0] ? std::string(name) : m_NameBefore;
+    UpdateNameList();
+  }
+  if (m_Tracks.size() > 1 && !m_IsPlaying)
+  {
+    ImGui::SameLine();
+    if (ImGui::ConfirmButton("Delete camera"))
+    {
+      DeleteTrack();
+      SyncShadow();
+    }
+  }
+  std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
+
   // Adding and removing keyframes
   if (!cameraEnabled)
   {
     ImGui::PushTextWrapPos(0.f);
-    ImGui::TextDisabled("Turn the camera on to add keyframes and play tracks.");
+    ImGui::TextDisabled("Turn the camera on (%s) to add keyframes.", pInput->GetKeyName(Action::ToggleCamera).c_str());
     ImGui::PopTextWrapPos();
   }
   else if (!m_IsPlaying)
@@ -1252,35 +1448,12 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
     sprintf_s(label, "Delete last  (%s)###DeleteKeyframe", pInput->GetKeyName(Action::Track_DeleteNode).c_str());
     if (ImGui::Button(label))
       DeleteNode();
-    ImGui::SameLine();
-    sprintf_s(label, "Undo (%d)###UndoKeyframes", (int)m_Undo.size());
-    if (!m_Undo.empty() && ImGui::Button(label))
-      Undo();
-    else if (m_Undo.empty())
-      ImGui::TextDisabled("Undo (0)");
-    ImGui::SameLine();
-    sprintf_s(label, "Redo (%d)###RedoKeyframes", (int)m_Redo.size());
-    if (!m_Redo.empty() && ImGui::Button(label))
-      Redo();
-    else if (m_Redo.empty())
-      ImGui::TextDisabled("Redo (0)");
-    sprintf_s(label, "Undoes or redoes a change to the keyframes: adding, deleting, moving or editing them (%s / %s, up "
-      "to 100 steps).", pInput->GetKeyName(Action::Track_Undo).c_str(), pInput->GetKeyName(Action::Track_Redo).c_str());
-    ImGui::HelpMarker(label);
     if (!nodes.empty())
     {
       ImGui::SameLine();
       if (ImGui::ConfirmButton("Clear all"))
         nodes.clear();
     }
-
-    ImGui::PushTextWrapPos(0.f);
-    ImGui::TextDisabled(nodes.size() < 2
-      ? "Fly to the first shot and add a keyframe, then fly to the next shot and add another. "
-        "With this menu open, hold the right mouse button outside the window to look around."
-      : "Expand a keyframe to change its position, angles, timing or how it moves to the next one. "
-        "The arrows on a keyframe move it earlier or later in the track.");
-    ImGui::PopTextWrapPos();
   }
 
   // The keyframes, as a red bar like the menu tabs so the list is easy to
@@ -1300,6 +1473,8 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
   ImGui::PushStyleColor(ImGuiCol_HeaderHovered, redLight);
   ImGui::PushStyleColor(ImGuiCol_HeaderActive, redBright);
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y * 1.8f));
+  if (m_OpenPicked >= 0 && m_OpenPicked == GetPickedKeyframe())
+    ImGui::SetNextTreeNodeOpen(true);
   bool showKeyframes = ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Framed);
   ImGui::PopStyleVar();
   ImGui::PopStyleColor(3);
@@ -1321,9 +1496,10 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
       ? g_interpolationNames[node.Interpolation] : "last keyframe";
     bool sameView = i > 0 && IsSameView(nodes[i - 1], node);
     bool playingThis = m_IsPlaying && i == m_CurrentNode;
-    // Picked on the drawn path: brighter, and opened once so its curve's handles are here
+    // Picked on the drawn path or the Timeline: brighter, and opened and scrolled to once
     bool pickedThis = (int)i == GetPickedKeyframe();
-    if (pickedThis && m_OpenPicked == (int)i)
+    bool openThis = pickedThis && m_OpenPicked == (int)i;
+    if (openThis)
       ImGui::SetNextTreeNodeOpen(true);
     if (m_OpenPicked == (int)i)
       m_OpenPicked = -1;
@@ -1339,31 +1515,29 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, redBright);
     bool open = ImGui::TreeNodeEx("##Keyframe", ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_AllowItemOverlap,
       "%s%d    %.2f s    %s%s%s%s", playingThis ? "> Keyframe " : "Keyframe ", (int)i + 1,
-      node.TimeStamp, interpolationName, timeOfDay, sameView ? "    (same view as the one before)" : "",
-      pickedThis ? "    (picked on the path)" : "");
+      node.TimeStamp, interpolationName, timeOfDay, sameView ? "    (same view)" : "",
+      pickedThis ? "    (picked)" : "");
     ImGui::PopStyleColor(3);
+    if (openThis)
+      ImGui::SetScrollHere(0.f);
 
     // Move up / down, at the right end of the row. Both are always there (faint
     // when there's nowhere to move) so they line up from row to row.
     if (!m_IsPlaying && nodes.size() > 1)
     {
       float arrowSize = ImGui::GetFrameHeight();
-      ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - arrowSize * 2.f);
+      ImGui::SameLine(ImGui::GetWindowContentRegionMax().x + ImGui::GetScrollX() - arrowSize * 2.f);
       if (ImGui::MoveArrowButton("##Up", ImGuiDir_Up, i > 0))
       {
         moveFrom = (int)i;
         moveTo = (int)i - 1;
       }
-      if (i > 0)
-        ImGui::ItemTooltip("Move this keyframe earlier (its time stays)");
       ImGui::SameLine(0.f, 0.f);
       if (ImGui::MoveArrowButton("##Down", ImGuiDir_Down, i + 1 < nodes.size()))
       {
         moveFrom = (int)i;
         moveTo = (int)i + 1;
       }
-      if (i + 1 < nodes.size())
-        ImGui::ItemTooltip("Move this keyframe later (its time stays)");
     }
 
     if (open)
@@ -1392,18 +1566,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
           }
           if (!canTick)
             ImGui::PopStyleVar();
-          ImGui::HelpMarker("An orbit keyframe goes round the point where the focus (what the camera follows, else "
-            "Faith) was when it was ticked: the moves to and from it go round that point too, instead of along a "
-            "line, and to a keyframe that isn't one the camera ends at that keyframe's own place and view. It stays "
-            "there when Faith moves on, on the drawn path and when the track plays. For a shot that follows her, use "
-            "FOLLOW: a track can move with what's followed.\n\n"
-            "Any keyframe can be ticked: where round the focus it is, and its view, come from where it is now, so "
-            "ticking doesn't move or turn it. The way round to the keyframes next to it is the way your track already "
-            "goes round that point, more than half a turn or whole turns if it does. That arc is checked for walls: "
-            "if something's in the way, it rises a little in the middle, or goes the other way round. Its dot on the "
-            "drawn path can be dragged round the point, and each arc has a diamond to raise or widen it.\n\nUntick to "
-            "use this keyframe's position and rotation, and ordinary moves, again; tick again to go round the focus "
-            "where it is then.");
           if (!canTick && !node.Orbit)
             ImGui::TextDisabled(cameraEnabled ? "No focus to go round: Faith, or what the camera follows (FOLLOW)."
               : "Turn the camera on to tick it.");
@@ -1416,8 +1578,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
             {
               if (ImGui::Button("Look at its point"))
                 node.OrbitView = XMFLOAT4(0.f, 0.f, 0.f, 1.f);
-              ImGui::ItemTooltip("This keyframe keeps the view it had when it was ticked, turning with it round its "
-                "point. This turns it to look straight at that point instead (as a keyframe made while circling does).");
             }
           }
           else if (node.Orbit)
@@ -1441,10 +1601,12 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
             if (turns > 0)
               sprintf_s(turnsText, ", %d whole turn%s more", turns, turns > 1 ? "s" : "");
             if (node.OrbitLift != 0.f)
-              sprintf_s(liftText, ", %s %.0f" UI_DEG " in the middle", node.OrbitLift > 0.f ? "rising" : "dipping",
+              _snprintf_s(liftText, sizeof(liftText), _TRUNCATE, ", %s %.0f" UI_DEG " in the middle",
+                node.OrbitLift > 0.f ? "rising" : "dipping",
                 fabsf(XMConvertToDegrees(node.OrbitLift)));
             if (node.OrbitBulge != 0.f)
-              sprintf_s(bulgeText, ", %.1f m %s its point in the middle", fabsf(node.OrbitBulge),
+              _snprintf_s(bulgeText, sizeof(bulgeText), _TRUNCATE, ", %.1f m %s its point in the middle",
+                fabsf(node.OrbitBulge),
                 node.OrbitBulge > 0.f ? "further from" : "nearer");
             float step = OrbitStepWith((int)i, node.OrbitWay, node.OrbitTurns, m_LiveFocusOk ? &m_LiveFocus : nullptr,
               m_LiveBaseYaw);
@@ -1458,10 +1620,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
             {
               if (ImGui::Button("Find the best way round"))
                 m_OrbitRequests.push_back({ m_SelectedTrack, (int)i, false });
-              ImGui::ItemTooltip("Looks again for the way round to the next keyframe, round the point the move goes "
-                "round (where the focus was when they were ticked): the way the track goes round it, checked for "
-                "walls (rising a little, or the other way round, when something's in the way). Right and left are as "
-                "the camera sees them, looking at that point. One undo step.");
             }
             // Its arch as dragged on the drawn path, back to the plain arc
             if (node.OrbitLift != 0.f || node.OrbitBulge != 0.f)
@@ -1473,8 +1631,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
                 node.OrbitLift = 0.f;
                 node.OrbitBulge = 0.f;
               }
-              ImGui::ItemTooltip("The arc to the next keyframe without its rise or dip and without going further out "
-                "or nearer in the middle: the plain arc between the two keyframes' places round their point.");
             }
           }
           // What the last search found here
@@ -1516,8 +1672,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
           ImGui::SliderFloat("Hand-held shake", &node.Shake, 0.f, 1.f, "%.2f");
           if (!(node.Shake >= 0.f)) node.Shake = 0.f;
           if (node.Shake > 1.f) node.Shake = 1.f;
-          ImGui::HelpMarker("The shake's strength at this keyframe, used while the track sets the shake (Keyframe "
-            "options). The shake's kind and speed are in CAMERA > Camera shake.");
         }
         if (node.GameSpeed > 0.f)
         {
@@ -1525,8 +1679,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
             "%.2fx", 2.f);
           if (!(node.GameSpeed >= GameSpeedMin)) node.GameSpeed = GameSpeedMin;
           if (node.GameSpeed > GameSpeedMax) node.GameSpeed = GameSpeedMax;
-          ImGui::HelpMarker("The game's speed at this keyframe, used while the track sets the game speed (Keyframe "
-            "options): 1x is normal, below is slow motion. Changing it here ticks that by itself.");
           // Changing a keyframe's game speed means the track should use it, so
           // the game speed channel goes on by itself, as the time of day's does
           // (2026-11-06, the user: "Check if game speed keyframes actually
@@ -1543,8 +1695,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
         ImGui::DragFloat("Motion blur", &node.MotionBlur, 0.01f, 0.f, 10.f, "%.2f");
         if (!(node.MotionBlur >= 0.f)) node.MotionBlur = 0.f;
         if (node.MotionBlur > 10.f) node.MotionBlur = 10.f;
-        ImGui::HelpMarker("Motion blur strength at this keyframe. Used while \"Control motion blur\" is on "
-          "and the track controls motion blur (Keyframe options).");
 
         if (node.TimeOfDay >= 0 && util::IsMecmpLoaded())
           ImGui::TextDisabled("Time of day: disabled while MECMP is open (it syncs the time of day)");
@@ -1558,7 +1708,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
           // having no time of day at all, so it's taken round the clock
           if (timeChanged)
             node.TimeOfDay = WrapTimeOfDay(node.TimeOfDay);
-          ImGui::HelpMarker("The time of day at this keyframe. Ctrl+click to type it in seconds (0 - 86400).");
 
           // Changing a keyframe's time means the track should use it, so
           // the time of day channel goes on by itself
@@ -1572,20 +1721,15 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
             g_mainHandle->GetVisualsManager()->SetTimeOfDay(node.TimeOfDay);
 
           ImGui::Checkbox("Track sets the time of day", &m_LockTimeOfDay);
-          ImGui::HelpMarker("The same as Time of day in Keyframe options. Off: the keyframes keep their "
-            "times, but playing the track leaves the game's clock alone.");
           if (i + 1 < nodes.size())
           {
             ImGui::Checkbox("Clock runs backwards to the next", &node.TimeOfDayBackward);
-            ImGui::HelpMarker("Normally the clock runs forward to the next keyframe's time, through midnight "
-              "if it has to (06:00 to 05:00 is 23 hours). Tick this to turn it back instead.");
           }
         }
         else if (camera.TimeOfDay >= 0)
         {
           if (ImGui::Button("Use the current time of day"))
             node.TimeOfDay = camera.TimeOfDay;
-          ImGui::ItemTooltip("This keyframe was added without a level loaded, so it has no time of day.");
         }
 
         // Edit the time to the next node, later nodes move with it
@@ -1614,13 +1758,7 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
             ImGui::DragFloat3("Handle in", &node.HandleIn.x, 0.05f, 0, 0, "%.2f");
           if (i + 1 < nodes.size())
             ImGui::DragFloat3("Handle out", &node.HandleOut.x, 0.05f, 0, 0, "%.2f");
-          ImGui::HelpMarker("The curve's handles at this keyframe, in metres from its place: the way in from the "
-            "keyframe before and the way out to the next. The path leaves along a handle and the longer it is, the "
-            "further the path keeps going its way. They shape Smooth and Ease in/out moves; their timing stays the "
-            "keyframes'.");
           ImGui::Checkbox("Handles move on their own", &node.HandlesFree);
-          ImGui::HelpMarker("Off, dragging one handle on the path turns the other with it (in line, its length kept), "
-            "so the path goes smoothly through the keyframe. On, each one moves alone, for a sharp turn here.");
           if (ImGui::Button("Automatic curve"))
           {
             node.Handles = false;
@@ -1628,7 +1766,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
             node.HandleIn = XMFLOAT3(0.f, 0.f, 0.f);
             node.HandleOut = XMFLOAT3(0.f, 0.f, 0.f);
           }
-          ImGui::ItemTooltip("Forgets this keyframe's handles: the path round it goes back to the automatic curve.");
         }
         else
         {
@@ -1665,38 +1802,18 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
               g_mainHandle->GetVisualsManager()->SetTimeOfDay(node.TimeOfDay);
             }
           }
-          ImGui::ItemTooltip("Moves the camera to this keyframe (and the clock, when the track sets the time of day).");
           ImGui::SameLine();
           if (ImGui::Button("Set from camera"))
           {
-            // Its time and how it moves on stay
-            CatmullRomNode now = NodeFromCamera(camera);
-            now.TimeStamp = node.TimeStamp;
-            now.Interpolation = node.Interpolation;
-            now.TimeOfDayBackward = node.TimeOfDayBackward;
-            if (now.TimeOfDay < 0)
-              now.TimeOfDay = node.TimeOfDay;
-            now.Handles = node.Handles;
-            now.HandlesFree = node.HandlesFree;
-            now.HandleIn = node.HandleIn;
-            now.HandleOut = node.HandleOut;
-            now.OrbitWay = node.OrbitWay;
-            now.OrbitTurns = node.OrbitTurns;
-            now.OrbitLift = node.OrbitLift;
-            now.OrbitBulge = node.OrbitBulge;
-            node = now;
+            node = NodeSetFromCamera(node, camera);
             FixRotationSigns(nodes);
           }
-          ImGui::ItemTooltip("Replaces this keyframe with where the camera is now (orbiting: where it is round the "
-            "focus too). Its time and its curve's handles stay.");
           ImGui::SameLine();
           if (ImGui::Button("Insert view after"))
           {
             insertAfter = (int)i;
             insertNode = NodeFromCamera(camera);
           }
-          ImGui::ItemTooltip("A new keyframe with where the camera is now, halfway between this keyframe and the next "
-            "(or after it, when it's the last).");
           ImGui::SameLine();
         }
         if (ImGui::Button("Duplicate"))
@@ -1704,7 +1821,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
           insertAfter = (int)i;
           insertNode = node;
         }
-        ImGui::ItemTooltip("A copy of this keyframe right after it (halfway to the next, or after it when it's the last).");
         ImGui::SameLine();
         if (ImGui::Button("Delete"))
           deleteIndex = (int)i;
@@ -1758,6 +1874,7 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
     util::log::Write("Deleted keyframe %d, remaining %d", deleteIndex + 1, (int)nodes.size());
   }
 
+  ImGui::PopID();
   if (ImGui::TreeNode("Keyframe options"))
   {
     ImGui::TextDisabled("Keyframes set the camera's position and its:");
@@ -1771,42 +1888,20 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
       ImGui::TextDisabled("(Time of day: disabled, MECMP syncs it)");
     else
       ImGui::Checkbox("Time of day", &m_LockTimeOfDay);
-    ImGui::HelpMarker("Untick one to control it yourself during playback, like turning the camera "
-      "with the mouse while the track moves it.\n\nTime of day: every keyframe stores the time when it's "
-      "added, and with this ticked the track sets the game's clock between them, so a track can go from "
-      "day to night. The clock runs forward to the next keyframe (06:00, 18:00, 06:00 is a full day and "
-      "night). Freeze the clock (GAME > Time of day > Stop the clock) while adding keyframes to choose each time yourself.");
 
     ImGui::Checkbox("Hand-held shake##LockShake", &m_LockShake);
-    ImGui::HelpMarker("Every keyframe keeps the shake strength set when it's added (CAMERA > Camera shake > Hand-held "
-      "shake). With this ticked the track sets the shake's strength between them, so it can calm down or grow during "
-      "a shot.");
 
     // (kept in the config: CameraManager's TrackSetsGameSpeed)
     if (ImGui::Checkbox("Game speed##LockGameSpeed", &m_LockGameSpeed))
       g_mainHandle->OnConfigChanged();
-    ImGui::HelpMarker("Every keyframe keeps the game speed set when it's added (GAME > Game speed; a keyframe's own "
-      "can be changed in its row, which ticks this). "
-      "With this ticked the track sets the game's speed between them, so slow motion can ease in and out during a "
-      "shot; Game speed's own comes back when the track stops. The track itself keeps real time: the camera keeps its "
-      "pace while the world slows (keyframes further apart slow the camera too), and its times stay what they say. A "
-      "replay playing goes at the game speed too (GAME > Game speed > Replays at this speed), and the track's slider sends "
-      "it to the same moment of the slowed action.");
 
     ImGui::Checkbox("Play manually", &m_ManualPlay);
-    sprintf_s(label, "Instead of playing by itself, the track moves forward and back with Move up / Move down "
-      "(%s / %s, or the gamepad triggers).", pInput->GetKeyName(Action::Camera_Up).c_str(), pInput->GetKeyName(Action::Camera_Down).c_str());
-    ImGui::HelpMarker(label);
 
     ImGui::InputFloat("Time between new keyframes", &m_DefaultDuration, 0.5f, 1.f, 2);
     if (m_DefaultDuration < g_minSegmentDuration)
       m_DefaultDuration = g_minSegmentDuration;
-    ImGui::HelpMarker("Seconds. Each keyframe can be changed afterwards (Seconds to the next).");
 
     ImGui::Combo("New keyframes move", &m_DefaultInterpolation, g_interpolationNames, Interpolation_Count);
-    ImGui::HelpMarker("Smooth: a curve through the keyframes.\nLinear: straight lines at a constant speed.\n"
-      "Ease in/out: the smooth curve, slowing down into and out of each keyframe.\n"
-      "Hold: stays on the keyframe, then cuts to the next one.");
     ImGui::SameLine();
     if (ImGui::Button("Apply to all") && !m_IsPlaying)
     {
@@ -1816,7 +1911,6 @@ void TrackPlayer::DrawUI(Camera& camera, bool cameraEnabled)
     ImGui::TreePop();
   }
 
-  DrawSequenceUI(cameraEnabled);
   NoteChanges();
 }
 
@@ -1892,11 +1986,26 @@ bool TrackPlayer::SampleAt(double time, CatmullRomNode& out)
 }
 
 // As PlayForward gives it: the ends' own, else the segment's (the time of day
-// doesn't depend on orbits or the focus, InterpolateNodes)
+// doesn't depend on orbits or the focus, InterpolateNodes); while the cuts play, the camera of the cut there (before
+// the first cut, the first's; one keyframe, its own)
 bool TrackPlayer::TimeOfDayAt(double time, float& clock)
 {
-  std::vector<CatmullRomNode> const& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  int track = m_SelectedTrack;
+  bool cuts = IsCutsPlaying() && !m_CutsNow.Cuts.empty();
+  if (cuts)
+  {
+    int k = CutAt(time);
+    int cut = m_CutsNow.Cuts[(size_t)(k < 0 ? 0 : k)].Track;
+    if (cut >= 0 && cut < (int)m_Tracks.size())
+      track = cut;
+  }
+  std::vector<CatmullRomNode> const& nodes = m_Tracks[track].Nodes;
   clock = -1.f;
+  if (cuts && nodes.size() == 1)
+  {
+    clock = nodes[0].TimeOfDay;
+    return clock >= 0.f;
+  }
   if (nodes.size() < 2)
     return false;
   double end = nodes.back().TimeStamp;
@@ -1966,20 +2075,24 @@ int TrackPlayer::InsertNodes(std::vector<std::pair<double, XMFLOAT3>> const& ins
 }
 
 int TrackPlayer::GetPathPoints(XMFLOAT3* points, bool* breaks, int max, int perSegment, XMFLOAT3 const* focus,
-  float baseYaw)
+  float baseYaw, bool* keys)
 {
   std::vector<CatmullRomNode> const& nodes = m_Tracks[m_SelectedTrack].Nodes;
   if (perSegment < 1)
     perSegment = 1;
   int count = 0;
   bool cut = false;
+  bool keyNext = false;   // (the next point is a keyframe's own: keys[])
   auto add = [&](XMVECTOR point)
   {
     if (count >= max)
       return;
     XMStoreFloat3(&points[count], point);
     breaks[count] = count == 0 || cut;
+    if (keys)
+      keys[count] = keyNext;
     cut = false;
+    keyNext = false;
     ++count;
   };
   // Each segment as PlayForward plays it (its position only), orbit
@@ -1999,6 +2112,7 @@ int TrackPlayer::GetPathPoints(XMFLOAT3* points, bool* breaks, int max, int perS
     XMVECTOR vPos1 = XMLoadFloat3(&n1.Position);
     XMVECTOR vPos2 = XMLoadFloat3(&n2.Position);
     CatmullRomNode orbit;
+    keyNext = true;   // (each segment's first point: its keyframe)
     if (n1.Interpolation == Interpolation_Hold)
     {
       InterpolateOrbit(n0, n1, n2, n3, 0.f, orbit);
@@ -2029,6 +2143,7 @@ int TrackPlayer::GetPathPoints(XMFLOAT3* points, bool* breaks, int max, int perS
     bool orbit = Placeable(last, focus);
     if (orbit)
       NormalizeOrbit(last, focus, baseYaw);
+    keyNext = true;
     add(orbit ? OrbitPlaceOf(last) : XMLoadFloat3(&last.Position));
   }
   return count;
@@ -2369,7 +2484,7 @@ void TrackPlayer::StepPathDrag()
     BeginPathDrag();
   if (m_PathDragStepped)
     return;
-  m_Undo.push_back({ m_PathDragTrack, m_PathDragBefore });   // as they were before the drag
+  m_Undo.push_back({ m_PathDragTrack, m_PathDragBefore, m_NextSerial++ });   // as they were before the drag
   if (m_Undo.size() > MaxUndoSteps)
     m_Undo.erase(m_Undo.begin());
   m_Redo.clear();
@@ -2683,7 +2798,8 @@ void TrackPlayer::DrawSequenceUI(bool cameraEnabled)
     // show an arrow, and a shot has nothing to open)
     ImVec2 rowMin = ImGui::GetCursorScreenPos();
     ImVec2 rowMax(rowMin.x + ImGui::GetContentRegionAvailWidth(), rowMin.y + ImGui::GetFrameHeight());
-    ImGui::GetWindowDrawList()->AddRectFilled(rowMin, rowMax,
+    if (ImGui::IsRectVisible(rowMin, rowMax))
+      ImGui::GetWindowDrawList()->AddRectFilled(rowMin, rowMax,
       ImGui::GetColorU32(playingThis ? withAlpha(redBright, 0.9f) : withAlpha(red, 0.35f)), ImGui::GetStyle().FrameRounding);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetStyle().FramePadding.x);
     ImGui::AlignTextToFramePadding();
@@ -2715,7 +2831,7 @@ void TrackPlayer::DrawSequenceUI(bool cameraEnabled)
     if (!m_IsPlaying)
     {
       float arrowSize = ImGui::GetFrameHeight();
-      ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - arrowSize * 3.f);
+      ImGui::SameLine(ImGui::GetWindowContentRegionMax().x + ImGui::GetScrollX() - arrowSize * 3.f);
       if (ImGui::MoveArrowButton("##Up", ImGuiDir_Up, k > 0))
       {
         moveFrom = (int)k;
@@ -2767,14 +2883,13 @@ void TrackPlayer::DrawSequenceUI(bool cameraEnabled)
   }
   ImGui::Checkbox("The play key plays the sequence", &m_SequenceOnKey);
   ImGui::HelpMarker("With this ticked (and shots in the sequence), the track's play key plays the whole sequence "
-    "instead of the track picked above.");
+    "instead of the camera edited in the Timeline.");
   ImGui::TreePop();
 }
 
 void TrackPlayer::CreateTrack()
 {
   if (m_IsPlaying) return;
-  m_RenamingTrack = -1;
 
   m_Tracks.emplace_back("Track #" + std::to_string(m_RunningId++));
   m_SelectedTrack = (int)m_Tracks.size() - 1;
@@ -2785,9 +2900,6 @@ void TrackPlayer::CreateTrack()
 void TrackPlayer::DeleteTrack()
 {
   if (m_IsPlaying || m_Tracks.size() <= 1) return;
-  // Otherwise the rename box could open on the track that takes its place
-  m_RenamingTrack = -1;
-
   int deleted = m_SelectedTrack;
   m_Tracks.erase(m_Tracks.begin() + m_SelectedTrack);
   if (m_SelectedTrack >= (int)m_Tracks.size())
@@ -2808,6 +2920,26 @@ void TrackPlayer::DeleteTrack()
       ++k;
     }
   }
+  // Its camera cuts go: the cut before runs on over their time; a first cut's start goes to the next one
+  std::vector<track_files::Cut>& cuts = m_CutsNow.Cuts;
+  for (size_t k = 0; k < cuts.size();)
+  {
+    if (cuts[k].Track == deleted)
+    {
+      if (k == 0 && cuts.size() > 1)
+        cuts[1].Start = cuts[0].Start;
+      cuts.erase(cuts.begin() + k);
+    }
+    else
+    {
+      if (cuts[k].Track > deleted)
+        --cuts[k].Track;
+      ++k;
+    }
+  }
+  // (as the rules want them: past MaxTime a cut may now have to move back, and the end with it)
+  track_files::Notes notes;
+  track_files::SanitizeCuts(m_CutsNow.Row, m_CutsNow.On, m_CutsNow.Cuts, m_CutsNow.End, (int)m_Tracks.size(), notes);
 
   UpdateNameList();
 }
@@ -2818,4 +2950,2087 @@ void TrackPlayer::UpdateNameList()
   m_TrackNames.clear();
   for (auto& track : m_Tracks)
     m_TrackNames.push_back(track.Name.c_str());
+}
+
+// ---- Save / Save as / Load and the autosave (TrackFiles.cpp; 2026-11-30, Research_Sequencer_UX_2026-11-30.md Phase 0:
+// camera tracks lived in memory only before and were lost when the game closed)
+
+namespace
+{
+  // Two cuts states the same, to the bit (a load or an autosave compares them)
+  bool SameCuts(bool row, bool on, std::vector<track_files::Cut> const& cuts, float end, TrackPlayer::CutsState const& b)
+  {
+    if (row != b.Row || on != b.On || cuts.size() != b.Cuts.size() || std::memcmp(&end, &b.End, sizeof(float)) != 0)
+      return false;
+    for (size_t k = 0; k < cuts.size(); ++k)
+      if (cuts[k].Track != b.Cuts[k].Track || std::memcmp(&cuts[k].Start, &b.Cuts[k].Start, sizeof(float)) != 0)
+        return false;
+    return true;
+  }
+}
+
+std::shared_ptr<track_files::File> TrackPlayer::MakeFile(std::vector<pose_keys::File>* characters)
+{
+  auto file = std::make_shared<track_files::File>();
+  if (characters)
+    file->Characters = std::move(*characters);
+  else
+  {
+    std::vector<int> ids;
+    pose_editor::TimelineCharacters(file->Characters, false, &ids);
+    m_MadeHolds.clear();
+    for (size_t i = 0; i < file->Characters.size(); ++i)
+      m_MadeHolds.push_back({ file->Characters[i].Label, ids[i] });
+  }
+  file->Tracks.reserve(m_Tracks.size());
+  for (CameraTrack const& track : m_Tracks)
+  {
+    track_files::Track saved;
+    saved.Name = track.Name;
+    saved.Nodes = track.Nodes;
+    file->Tracks.push_back(std::move(saved));
+  }
+  for (int shot : m_Sequence)
+    if (shot >= 0 && shot < (int)m_Tracks.size())
+      file->Shots.push_back(shot);
+  file->Selected = m_SelectedTrack;
+  track_files::Options& o = file->Opts;
+  o.LockRotation = m_LockRotation;
+  o.LockFieldOfView = m_LockFieldOfView;
+  o.LockMotionBlur = m_LockMotionBlur;
+  o.LockTimeOfDay = m_LockTimeOfDay;
+  o.LockShake = m_LockShake;
+  o.LockGameSpeed = m_LockGameSpeed;
+  o.PlaybackSpeed = m_PlaybackSpeed;
+  o.DefaultDuration = m_DefaultDuration;
+  o.DefaultInterpolation = m_DefaultInterpolation;
+  o.SequenceOnKey = m_SequenceOnKey;
+  file->HasOptions = true;
+  file->CutsRow = m_CutsNow.Row;
+  file->CutsOn = m_CutsNow.On;
+  file->Cuts = m_CutsNow.Cuts;
+  file->CutsEnd = m_CutsNow.End;
+  file->LooksRow = m_LooksNow.Row;
+  file->LooksOn = m_LooksNow.On;
+  file->Looks = m_LooksNow.Sections;
+  file->Lights = m_LightsNow.Lights;
+  return file;
+}
+
+std::string TrackPlayer::SaveWouldLose() const
+{
+  std::string names;
+  for (FileCharacter const& held : m_SaveHolds)
+  {
+    bool here = false;
+    for (FileCharacter const& now : m_MadeHolds)
+      here = here || (held.Id != 0 && held.Id == now.Id);
+    if (!here)
+      names += (names.empty() ? "" : ", ") + (held.Label.empty() ? std::string("one with no name") : held.Label);
+  }
+  if (names.empty())
+    return names;
+  return track_files::FileNameOf(m_SaveTarget) + " also holds work that isn't on a posed character now (" + names +
+    "): saving into it would lose that, so Save asks for another file. To put it back: pose them, then the "
+    "Timeline window's Load > Only the posed characters (puts the file's others back too).";
+}
+
+void TrackPlayer::SaveFileLoaded(std::wstring const& path, std::vector<pose_keys::File> const& characters,
+  std::vector<int> const& ids)
+{
+  if (_wcsicmp(path.c_str(), m_SaveTarget.c_str()) != 0)
+    return;
+  std::vector<FileCharacter> holds;
+  for (size_t i = 0; i < characters.size(); ++i)
+  {
+    FileCharacter one{ characters[i].Label, ids[i] };
+    // (not put on anyone: whoever held it before may still)
+    if (ids[i] == 0 && i < m_SaveHolds.size() && m_SaveHolds[i].Label == one.Label &&
+      std::find(ids.begin(), ids.end(), m_SaveHolds[i].Id) == ids.end())
+      one.Id = m_SaveHolds[i].Id;
+    holds.push_back(one);
+  }
+  m_SaveHolds.swap(holds);
+}
+
+bool TrackPlayer::SameAsFile(track_files::File const& file)
+{
+  if (file.Tracks.size() != m_Tracks.size() || file.Selected != m_SelectedTrack)
+    return false;
+  for (size_t t = 0; t < m_Tracks.size(); ++t)
+    if (file.Tracks[t].Name != m_Tracks[t].Name || !SameNodes(file.Tracks[t].Nodes, m_Tracks[t].Nodes))
+      return false;
+  std::vector<int> shots;
+  for (int shot : m_Sequence)
+    if (shot >= 0 && shot < (int)m_Tracks.size())
+      shots.push_back(shot);
+  track_files::Options const& o = file.Opts;
+  return shots == file.Shots && o.LockRotation == m_LockRotation && o.LockFieldOfView == m_LockFieldOfView &&
+    o.LockMotionBlur == m_LockMotionBlur && o.LockTimeOfDay == m_LockTimeOfDay && o.LockShake == m_LockShake &&
+    o.LockGameSpeed == m_LockGameSpeed && o.PlaybackSpeed == m_PlaybackSpeed &&
+    o.DefaultDuration == m_DefaultDuration && o.DefaultInterpolation == m_DefaultInterpolation &&
+    o.SequenceOnKey == m_SequenceOnKey && SameCuts(file.CutsRow, file.CutsOn, file.Cuts, file.CutsEnd, m_CutsNow) &&
+    file.LooksRow == m_LooksNow.Row && file.LooksOn == m_LooksNow.On &&
+    looks::SameSections(file.Looks, m_LooksNow.Sections) && tl_lights::SameLights(file.Lights, m_LightsNow.Lights, false);
+}
+
+void TrackPlayer::AutosaveTick()
+{
+  // A save's answer here too (the game thread, menu or no menu): a file picked by Save as is saved at once, even when
+  // the CAMERA tab isn't drawn then (the review, 2026-11-30: picked behind the game with the menu closed, it waited,
+  // and was lost at quitting). Tracks read wait for the menu (a load's answer needs it: TakeFileAnswer).
+  track_files::Answer answer;
+  if (track_files::TakeAnswer(answer, false))
+    HandleFileAnswer(answer);
+
+  bool ok = false;
+  std::string name, error;
+  if (track_files::TakeAutosaveResult(ok, name, error))
+  {
+    if (!ok)
+    {
+      m_AutosaveLast.reset();   // (tried again at the next check)
+      if (!m_AutosaveFailing || error != m_AutosaveError)
+        util::log::Warning("Camera tracks: the autosave couldn't be written: %s", error.c_str());
+      m_AutosaveFailing = true;
+      m_AutosaveError = error;
+    }
+    else
+    {
+      if (m_AutosaveFailing)
+        util::log::Write("Camera tracks: the autosave was written again (%s)", name.c_str());
+      else if (!m_AutosaveSaid)
+        util::log::Write("Camera tracks: autosaved in Cinematic Tools\\Tracks\\%s (every %u s after a change; the "
+          "autosaves of the newest %d game runs are kept, counting this one)", name.c_str(), AutosaveEveryMs / 1000,
+          track_files::KeepAutosaves);
+      m_AutosaveSaid = true;
+      m_AutosaveFailing = false;
+      m_AutosaveError.clear();
+      m_AutosaveName = name;
+    }
+  }
+  // (an earlier run's newest tracks found beside its autosave and recovered: said under the file buttons, on a line
+  // of their own (not over what a Save or Load said), until the next Save or Load; Load named only for what it reads;
+  // 0.4)
+  std::string recovered;
+  int loadable = 0, unloadable = 0;
+  if (track_files::TakeRecovered(recovered, &loadable, &unloadable))
+  {
+    std::string where = loadable == 0 ? std::string(" (Cinematic Tools\\Tracks).") : unloadable == 0 ?
+      std::string(". Load reads ") + (loadable == 1 ? "it" : "them") + " (Cinematic Tools\\Tracks)." :
+      std::string(". Load reads the others (Cinematic Tools\\Tracks).");
+    m_RecoveredNote += (m_RecoveredNote.empty() ? "" : " ") + std::string("What an earlier run's autosave left behind "
+      "(it couldn't take the autosave's place then): ") + recovered + where;
+  }
+  unsigned long long now = GetTickCount64();
+  if (now < m_AutosaveCheckAt)
+    return;
+  m_AutosaveCheckAt = now + AutosaveEveryMs;
+  // (a failure: said in CT.log once a kind, its numbers aside; its last copy forgotten, so the next check tries again
+  // even when the tracks go back to what it holds, as the write thread's failure does)
+  auto fail = [&](std::string const& error)
+  {
+    auto kind = [](std::string const& text) { return text.substr(0, text.find('(')); };
+    if (!m_AutosaveFailing || kind(error) != kind(m_AutosaveError))
+      util::log::Warning("Camera tracks: the autosave couldn't be written: %s", error.c_str());
+    m_AutosaveFailing = true;
+    m_AutosaveError = error;
+    m_AutosaveLast.reset();
+  };
+  // the posed characters with something on the Timeline, as a file holds them (copied under the pose's lock)
+  std::vector<pose_keys::File> characters;
+  try
+  {
+    pose_editor::TimelineCharacters(characters, true);
+  }
+  catch (std::exception const&)
+  {
+    fail("there wasn't the memory to copy the posed characters for it");
+    return;
+  }
+  // (none with no keyframe and no posed character's animation: an empty start or a still)
+  int keys = 0;
+  for (CameraTrack const& track : m_Tracks)
+    keys += (int)track.Nodes.size();
+  // (keyframes at more than one time or a row's section, as the pose's own autosave; edited bones alone are a still)
+  auto animated = [](pose_keys::File const& f)
+  {
+    double first = 1e300, last = -1e300;
+    for (pose_keys::FileBone const& b : f.Bones)
+      for (pose_keys::Key const& k : b.Keys)
+      {
+        first = (std::min)(first, k.Time);
+        last = (std::max)(last, k.Time);
+      }
+    if (last - first > pose_keys::TimeEpsilon)
+      return true;
+    for (std::string const& line : f.Extra)
+      if (line.compare(0, 12, "animsection ") == 0 || line.compare(0, 10, "animvoice ") == 0)
+        return true;
+    return false;
+  };
+  if (keys == 0 && std::none_of(characters.begin(), characters.end(), animated))
+  {
+    // (nothing left to autosave: a failure said before no longer stands)
+    m_AutosaveFailing = false;
+    m_AutosaveError.clear();
+    return;
+  }
+  // Past what a file holds: no copy made and no thread started for a write sure to fail (said once; the review,
+  // 2026-11-30)
+  if ((int)m_Tracks.size() > track_files::MaxTracks || keys > track_files::MaxKeys)
+  {
+    char why[160];
+    _snprintf_s(why, sizeof(why), _TRUNCATE, "there are more tracks or keyframes than a file holds (%d and %d; "
+      "at most %d and %d)", (int)m_Tracks.size(), keys, track_files::MaxTracks, track_files::MaxKeys);
+    fail(why);
+    return;
+  }
+  // (the compare and the copy are made here, on the game thread: out of memory, it's said and tried again at the next
+  // check)
+  try
+  {
+    if (m_AutosaveLast && SameAsFile(*m_AutosaveLast) &&
+      track_files::SameCharacters(m_AutosaveLast->Characters, characters))
+      return;
+    std::shared_ptr<track_files::File> file = MakeFile(&characters);
+    if (track_files::Autosave(file))
+      m_AutosaveLast = file;
+  }
+  catch (std::exception const&)
+  {
+    fail("there wasn't the memory to copy the tracks for it");
+  }
+}
+
+bool TrackPlayer::IsUntouchedStart()
+{
+  if (m_Tracks.size() != 1 || !m_Tracks[0].Nodes.empty() || !m_Sequence.empty() || !m_Undo.empty() ||
+      !m_Redo.empty() || m_CutsNow.Row || m_LooksNow.Row || !m_LightsNow.Lights.empty())
+    return false;
+  // (its own name, "Track #" and a number, nothing else: a renamed track is the user's)
+  std::string const& name = m_Tracks[0].Name;
+  if (name.size() <= 7 || name.compare(0, 7, "Track #") != 0)
+    return false;
+  for (size_t i = 7; i < name.size(); ++i)
+    if (name[i] < '0' || name[i] > '9')
+      return false;
+  return true;
+}
+
+std::string TrackPlayer::UniqueTrackName(std::string const& name, std::set<std::string>& taken)
+{
+  std::string unique = name;
+  for (int k = 2; taken.count(unique) && k < 100000; ++k)
+  {
+    char suffix[16];
+    sprintf_s(suffix, " (%d)", k);
+    // (within the Name box's 63 bytes, cut on a UTF-8 character's start)
+    std::string base = name;
+    size_t room = (size_t)track_files::MaxNameBytes - strlen(suffix);
+    if (base.size() > room)
+    {
+      size_t end = room;
+      while (end > 0 && ((unsigned char)base[end] & 0xC0) == 0x80)
+        --end;
+      base.resize(end);
+    }
+    unique = base + suffix;
+  }
+  taken.insert(unique);
+  return unique;
+}
+
+bool TrackPlayer::AddFromFile(track_files::File& file, track_files::Notes const& notes, std::wstring const& path,
+  std::string& said)
+{
+  char text[512];
+  bool replace = IsUntouchedStart();
+  int keysNow = 0;
+  for (CameraTrack const& track : m_Tracks)
+    keysNow += (int)track.Nodes.size();
+  int keys = track_files::KeyCount(file);
+  int tracksAfter = (replace ? 0 : (int)m_Tracks.size()) + (int)file.Tracks.size();
+  int keysAfter = (replace ? 0 : keysNow) + keys;
+  if (tracksAfter > track_files::MaxTracks || keysAfter > track_files::MaxKeys)
+  {
+    sprintf_s(text, "nothing was added: with it there would be %d tracks and %d keyframes (at most %d and %d)",
+      tracksAfter, keysAfter, track_files::MaxTracks, track_files::MaxKeys);
+    said = text;
+    return false;
+  }
+
+  int first = replace ? 0 : (int)m_Tracks.size();
+  if (replace)
+  {
+    m_Tracks.clear();
+    m_Undo.clear();
+    m_Redo.clear();
+    m_PickedKeyframe = -1;
+    m_PickedTrack = -1;
+    m_OpenPicked = -1;
+    m_OrbitNotes.clear();
+    m_OrbitNotesTrack = -1;
+    m_OrbitRequests.clear();
+  }
+  // The names: as saved when the file takes the start's place (the tools let tracks share a name: renamed, Save
+  // would write other names into the file; the review, 2026-11-30); added after the user's, each made unique, counted
+  // and said
+  std::set<std::string> taken;
+  for (CameraTrack const& track : m_Tracks)
+    taken.insert(track.Name);
+  std::set<std::string> const yours = taken;
+  std::map<std::string, int> inFile;   // (the file's own names, how many times each)
+  for (track_files::Track const& track : file.Tracks)
+    ++inFile[track.Name];
+  std::string added;
+  // (renamed: a name one of the user's tracks has; one the file has twice or more; else one another track has, a name
+  // this load gave)
+  int renamedYours = 0, renamedFile = 0, renamedOther = 0;
+  for (track_files::Track& track : file.Tracks)
+  {
+    std::string name = replace ? track.Name : UniqueTrackName(track.Name, taken);
+    if (name != track.Name)
+      ++(yours.count(track.Name) ? renamedYours : inFile[track.Name] > 1 ? renamedFile : renamedOther);
+    m_Tracks.emplace_back(name);
+    m_Tracks.back().Nodes = std::move(track.Nodes);
+    FixRotationSigns(m_Tracks.back().Nodes);
+    // (Track #N names: new tracks are numbered on after them)
+    int number = 0;
+    char rest = 0;
+    if (sscanf_s(name.c_str(), "Track #%d%c", &number, &rest, 1) == 1 && number >= m_RunningId && number < 1000000)
+      m_RunningId = number + 1;
+    if (!replace && (m_Tracks.size() - (size_t)first) <= 3)
+      added += (added.empty() ? "" : ", ") + name;
+  }
+  int shotsAdded = 0, shotsLeft = 0;
+  for (int shot : file.Shots)
+  {
+    if ((int)m_Sequence.size() < track_files::MaxShots)
+    {
+      m_Sequence.push_back(first + shot);
+      ++shotsAdded;
+    }
+    else
+      ++shotsLeft;
+  }
+  // The file's camera cuts: taken when there are none here (added: one undo step); else yours stay, said
+  bool cutsTaken = false, cutsLeft = false;
+  if (file.CutsRow)
+  {
+    if (replace || !m_CutsNow.Row || m_CutsNow.Cuts.empty())
+    {
+      CutsState loaded;
+      loaded.Row = true;
+      loaded.On = file.CutsOn;
+      for (track_files::Cut c : file.Cuts)
+      {
+        c.Track += first;
+        loaded.Cuts.push_back(c);
+      }
+      loaded.End = file.CutsEnd;
+      if (!replace)
+      {
+        m_Undo.push_back({ -1, {}, m_NextSerial++, true, m_CutsNow });
+        if (m_Undo.size() > MaxUndoSteps)
+          m_Undo.erase(m_Undo.begin());
+        m_Redo.clear();
+      }
+      m_CutsNow = std::move(loaded);
+      cutsTaken = true;
+    }
+    else
+      cutsLeft = true;
+  }
+  // Its Looks row likewise: taken when there's none here (in place of the start, no Looks row or an empty one); else
+  // yours stays
+  bool looksTaken = false, looksLeft = false;
+  if (file.LooksRow)
+  {
+    if (replace || !m_LooksNow.Row || m_LooksNow.Sections.empty())
+    {
+      LooksState loaded;
+      loaded.Row = true;
+      loaded.On = file.LooksOn;
+      loaded.Sections = file.Looks;
+      if (!replace)
+      {
+        m_Undo.push_back(LooksStep(m_NextSerial++, m_LooksNow));
+        if (m_Undo.size() > MaxUndoSteps)
+          m_Undo.erase(m_Undo.begin());
+        m_Redo.clear();
+      }
+      m_LooksNow = std::move(loaded);
+      looksTaken = true;
+    }
+    else
+      looksLeft = true;
+  }
+  // Its lights: added after the Timeline's with new ids (in place of the start, the only ones), one undo step; past
+  // MaxLights left out, its height fog too where the Timeline has one
+  int lightsTaken = 0, lightsLeft = 0;
+  bool fogLeft = false, fogTaken = false, fogFull = false;
+  if (!file.Lights.empty())
+  {
+    LightsState loaded = m_LightsNow;
+    for (tl_lights::Light l : file.Lights)
+    {
+      if (l.Type == tl_lights::Fog && tl_lights::FogIndex(loaded.Lights) >= 0)
+      {
+        fogLeft = true;
+        continue;
+      }
+      if ((int)loaded.Lights.size() >= tl_lights::MaxLights)
+      {
+        ++lightsLeft;
+        fogFull = fogFull || l.Type == tl_lights::Fog;
+        continue;
+      }
+      l.Uid = m_LightsNextUid++;
+      fogTaken = fogTaken || l.Type == tl_lights::Fog;
+      loaded.Lights.push_back(std::move(l));
+      ++lightsTaken;
+    }
+    if (lightsTaken > 0)
+    {
+      if (!replace)
+      {
+        m_Undo.push_back(LightsStep(m_NextSerial++, m_LightsNow));
+        if (m_Undo.size() > MaxUndoSteps)
+          m_Undo.erase(m_Undo.begin());
+        m_Redo.clear();
+      }
+      m_LightsNow = std::move(loaded);
+    }
+  }
+  // its posed characters, each on the posed one it names (one with something of its own keeps it, said)
+  std::string charactersSaid;
+  std::vector<int> charactersOn;
+  int charactersPut = pose_editor::PutTimelineCharacters(file.Characters, false, charactersSaid, &charactersOn);
+  if (replace)
+  {
+    // (a load in place of the start is the user's project now: its track picked; Save's file further down)
+    m_SelectedTrack = file.Selected >= 0 && file.Selected < (int)m_Tracks.size() ? file.Selected : 0;
+    m_CurrentTime = 0;
+    m_CurrentNode = 0;
+  }
+  UpdateNameList();
+  SyncShadow();
+
+  int count = (int)file.Tracks.size();
+  sprintf_s(text, "%d track%s (%d keyframe%s)", count, count == 1 ? "" : "s", keys, keys == 1 ? "" : "s");
+  said = text;
+  if (!replace)
+    said += ", added after yours: " + added + (count > 3 ? ", ..." : "") + " (click one's row in the Timeline to edit it)";
+  if (shotsAdded > 0)
+  {
+    sprintf_s(text, "; %d shot%s added to the shot sequence", shotsAdded, shotsAdded == 1 ? "" : "s");
+    said += text;
+  }
+  if (shotsLeft > 0)
+  {
+    sprintf_s(text, "; %d shot%s left out (at most %d)", shotsLeft, shotsLeft == 1 ? "" : "s", track_files::MaxShots);
+    said += text;
+  }
+  if (cutsTaken)
+  {
+    int cuts = (int)m_CutsNow.Cuts.size();
+    sprintf_s(text, "; the Timeline's camera cuts (%d cut%s)", cuts, cuts == 1 ? "" : "s");
+    said += text;
+  }
+  if (cutsLeft)
+    said += "; its camera cuts weren't loaded (the Timeline's own kept)";
+  if (looksTaken)
+  {
+    int sections = (int)m_LooksNow.Sections.size();
+    sprintf_s(text, "; the Timeline's Looks row (%d section%s)", sections, sections == 1 ? "" : "s");
+    said += text;
+  }
+  if (looksLeft)
+    said += "; its Looks row wasn't loaded (the Timeline's own kept)";
+  if (lightsTaken - (fogTaken ? 1 : 0) > 0)
+  {
+    int lights = lightsTaken - (fogTaken ? 1 : 0);
+    sprintf_s(text, "; %d Timeline light%s%s", lights, lights == 1 ? "" : "s", replace ? "" : " added after yours");
+    said += text;
+  }
+  if (fogTaken)
+    said += "; its height fog";
+  if (lightsLeft > 0)
+  {
+    sprintf_s(text, "; %d of its lights left out%s (the Timeline holds %d at most)", lightsLeft, !fogFull ? "" :
+      lightsLeft == 1 ? ": its height fog" : ", its height fog one of them", tl_lights::MaxLights);
+    said += text;
+  }
+  if (fogLeft)
+    said += "; its height fog left out (the Timeline has one)";
+  said += charactersSaid;
+  if (notes.CharactersLeft > 0)
+    said += "; " + std::to_string(notes.CharactersLeft) + (notes.CharactersLeft == 1 ? " posed character" :
+      " posed characters") + " in it couldn't be read: " + notes.CharactersLeftWhy;
+
+  // The Keyframe options as saved: set when the file takes the start's place (they're how its tracks play); with the
+  // user's own tracks there, theirs are kept and the differences said
+  bool optionKept = false;   // an option of the file's that couldn't be set (MECMP): saving would write it otherwise
+  if (file.HasOptions)
+  {
+    track_files::Options const& o = file.Opts;
+    std::string differ;
+    bool mecmp = util::IsMecmpLoaded();
+    auto option = [&](bool& mine, bool saved, char const* name, bool settable)
+    {
+      if (mine == saved)
+        return;
+      if (replace && settable)
+        mine = saved;
+      differ += differ.empty() ? "" : ", ";
+      differ += name;
+      differ += saved ? " on" : " off";
+      if (replace && !settable)
+      {
+        differ += " (not set: MECMP syncs the time of day)";
+        optionKept = true;
+      }
+    };
+    bool gameSpeedWas = m_LockGameSpeed;
+    option(m_LockRotation, o.LockRotation, "Rotation", true);
+    option(m_LockFieldOfView, o.LockFieldOfView, "Field of view", true);
+    option(m_LockMotionBlur, o.LockMotionBlur, "Motion blur", true);
+    option(m_LockTimeOfDay, o.LockTimeOfDay, "Time of day", !mecmp);
+    option(m_LockShake, o.LockShake, "Hand-held shake", true);
+    option(m_LockGameSpeed, o.LockGameSpeed, "Game speed", true);
+    option(m_SequenceOnKey, o.SequenceOnKey, "The play key plays the sequence", true);
+    if (m_PlaybackSpeed != o.PlaybackSpeed)
+    {
+      sprintf_s(text, "%sPlayback speed %.2fx", differ.empty() ? "" : ", ", o.PlaybackSpeed);
+      differ += text;
+      if (replace)
+        m_PlaybackSpeed = o.PlaybackSpeed;
+    }
+    if (m_DefaultDuration != o.DefaultDuration)
+    {
+      sprintf_s(text, "%sTime between new keyframes %.2f s", differ.empty() ? "" : ", ", o.DefaultDuration);
+      differ += text;
+      if (replace)
+        m_DefaultDuration = o.DefaultDuration;
+    }
+    if (m_DefaultInterpolation != o.DefaultInterpolation)
+    {
+      differ += differ.empty() ? "" : ", ";
+      differ += "New keyframes move ";
+      differ += g_interpolationNames[o.DefaultInterpolation];
+      if (replace)
+        m_DefaultInterpolation = o.DefaultInterpolation;
+    }
+    if (m_LockGameSpeed != gameSpeedWas)
+      g_mainHandle->OnConfigChanged();   // (kept in the config: CameraManager's TrackSetsGameSpeed)
+    if (!differ.empty())
+      said += (replace ? "; Keyframe options set as saved: " : "; it was saved with other Keyframe options (yours "
+        "kept): ") + differ;
+  }
+
+  // What the read changed or skipped
+  auto count2 = [&](int n, char const* one, char const* many)
+  {
+    if (n <= 0)
+      return;
+    sprintf_s(text, "; %d %s", n, n == 1 ? one : many);
+    said += text;
+  };
+  count2(notes.ValuesFixed, "value out of range brought into range", "values out of range brought into range");
+  count2(notes.TimesMoved, "keyframe moved to be 0.001 s after the one before",
+    "keyframes moved to be 0.001 s after the ones before");
+  count2(notes.TracksRebased, "track moved to start at 0 s", "tracks moved to start at 0 s");
+  count2(notes.NamesCut, "name cut to fit 63 bytes", "names cut to fit 63 bytes");
+  count2(renamedYours, "name made unique with a number (one of yours has it)",
+    "names made unique with a number (yours have them)");
+  count2(renamedFile, "name made unique with a number (the file has it twice)",
+    "names made unique with a number (the file has them more than once)");
+  count2(renamedOther, "name made unique with a number (another track has it)",
+    "names made unique with a number (other tracks have them)");
+  count2(notes.ShotsDropped, "shot left out (naming no track, or past 1000)",
+    "shots left out (naming no track, or past 1000)");
+  if (cutsTaken)
+    count2(notes.CutsFixed, "fix to its camera cuts (a cut naming no track or past 1000 left out, one too near the one "
+      "before moved after it, or a time brought into range)", "fixes to its camera cuts (cuts naming no track or past "
+      "1000 left out, ones too near the one before moved after it, or times brought into range)");
+  else if (!file.CutsRow)
+    count2(notes.CutsFixed, "cut line left out (the file has no 'cuts' line)",
+      "cut lines left out (the file has no 'cuts' line)");
+  if (looksTaken)
+    count2(notes.LooksFixed, "fix to its Looks row (a section past 1000 or a value twice left out, a value brought into "
+      "range, or the sections or values put in order)", "fixes to its Looks row (sections past 1000 or values twice left "
+      "out, values brought into range, or the sections or values put in order)");
+  else if (!file.LooksRow)
+    count2(notes.LooksFixed, "look line left out (the file has no 'looks' line)",
+      "look lines left out (the file has no 'looks' line)");
+  if (lightsTaken > 0 || lightsLeft == 0)
+    count2(notes.LightsFixed, "fix to its lights (a light, key or value left out, brought into range or put in order)",
+      "fixes to its lights (lights, keys or values left out, brought into range or put in order)");
+  int unknown = notes.UnknownWords + notes.UnknownLines;
+  count2(unknown, "thing this version doesn't know skipped (a later version's?)",
+    "things this version doesn't know skipped (a later version's?)");
+
+  // Save's file: the file loaded in place of the start, when saving into it changes nothing of it: not when the read
+  // skipped something (a later version's), brought anything into range or moved it (a later version's wider ranges,
+  // or a hand edit), an option couldn't be set (MECMP), or it's an autosave (the reviews, 2026-11-30): saving would
+  // write those over the file. Then Save asks for a file, said.
+  if (replace)
+  {
+    // and when a posed character of it wasn't put on (not posed now, its own kept, or unreadable): saving would
+    // leave it out
+    bool changed = unknown > 0 || notes.ValuesFixed > 0 || notes.TimesMoved > 0 || notes.TracksRebased > 0 ||
+      notes.NamesCut > 0 || notes.ShotsDropped > 0 || shotsLeft > 0 || renamedYours + renamedFile + renamedOther > 0 ||
+      notes.CutsFixed > 0 || notes.LooksFixed > 0 || notes.LightsFixed > 0 || lightsLeft > 0 ||
+      notes.CharactersLeft > 0 || charactersPut < (int)file.Characters.size();
+    bool autosave = track_files::IsAutosaveName(path);
+    m_SaveTarget = !changed && !optionKept && !autosave ? path : std::wstring();
+    if (autosave)
+      said += "; Save asks for a file of your own (an autosave is never written by hand)";
+    else if (changed || optionKept)
+      said += "; Save asks for a file (saving into this one would change it: what's said above)";
+  }
+  SaveFileLoaded(path, file.Characters, charactersOn);
+  return true;
+}
+
+bool TrackPlayer::AskFile(int kind, std::wstring const& path, bool charactersOnly)
+{
+  m_RecoveredNote.clear();   // (0.4: the recovered tracks' note stays until the next Save or Load)
+  m_SaveWhy.clear();
+  std::shared_ptr<track_files::File const> data;
+  std::wstring into;
+  if (kind == track_files::Kind_Save)
+  {
+    into = !path.empty() ? path : m_SaveTarget;
+    if (into.empty())
+      return false;
+    try
+    {
+      data = MakeFile();
+      if (path.empty())
+        m_SaveWhy = SaveWouldLose();
+    }
+    catch (std::exception const&)
+    {
+      m_FileNote = "There wasn't the memory to copy the tracks for saving: nothing saved.";
+      m_FileNoteIsError = true;
+      return false;
+    }
+    if (!m_SaveWhy.empty())
+    {
+      kind = track_files::Kind_SaveAs;
+      into.clear();
+      data.reset();
+    }
+  }
+  std::wstring folder, name;
+  std::wstring const& known = !m_SaveTarget.empty() ? m_SaveTarget : m_LoadedFrom;
+  size_t slash = known.find_last_of(L"\\/");
+  if (slash != std::wstring::npos)
+    folder = known.substr(0, slash);
+  if (folder.empty())
+    folder = track_files::TracksFolder();
+  // The window's name: Save's file (saved by hand, or loaded in place of the start; never an autosave), else a new one
+  if (kind == track_files::Kind_SaveAs)
+  {
+    size_t at = m_SaveTarget.find_last_of(L"\\/");
+    if (!m_SaveTarget.empty() && !track_files::IsAutosaveName(m_SaveTarget))
+    {
+      name = at == std::wstring::npos ? m_SaveTarget : m_SaveTarget.substr(at + 1);
+      // (another name, so Save's file isn't written over by just pressing Save in the window)
+      size_t dot = name.find_last_of(L'.');
+      if (!m_SaveWhy.empty())
+        name.insert(dot == std::wstring::npos ? name.size() : dot, L" 2");
+    }
+    else
+      name = L"camera tracks.camtracks";
+  }
+  if (!track_files::Ask(kind, folder, name, into, data))
+  {
+    m_SaveWhy.clear();
+    m_FileNote = "That can't be done just now (a file is being saved or loaded already, or no thread could be made "
+      "for it).";
+    m_FileNoteIsError = true;
+    return false;
+  }
+  if (kind == track_files::Kind_Save)
+  {
+    m_SavingHolds.swap(m_MadeHolds);
+    m_FileNote = "Saving into " + track_files::FileNameOf(into) + "...";
+    m_FileNoteIsError = false;
+  }
+  if (kind == track_files::Kind_Load)
+    m_LoadCharactersOnly = charactersOnly;
+  return true;
+}
+
+void TrackPlayer::TakeFileAnswer()
+{
+  // (tracks read wait while a track plays or something is held: a field, a dot on the drawn path)
+  bool takeLoad = !m_IsPlaying && !m_PathDragging && !m_TimelineDrag && !ImGui::IsAnyItemActive();
+  track_files::Answer answer;
+  if (track_files::TakeAnswer(answer, takeLoad))
+    HandleFileAnswer(answer);
+}
+
+void TrackPlayer::HandleFileAnswer(track_files::Answer& answer)
+{
+  // (the file's name alone: no one's folders in CT.log or the note; built as strings: a name or an error has no
+  // fixed length, and sprintf_s ends the game on a text too long for its buffer)
+  std::string name = track_files::FileNameOf(answer.Path);
+  bool save = answer.Kind != track_files::Kind_Load;
+  bool charactersOnly = !save && m_LoadCharactersOnly;   // (the next Load asks again)
+  if (!save)
+    m_LoadCharactersOnly = false;
+  std::string what = save ? "saved" : "loaded";
+  // (a failure is drawn orange under the buttons, as the autosave's: the review of 2026-11-30 found a failed Save in
+  // the same grey as a done one)
+  m_FileNoteIsError = !answer.Error.empty();
+  if (!answer.Error.empty() && answer.Path.empty())
+    m_FileNote = "Nothing was " + what + ": " + answer.Error + ".";
+  else if (!answer.Error.empty())
+  {
+    m_FileNote = save ? "The tracks couldn't be saved in " + name + ": " + answer.Error + "." :
+      name + " couldn't be loaded: " + answer.Error + ".";
+    util::log::Warning(save ? "Camera tracks: couldn't be saved in %s: %s" : "Camera tracks: %s couldn't be loaded: %s",
+      name.c_str(), answer.Error.c_str());
+  }
+  else if (answer.Path.empty())
+    m_FileNote = "The file window was closed: nothing " + what + "." + (m_SaveWhy.empty() ? "" : " " + m_SaveWhy);
+  else if (answer.Kind == track_files::Kind_SaveAs)
+  {
+    // The file picked: the tracks saved into it as they are now (not as they were when the window opened: they may
+    // have changed meanwhile, the game goes on behind it)
+    std::shared_ptr<track_files::File> data;
+    try
+    {
+      data = MakeFile();
+    }
+    catch (std::exception const&)
+    {
+      data.reset();
+    }
+    if (!data)
+    {
+      m_FileNote = name + " was picked, but there wasn't the memory to copy the tracks for it: nothing saved.";
+      m_FileNoteIsError = true;
+    }
+    else if (!track_files::Ask(track_files::Kind_Save, std::wstring(), std::wstring(), answer.Path, data))
+    {
+      m_FileNote = name + " was picked, but its saving couldn't be started (no thread for it): nothing saved.";
+      m_FileNoteIsError = true;
+    }
+    else
+    {
+      m_SavingHolds.swap(m_MadeHolds);
+      m_FileNote = "Saving into " + name + "...";
+    }
+  }
+  else if (save)
+  {
+    char counts[160];
+    sprintf_s(counts, "%d track%s (%d keyframe%s)", answer.Tracks, answer.Tracks == 1 ? "" : "s", answer.Keys,
+      answer.Keys == 1 ? "" : "s");
+    m_FileNote = std::string("Saved ") + counts;
+    if (answer.Characters > 0)
+      m_FileNote += " and " + std::to_string(answer.Characters) + (answer.Characters == 1 ? " posed character" :
+        " posed characters");
+    m_FileNote += " in " + name + ".";
+    if (answer.Said.CharactersLeft > 0)
+    {
+      m_FileNote += " " + std::to_string(answer.Said.CharactersLeft) + (answer.Said.CharactersLeft == 1 ?
+        " posed character left out: " : " posed characters left out: ") + answer.Said.CharactersLeftWhy + ".";
+      m_FileNoteIsError = true;
+    }
+    int fixed = answer.Said.ValuesFixed + answer.Said.TimesMoved;
+    if (fixed > 0)
+    {
+      sprintf_s(counts, " %d value%s out of range (typed past a slider's end?) %s saved within range.", fixed,
+        fixed == 1 ? "" : "s", fixed == 1 ? "was" : "were");
+      m_FileNote += counts;
+    }
+    if (answer.Said.ShotsDropped > 0)
+    {
+      sprintf_s(counts, " %d shot%s past %d left out.", answer.Said.ShotsDropped, answer.Said.ShotsDropped == 1 ? "" :
+        "s", track_files::MaxShots);
+      m_FileNote += counts;
+    }
+    if (answer.Said.NamesCut > 0)
+    {
+      sprintf_s(counts, " %d name%s cut to fit 63 bytes.", answer.Said.NamesCut, answer.Said.NamesCut == 1 ? "" : "s");
+      m_FileNote += counts;
+    }
+    util::log::Write("Camera tracks: saved in %s (%d tracks, %d keyframes)", name.c_str(), answer.Tracks, answer.Keys);
+    m_SaveTarget = answer.Path;
+    m_SaveHolds.swap(m_SavingHolds);
+  }
+  else if (charactersOnly)
+  {
+    // the file's posed characters alone, each over what its character has (Undo puts it back)
+    m_LoadedFrom = answer.Path;
+    std::vector<pose_keys::File> const& characters = answer.Loaded.Characters;
+    std::string said;
+    std::vector<int> on;
+    int put = pose_editor::PutTimelineCharacters(characters, true, said, &on);
+    SaveFileLoaded(answer.Path, characters, on);
+    if (characters.empty() && answer.Said.CharactersLeft == 0)
+      m_FileNote = name + " holds no posed characters: nothing loaded.";
+    else
+      m_FileNote = name + ": " + (said.size() > 2 ? said.substr(2) : std::string("nothing loaded")) + ".";
+    if (answer.Said.CharactersLeft > 0)
+      m_FileNote += " " + std::to_string(answer.Said.CharactersLeft) + (answer.Said.CharactersLeft == 1 ?
+        " posed character in it couldn't be read: " : " posed characters in it couldn't be read: ") +
+        answer.Said.CharactersLeftWhy + ".";
+    m_FileNoteIsError = put == 0;
+    util::log::Write("Camera tracks: %s: the posed characters loaded (%d of %d)", name.c_str(), put,
+      (int)characters.size());
+  }
+  else
+  {
+    std::string said;
+    bool added = AddFromFile(answer.Loaded, answer.Said, answer.Path, said);
+    if (added)
+      m_LoadedFrom = answer.Path;
+    m_FileNote = added ? "Loaded " + name + ": " + said + "." : name + " wasn't loaded: " + said + ".";
+    m_FileNoteIsError = !added;
+    util::log::Write("Camera tracks: %s %s: %s", added ? "loaded" : "not loaded", name.c_str(), said.c_str());
+  }
+}
+
+void TrackPlayer::DrawFileRow()
+{
+  TakeFileAnswer();
+  int busy = track_files::Busy();
+  bool canAsk = busy < 0;
+  bool canLoad = canAsk && !m_IsPlaying;
+  if (ImGui::Button(timeline::IsOpen() ? "Close the Timeline###TimelineOpen" : "Open the Timeline###TimelineOpen",
+      ImVec2(ImGui::GetFontSize() * 12.f, 0)))
+    timeline::SetOpen(!timeline::IsOpen());
+  ImGui::ItemTooltip("The Timeline window: the cameras with their keyframes and Properties, the camera cuts, the looks, "
+    "the lights and the posed characters' animations and voices, on one time ruler.");
+
+  float alpha = ImGui::GetStyle().Alpha * 0.4f;
+  auto button = [&](char const* label, bool can)
+  {
+    // (faint while it can't be pressed, as Pause is; its push and pop round the one button)
+    if (!can)
+      ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    bool pressed = ImGui::Button(label) && can;
+    if (!can)
+      ImGui::PopStyleVar();
+    return pressed;
+  };
+
+  // Save: into the file last saved by hand, named on the button; none yet: the file window, as Save as
+  std::string target = m_SaveTarget.empty() ? std::string() : track_files::FileNameOf(m_SaveTarget);
+  std::string shown = target;
+  if (shown.size() > 28)
+  {
+    size_t end = 25;
+    while (end > 0 && ((unsigned char)shown[end] & 0xC0) == 0x80)
+      --end;
+    shown = shown.substr(0, end) + "...";
+  }
+  // (a "##" in the name would end the label's shown part there: ImGui takes the rest as the id)
+  for (size_t at = shown.find("##"); at != std::string::npos; at = shown.find("##", at + 2))
+    shown.replace(at, 2, "# #");
+  if (!shown.empty() && shown.back() == '#')
+    shown += ' ';   // (else its last '#' and the id's "###" would make "##")
+  std::string label = target.empty() ? std::string("Save...###SaveTrackFile") : "Save: " + shown + "###SaveTrackFile";
+  if (button(label.c_str(), canAsk))
+    AskFile(target.empty() ? track_files::Kind_SaveAs : track_files::Kind_Save);
+  std::string tip = target.empty() ? std::string("Saves every track, the shot sequence, the Keyframe options, the "
+    "Timeline's rows and each posed character's keyframes and rows in a file you pick (Cinematic Tools\\Tracks to "
+    "start with).") : "Saves every track, the shot sequence, the Keyframe options, the Timeline's rows and each posed "
+    "character's keyframes and rows into " + target + " again.";
+  ImGui::ItemTooltip(tip.c_str());
+  ImGui::SameLine();
+  if (button("Save as...##TrackFile", canAsk))
+    AskFile(track_files::Kind_SaveAs);
+  ImGui::ItemTooltip("Saves every track, the shot sequence, the Keyframe options, the Timeline's rows and each posed "
+    "character's keyframes and rows in a file you pick; Save writes into that file from then on.");
+  ImGui::SameLine();
+  if (button("Load...##TrackFile", canLoad))
+    AskFile(track_files::Kind_Load);
+  char loadTip[1024];
+  sprintf_s(loadTip, "%sLoads a saved file's tracks with its shot sequence: in place of the empty first track when "
+    "nothing else was made yet (then with the file's Keyframe options, and Save writes into it), else added after "
+    "these. Its posed characters go on the posed ones they name, else on one with the same body (one with keyframes, "
+    "edited bones or rows of its own keeps them; the Timeline window's Load can put them over).\n\nEvery %u s after a "
+    "change the tracks are also kept by themselves in Cinematic Tools\\Tracks, a file for each run of the game "
+    "(autosave <run> <date> <time>.camtracks; those of the newest %d runs are kept, counting this one).",
+    m_IsPlaying ? "Stop the track to load tracks.\n\n" : "", AutosaveEveryMs / 1000, track_files::KeepAutosaves);
+  ImGui::ItemTooltip(loadTip);
+
+  ImGui::PushTextWrapPos(0.f);
+  if (busy == track_files::Kind_Load && track_files::Answered())
+    ImGui::TextDisabled("The file is read: its tracks are added once the track is stopped and nothing is being "
+      "changed (a field, or a dot dragged).");
+  else if (busy == track_files::Kind_Save)
+    ImGui::TextDisabled("Saving...");
+  else if (busy >= 0 && track_files::Working())
+    ImGui::TextDisabled(busy == track_files::Kind_Load ? "Reading the file..." : "Saving...");
+  else if (busy >= 0)
+    ImGui::TextDisabled("%s%sThe file window is open: pick a file there (if it isn't in front, it's behind the game: "
+      "Alt+Tab to it).", m_SaveWhy.c_str(), m_SaveWhy.empty() ? "" : " ");
+  else if (!m_FileNote.empty() && m_FileNoteIsError)
+    ImGui::TextColored(ImVec4(1.f, 0.6f, 0.2f, 1.f), "%s", m_FileNote.c_str());
+  else if (!m_FileNote.empty())
+    ImGui::TextDisabled("%s", m_FileNote.c_str());
+  if (!m_RecoveredNote.empty())
+    ImGui::TextDisabled("%s", m_RecoveredNote.c_str());
+  if (m_AutosaveFailing)
+    ImGui::TextColored(ImVec4(1.f, 0.6f, 0.2f, 1.f), "The autosave couldn't be written: %s.", m_AutosaveError.c_str());
+  ImGui::PopTextWrapPos();
+}
+
+void TrackPlayer::TimelineFileState(FileState& state)
+{
+  TakeFileAnswer();
+  state.Busy = track_files::Busy();
+  state.Answered = track_files::Answered();
+  state.Working = track_files::Working();
+  state.Playing = m_IsPlaying;
+  state.SaveName = m_SaveTarget.empty() ? std::string() : track_files::FileNameOf(m_SaveTarget);
+  state.Note = m_FileNote;
+  state.NoteIsError = m_FileNoteIsError;
+}
+
+// ---- The Timeline window's view and edits (TimelineWindow.cpp; 2026-11-30, Research_Sequencer_UX_2026-11-30.md
+// Phase 1a)
+
+void TrackPlayer::TimelineKeys(std::vector<TimelineKey>& keys, bool turns) const
+{
+  std::vector<CatmullRomNode> const& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  keys.resize(nodes.size());
+  for (size_t i = 0; i < nodes.size(); ++i)
+  {
+    CatmullRomNode const& n = nodes[i];
+    float turn[3] = { 0.f, 0.f, 0.f };
+    if (turns)
+      QuaternionToAngles(n.Rotation, turn);
+    keys[i] = { n.TimeStamp, n.FieldOfView, n.TimeOfDay, n.GameSpeed, n.Shake, n.MotionBlur, n.Interpolation, n.Orbit,
+      { n.Position.x, n.Position.y, n.Position.z }, { turn[0], turn[1], turn[2] } };
+  }
+}
+
+unsigned TrackPlayer::TimelineKeyAt(Camera const& camera, double time, bool after, int& index, bool& updated, bool add)
+{
+  index = -1;
+  updated = false;
+  std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  if (m_IsPlaying || m_TimelineDrag)
+    return 0;
+  if (!(time > 0.0))
+    time = 0.0;
+  // The keyframe there: the nearest within g_minSegmentDuration, set from the view
+  int at = -1;
+  for (size_t i = 0; i < nodes.size() && !after; ++i)
+  {
+    double gap = fabs((double)nodes[i].TimeStamp - time);
+    if (gap < g_minSegmentDuration && (at < 0 || gap < fabs((double)nodes[(size_t)at].TimeStamp - time)))
+      at = (int)i;
+  }
+  if (at >= 0 && add)
+  {
+    after = true;
+    at = -1;
+  }
+  if (at >= 0)
+  {
+    std::vector<CatmullRomNode> next = nodes;
+    next[(size_t)at] = NodeSetFromCamera(nodes[(size_t)at], camera);
+    FixRotationSigns(next);
+    index = at;
+    updated = true;
+    if (SameNodes(next, nodes))
+      return 0;
+    PushUndo();
+    unsigned serial = UndoTopSerial();
+    nodes = std::move(next);
+    SyncShadow();
+    util::log::Write("Timeline: keyframe %d of %s set from the camera (%.2f s)", at + 1,
+      m_Tracks[m_SelectedTrack].Name.c_str(), nodes[(size_t)at].TimeStamp);
+    return serial;
+  }
+  // Else a new one there (an empty track's at 0 s; after: the time between new keyframes after the last)
+  size_t keys = 0;
+  for (CameraTrack const& track : m_Tracks)
+    keys += track.Nodes.size();
+  if (keys >= (size_t)track_files::MaxKeys)
+    return 0;
+  CatmullRomNode node = NodeFromCamera(camera);
+  size_t place = nodes.size();
+  if (nodes.empty())
+    node.TimeStamp = 0.f;
+  else if (after || time > (double)nodes.back().TimeStamp)
+  {
+    double t = after ? (double)nodes.back().TimeStamp + (std::max)((double)m_DefaultDuration,
+      (double)g_minSegmentDuration) : time;
+    node.TimeStamp = (float)t;
+    // (no room as floats this late on)
+    if (!std::isfinite(node.TimeStamp) || !(node.TimeStamp - nodes.back().TimeStamp >= g_minSegmentDuration * 0.5f))
+      return 0;
+  }
+  else
+  {
+    place = (size_t)(std::upper_bound(nodes.begin(), nodes.end(), time, [](double t, CatmullRomNode const& n)
+      { return t < (double)n.TimeStamp; }) - nodes.begin());
+    node.TimeStamp = (float)time;
+    // (before the first keyframe, or no room between two as floats: none)
+    if (place == 0 || place >= nodes.size() || !(node.TimeStamp > nodes[place - 1].TimeStamp) ||
+      !(node.TimeStamp < nodes[place].TimeStamp))
+      return 0;
+  }
+  PushUndo();
+  unsigned serial = UndoTopSerial();
+  if (place > 0 && place < nodes.size())
+    ShortenHandlesForInsert(nodes, place - 1, node.TimeStamp);
+  nodes.insert(nodes.begin() + (std::ptrdiff_t)place, node);
+  FixRotationSigns(nodes);
+  // (the picked keyframe and its orbit notes may be other keyframes now)
+  m_PickedKeyframe = -1;
+  m_OrbitNotes.clear();
+  m_OrbitNotesTrack = -1;
+  SyncShadow();
+  index = (int)place;
+  util::log::Write("Timeline: keyframe %d of %s added at the camera's view (%.2f s), %d keyframes", (int)place + 1,
+    m_Tracks[m_SelectedTrack].Name.c_str(), node.TimeStamp, (int)nodes.size());
+  return serial;
+}
+
+bool TrackPlayer::NodeAtTime(double time, bool keys, CatmullRomNode& node, int& key, bool& round) const
+{
+  key = -1;
+  round = false;
+  std::vector<CatmullRomNode> const& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  if (nodes.empty())
+    return false;
+  if (!(time > 0.0))
+    time = 0.0;
+  XMFLOAT3 const* focus = m_LiveFocusOk ? &m_LiveFocus : nullptr;
+  for (size_t i = 0; i < nodes.size() && keys; ++i)
+  {
+    double gap = fabs((double)nodes[i].TimeStamp - time);
+    if (gap < g_minSegmentDuration && (key < 0 || gap < fabs((double)nodes[(size_t)key].TimeStamp - time)))
+      key = (int)i;
+  }
+  size_t segment = 0;
+  while (segment + 2 < nodes.size() && time >= nodes[segment + 1].TimeStamp)
+    ++segment;
+  bool end = key >= 0 || nodes.size() < 2 || time >= nodes.back().TimeStamp || time <= nodes.front().TimeStamp ||
+    !(nodes[segment + 1].TimeStamp > nodes[segment].TimeStamp);
+  bool hold = !end && nodes[segment].Interpolation == Interpolation_Hold;
+  if (end || hold)
+  {
+    node = key >= 0 ? nodes[(size_t)key] : hold ? nodes[segment] : time >= nodes.back().TimeStamp ? nodes.back() :
+      nodes.front();
+    if (Placeable(node, focus))
+    {
+      NormalizeOrbit(node, focus, m_LiveBaseYaw);
+      PlaceRoundFocus(node);
+    }
+    if (hold)
+    {
+      CatmullRomNode at = InterpolateSegment(nodes, (unsigned int)segment, time, focus, m_LiveBaseYaw);
+      node.TimeOfDay = at.TimeOfDay;
+      node.GameSpeed = at.GameSpeed;
+      node.Shake = at.Shake;
+    }
+    return true;
+  }
+  node = InterpolateSegment(nodes, (unsigned int)segment, time, focus, m_LiveBaseYaw);
+  if (node.Orbit && node.OrbitFocusSet)
+    PlaceRoundFocus(node);
+  node.Interpolation = nodes[segment].Interpolation;
+  node.TimeOfDayBackward = nodes[segment].TimeOfDayBackward;
+  round = IsOrbitKeyframe(nodes[segment]) || IsOrbitKeyframe(nodes[segment + 1]);
+  return true;
+}
+
+void TrackPlayer::TimelineValuesAt(double time, TimelineValues& values) const
+{
+  values = TimelineValues();
+  CatmullRomNode node;
+  bool round = false;
+  values.Any = NodeAtTime(time, !m_IsPlaying, node, values.Key, round);
+  if (!values.Any)
+    return;
+  values.V[Channel_X] = node.Position.x;
+  values.V[Channel_Y] = node.Position.y;
+  values.V[Channel_Z] = node.Position.z;
+  QuaternionToAngles(node.Rotation, &values.V[Channel_Pitch]);
+  values.V[Channel_Fov] = node.FieldOfView;
+  values.V[Channel_Time] = node.TimeOfDay;
+  values.V[Channel_Speed] = node.GameSpeed;
+  values.V[Channel_Shake] = node.Shake;
+  values.V[Channel_Blur] = (std::max)(0.f, node.MotionBlur);   // (a Smooth curve can dip under its keyframes)
+}
+
+unsigned TrackPlayer::TimelineSetValue(int channel, double time, float value, float const turn[3], unsigned step,
+  int& index, bool& added, int& result)
+{
+  index = -1;
+  added = false;
+  result = Value_Busy;
+  std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  if (m_IsPlaying || m_TimelineDrag || channel < 0 || channel >= Channel_Count || !std::isfinite(value))
+    return 0;
+  if (!(time > 0.0))
+    time = 0.0;
+  CatmullRomNode at;
+  bool round = false;
+  result = Value_NoKey;
+  if (!NodeAtTime(time, true, at, index, round))
+    return 0;
+  result = Value_Round;
+  if (index < 0 && round)
+    return 0;
+  auto within = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
+  // (a keyframe there keeps the point it goes round unless its place or view is what's set)
+  XMFLOAT3 const* focus = m_LiveFocusOk ? &m_LiveFocus : nullptr;
+  bool orbit = channel <= Channel_Roll && Placeable(at, focus);
+  CatmullRomNode node = index >= 0 && !orbit ? nodes[(size_t)index] : at;
+  result = Value_None;
+  if ((channel == Channel_Time && !(node.TimeOfDay >= 0.f)) || (channel == Channel_Speed && !(node.GameSpeed > 0.f)) ||
+    (channel == Channel_Shake && !(node.Shake >= 0.f)))
+    return 0;
+  if (channel <= Channel_Z)
+  {
+    (&node.Position.x)[channel] = within(value, -track_files::MaxPlace, track_files::MaxPlace);
+    if (orbit)
+    {
+      // Round its point at the new place, its own view turning with it; within what a dot's drag allows
+      // (CameraManager's OrbitMinDistance, OrbitMaxDistance, OrbitMaxPitch), or no further out than it was
+      CatmullRomNode moved = node;
+      MakePolar(moved, node.OrbitFocus);
+      result = Value_Far;
+      if ((moved.OrbitDistance < 0.3f && moved.OrbitDistance < node.OrbitDistance) ||
+        (moved.OrbitDistance > 5000.f && moved.OrbitDistance > node.OrbitDistance) ||
+        (fabsf(moved.OrbitPitch) > 1.4835f && fabsf(moved.OrbitPitch) > fabsf(node.OrbitPitch)))
+        return 0;
+      node = moved;
+      PlaceRoundFocus(node);
+    }
+  }
+  else if (channel <= Channel_Roll)
+  {
+    float angles[3] = { turn[0], turn[1], turn[2] };
+    angles[channel - Channel_Pitch] = channel == Channel_Pitch ? within(value, -90.f, 90.f) : fmodf(value, 360.f);
+    node.Rotation = AnglesToQuaternion(angles);
+    if (orbit)
+    {
+      XMVECTOR look = LookAtFocus(OrbitDirection(node.OrbitYaw, node.OrbitPitch));
+      XMStoreFloat4(&node.OrbitView, XMQuaternionNormalize(XMQuaternionMultiply(XMLoadFloat4(&node.Rotation),
+        XMQuaternionInverse(look))));
+    }
+  }
+  else if (channel == Channel_Fov)
+    node.FieldOfView = within(value, 5.f, 150.f);
+  else if (channel == Channel_Time)
+    node.TimeOfDay = WrapTimeOfDay(value);
+  else if (channel == Channel_Speed)
+    node.GameSpeed = within(value, GameSpeedMin, GameSpeedMax);
+  else if (channel == Channel_Shake)
+    node.Shake = within(value, 0.f, 1.f);
+  else
+    node.MotionBlur = within(value, 0.f, 10.f);
+
+  std::vector<CatmullRomNode> next = nodes;
+  if (index >= 0)
+  {
+    next[(size_t)index] = node;
+    FixRotationSigns(next);
+    result = Value_Same;
+    if (SameNodes(next, nodes))
+      return 0;
+  }
+  else
+  {
+    size_t keys = 0;
+    for (CameraTrack const& track : m_Tracks)
+      keys += track.Nodes.size();
+    size_t place = (size_t)(std::upper_bound(nodes.begin(), nodes.end(), time, [](double t, CatmullRomNode const& n)
+      { return t < (double)n.TimeStamp; }) - nodes.begin());
+    node.TimeStamp = (float)time;
+    result = Value_NoRoom;
+    // (no room as floats this late on)
+    if (keys >= (size_t)track_files::MaxKeys || !std::isfinite(node.TimeStamp) || place == 0 ||
+      !(node.TimeStamp > next[place - 1].TimeStamp) || (place < next.size() && !(node.TimeStamp < next[place].TimeStamp)))
+      return 0;
+    // (a Smooth curve can run past its ends: a clock past them would go round the whole day to get there)
+    if (place < nodes.size() && channel != Channel_Time && node.TimeOfDay >= 0.f)
+    {
+      CatmullRomNode const& from = nodes[place - 1];
+      CatmullRomNode const& to = nodes[place];
+      if (fabsf(ClockStep(from.TimeOfDay, node.TimeOfDay, from.TimeOfDayBackward)) >
+        fabsf(ClockStep(from.TimeOfDay, to.TimeOfDay, from.TimeOfDayBackward)))
+        node.TimeOfDay = node.TimeStamp - from.TimeStamp < to.TimeStamp - node.TimeStamp ? from.TimeOfDay : to.TimeOfDay;
+    }
+    node.MotionBlur = within(node.MotionBlur, 0.f, 10.f);
+    node.FieldOfView = within(node.FieldOfView, 5.f, 150.f);
+    node.Handles = node.HandlesFree = false;
+    node.HandleIn = node.HandleOut = XMFLOAT3(0.f, 0.f, 0.f);
+    if (place < next.size())
+      ShortenHandlesForInsert(next, place - 1, node.TimeStamp);
+    if (IsOrbitKeyframe(node))
+    {
+      // From an orbit keyframe to its copy (a Hold, or past the last): no turns or arch on the way; in a Hold the copy
+      // keeps those to the next
+      CatmullRomNode& before = next[place - 1];
+      before.OrbitWay = before.OrbitTurns = 0;
+      before.OrbitLift = before.OrbitBulge = 0.f;
+      if (place == next.size())
+      {
+        node.OrbitWay = node.OrbitTurns = 0;
+        node.OrbitLift = node.OrbitBulge = 0.f;
+      }
+    }
+    else
+    {
+      node.Orbit = node.OrbitFocusSet = false;
+      node.OrbitDistance = 0.f;
+    }
+    next.insert(next.begin() + (std::ptrdiff_t)place, node);
+    FixRotationSigns(next);
+    index = (int)place;
+    added = true;
+  }
+  if (step == 0 || UndoTopSerial() != step || m_Undo.back().Track != m_SelectedTrack)
+  {
+    // (the Redo steps it clears and the oldest Undo step the cap drops: put back if it's taken back)
+    m_ValueRedo = std::move(m_Redo);
+    m_ValueFront.clear();
+    if (m_Undo.size() >= MaxUndoSteps)
+      m_ValueFront.push_back(m_Undo.front());
+    m_ValuePicked = GetPickedKeyframe();
+    PushUndo();
+    m_ValueStep = UndoTopSerial();
+  }
+  nodes = std::move(next);
+  if (added)
+  {
+    // (the picked keyframe and its orbit notes may be other keyframes now)
+    m_PickedKeyframe = -1;
+    m_OrbitNotes.clear();
+    m_OrbitNotesTrack = -1;
+    util::log::Write("Timeline: keyframe %d of %s added for a value (%.2f s), %d keyframes", index + 1,
+      m_Tracks[m_SelectedTrack].Name.c_str(), nodes[(size_t)index].TimeStamp, (int)nodes.size());
+  }
+  SyncShadow();
+  result = Value_Set;
+  return UndoTopSerial();
+}
+
+bool TrackPlayer::TimelineValueEnd(unsigned step, bool cancel)
+{
+  std::vector<UndoStep> redo = std::move(m_ValueRedo), front = std::move(m_ValueFront);
+  m_ValueRedo.clear();
+  m_ValueFront.clear();
+  bool own = m_ValueStep == step;
+  m_ValueStep = 0;
+  if (step == 0 || UndoTopSerial() != step)
+    return false;
+  UndoStep& top = m_Undo.back();
+  std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  if (top.Track != m_SelectedTrack || (!cancel && !SameNodes(top.Nodes, nodes)))
+    return true;
+  nodes = std::move(top.Nodes);
+  m_Undo.pop_back();
+  if (own)
+  {
+    m_Undo.insert(m_Undo.begin(), front.begin(), front.end());
+    m_Redo = std::move(redo);
+    if (m_PickedKeyframe < 0)
+      m_PickedKeyframe = m_ValuePicked;
+  }
+  SyncShadow();
+  return false;
+}
+
+void TrackPlayer::TimelineShowValue(int index, int channel, Camera& camera)
+{
+  std::vector<CatmullRomNode> const& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  if (m_IsPlaying || index < 0 || index >= (int)nodes.size())
+    return;
+  CatmullRomNode node = nodes[(size_t)index];
+  if (channel == Channel_Time)
+    g_mainHandle->GetVisualsManager()->SetTimeOfDay(node.TimeOfDay);
+  else if (channel <= Channel_Fov && m_PreviewOnPath)
+  {
+    m_PreviewHeld = true;
+    m_PreviewHeldTime = node.TimeStamp;
+  }
+  else if (channel <= Channel_Fov)
+  {
+    XMFLOAT3 const* focus = m_LiveFocusOk ? &m_LiveFocus : nullptr;
+    if (Placeable(node, focus))
+    {
+      NormalizeOrbit(node, focus, m_LiveBaseYaw);
+      PlaceRoundFocus(node);
+    }
+    camera.Position = node.Position;
+    camera.Rotation = node.Rotation;
+    camera.FieldOfView = node.FieldOfView;
+  }
+}
+
+bool TrackPlayer::UndoIfTop(unsigned serial)
+{
+  if (serial == 0 || UndoTopSerial() != serial)
+    return false;
+  return Undo();
+}
+
+bool TrackPlayer::RedoIfTop(unsigned serial)
+{
+  if (serial == 0 || RedoTopSerial() != serial)
+    return false;
+  return Redo();
+}
+
+void TrackPlayer::UndoSerials(std::vector<unsigned>& undo, std::vector<unsigned>& redo) const
+{
+  undo.clear();
+  redo.clear();
+  // (while a Timeline drag's step holds the oldest Undo step and the Redo steps aside, they're listed as there: they
+  // come back if the drag changes nothing)
+  if (m_TimelineDragHadFront)
+    undo.push_back(m_TimelineDragFront.Serial);
+  // (a value box's drag: the same)
+  bool value = m_ValueStep != 0 && UndoTopSerial() == m_ValueStep;
+  for (size_t i = 0; i < m_ValueFront.size() && value; ++i)
+    undo.push_back(m_ValueFront[i].Serial);
+  for (UndoStep const& step : m_Undo)
+    undo.push_back(step.Serial);
+  for (UndoStep const& step : m_TimelineDragRedo)
+    redo.push_back(step.Serial);
+  for (size_t i = 0; i < m_ValueRedo.size() && value; ++i)
+    redo.push_back(m_ValueRedo[i].Serial);
+  for (UndoStep const& step : m_Redo)
+    redo.push_back(step.Serial);
+}
+
+bool TrackPlayer::TimelineDragBegin(std::vector<int> const& indices, bool later)
+{
+  TimelineDragCancel();
+  std::vector<CatmullRomNode> const& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  int count = (int)nodes.size();
+  if (m_IsPlaying || count < 2)
+    return false;
+  // The keyframes moved: those given (not the first: the track starts at 0 s), and with later all after the last
+  std::vector<bool> moved((size_t)count, false);
+  int last = -1;
+  for (int i : indices)
+    if (i >= 1 && i < count)
+    {
+      moved[(size_t)i] = true;
+      last = (std::max)(last, i);
+    }
+  if (last < 0)
+    return false;
+  if (later)
+    for (int i = last + 1; i < count; ++i)
+      moved[(size_t)i] = true;
+  // How far they can go: each run of moved keyframes stays g_minSegmentDuration from the keyframes around it (the
+  // order kept); the last keyframe at most a million seconds
+  double low = -1e30, high = 1e30;
+  for (int i = 1; i < count; ++i)
+  {
+    if (!moved[(size_t)i])
+      continue;
+    if (!moved[(size_t)i - 1])
+      low = (std::max)(low, ((double)nodes[(size_t)i - 1].TimeStamp + g_minSegmentDuration) - nodes[(size_t)i].TimeStamp);
+    if (i + 1 < count && !moved[(size_t)i + 1])
+      high = (std::min)(high, ((double)nodes[(size_t)i + 1].TimeStamp - g_minSegmentDuration) - nodes[(size_t)i].TimeStamp);
+    if (i + 1 == count)
+      high = (std::min)(high, 1000000.0 - nodes[(size_t)i].TimeStamp);
+  }
+  if (low > 0.0)
+    low = 0.0;   // (keyframes already nearer than that: no move makes them more so, none forces them apart)
+  if (high < 0.0)
+    high = 0.0;
+  m_TimelineDrag = true;
+  m_TimelineDragStepped = false;
+  m_TimelineDragTrack = m_SelectedTrack;
+  m_TimelineDragSerial = 0;
+  m_TimelineDragRedo.clear();
+  m_TimelineDragHadFront = false;
+  m_TimelineDragBefore = nodes;
+  m_TimelineDragMoved.clear();
+  m_TimelineDragMask.assign((size_t)count, 0);
+  m_TimelineDragEdges.clear();
+  for (int i = 0; i < count; ++i)
+    if (moved[(size_t)i])
+    {
+      m_TimelineDragMoved.push_back(i);
+      m_TimelineDragMask[(size_t)i] = 1;
+    }
+  for (int i = 1; i < count; ++i)
+    if (moved[(size_t)i] != moved[(size_t)i - 1])
+      m_TimelineDragEdges.push_back(i);   // (a moved keyframe beside one not moved: the pair i - 1, i)
+  m_TimelineDragLow = low;
+  m_TimelineDragHigh = high;
+  return true;
+}
+
+double TrackPlayer::TimelineDragTo(double move)
+{
+  if (!m_TimelineDrag)
+    return 0.0;
+  std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  std::vector<CatmullRomNode> const& before = m_TimelineDragBefore;
+  // Something else changed the track meanwhile: the drag ends where it is (its step, if made, stays)
+  bool stepGone = m_TimelineDragStepped && UndoTopSerial() != m_TimelineDragSerial;
+  if (m_IsPlaying || m_SelectedTrack != m_TimelineDragTrack || nodes.size() != before.size() || stepGone ||
+      (!m_TimelineDragStepped && !SameNodes(nodes, before)))
+  {
+    TimelineDragEnd();
+    return 0.0;
+  }
+  if (!(move == move))
+    move = 0.0;
+  move = move < m_TimelineDragLow ? m_TimelineDragLow : (move > m_TimelineDragHigh ? m_TimelineDragHigh : move);
+
+  // The moved keyframes' times (the others are as they were: nothing else changed the track, see above), checked as
+  // floats: each after the one before it, and two that were g_minSegmentDuration or more apart still so (the reviews,
+  // 2026-11-30). Past about 16,000 s a float's step is coarse:
+  // - a moved keyframe beside one not moved can round nearer it: the move is made smaller, to the largest found by
+  //   halves that keeps them (the nearer the move to 0, the farther they stay: halving finds it);
+  // - keyframes moved together keep their gap to within a float step (their times shift alike), so that step's room is
+  //   allowed; when one would round onto the one before (a gap less than a step there), the move is nudged by float
+  //   steps toward 0 to where they stay apart (halving there would jump about: rounding isn't steady in the move).
+  std::vector<char> const& mask = m_TimelineDragMask;
+  auto timeAt = [&](size_t i, double m)
+  {
+    return mask[i] ? (float)((double)before[i].TimeStamp + m) : before[i].TimeStamp;
+  };
+  auto place = [&](double m)
+  {
+    for (int i : m_TimelineDragMoved)
+      nodes[(size_t)i].TimeStamp = timeAt((size_t)i, m);
+  };
+  auto stepAt = [](float time)
+  {
+    float a = fabsf(time);
+    return (double)nextafterf(a, FLT_MAX) - a;
+  };
+  // A moved keyframe beside one not moved (the edges): rising, and g_minSegmentDuration apart when they were
+  auto edgesFit = [&](double m)
+  {
+    for (int e : m_TimelineDragEdges)
+    {
+      size_t i = (size_t)e;
+      double gap = (double)timeAt(i, m) - timeAt(i - 1, m);
+      double was = (double)before[i].TimeStamp - before[i - 1].TimeStamp;
+      if (!(gap > 0.0) || (was >= g_minSegmentDuration && gap < g_minSegmentDuration - 1e-6))
+        return false;
+    }
+    return true;
+  };
+  // Keyframes moved together (as placed): rising, and as far apart as they were or g_minSegmentDuration, to within
+  // the float step there
+  auto togetherFit = [&]()
+  {
+    for (int k : m_TimelineDragMoved)
+    {
+      size_t i = (size_t)k;
+      if (i == 0 || !mask[i - 1])
+        continue;
+      double gap = (double)nodes[i].TimeStamp - nodes[i - 1].TimeStamp;
+      double was = (double)before[i].TimeStamp - before[i - 1].TimeStamp;
+      if (!(gap > 0.0) || gap < (std::min)(was, (double)g_minSegmentDuration) - 2.0 * stepAt(nodes[i].TimeStamp))
+        return false;
+    }
+    return true;
+  };
+  if (move != 0.0 && !edgesFit(move))
+  {
+    double good = 0.0, bad = move;
+    for (int k = 0; k < 48; ++k)
+    {
+      double middle = (good + bad) * 0.5;
+      if (edgesFit(middle))
+        good = middle;
+      else
+        bad = middle;
+    }
+    move = good;
+  }
+  place(move);
+  if (move != 0.0 && !togetherFit())
+  {
+    // (nudged toward 0 by quarters of the largest moved time's float step there, up to 16 steps: a whole step would
+    // round them alike again; else no move)
+    float largest = 0.f;
+    for (int i : m_TimelineDragMoved)
+      largest = (std::max)(largest, fabsf(nodes[(size_t)i].TimeStamp));
+    double unit = stepAt(largest), toward = move > 0.0 ? -1.0 : 1.0;
+    double found = 0.0;
+    for (int k = 1; k <= 64; ++k)
+    {
+      double m = move + toward * unit * 0.25 * k;
+      if ((m > 0.0) != (move > 0.0))
+        break;
+      place(m);
+      if (edgesFit(m) && togetherFit())
+      {
+        found = m;
+        break;
+      }
+    }
+    move = found;
+    place(move);
+  }
+
+  // Its undo step, made by its first change: the Redo steps that clears, and the oldest Undo step the cap drops, are
+  // kept to be put back if the drag changes nothing in the end (TimelineDragEnd, TimelineDragCancel)
+  if (move != 0.0 && !m_TimelineDragStepped)
+  {
+    m_TimelineDragSerial = m_NextSerial++;
+    m_TimelineDragRedo = std::move(m_Redo);
+    m_Redo.clear();
+    m_Undo.push_back({ m_TimelineDragTrack, before, m_TimelineDragSerial });   // as they were
+    m_TimelineDragHadFront = false;
+    if (m_Undo.size() > MaxUndoSteps)
+    {
+      m_TimelineDragFront = std::move(m_Undo.front());
+      m_TimelineDragHadFront = true;
+      m_Undo.erase(m_Undo.begin());
+    }
+    m_TimelineDragStepped = true;
+  }
+  // (the menu's copy, as SyncShadow keeps it: only the moved times changed)
+  if (m_ShadowTrack == m_SelectedTrack && m_Shadow.size() == nodes.size())
+  {
+    for (int i : m_TimelineDragMoved)
+      m_Shadow[(size_t)i].TimeStamp = nodes[(size_t)i].TimeStamp;
+    m_Changing = false;
+  }
+  else
+    SyncShadow();
+  return move;
+}
+
+void TrackPlayer::TimelineDragUnstep()
+{
+  // (its step was the newest and is taken back: the Undo and Redo steps as they were before it)
+  m_Undo.pop_back();
+  if (m_TimelineDragHadFront)
+    m_Undo.insert(m_Undo.begin(), std::move(m_TimelineDragFront));
+  m_Redo = std::move(m_TimelineDragRedo);
+  m_TimelineDragRedo.clear();
+  m_TimelineDragHadFront = false;
+}
+
+unsigned TrackPlayer::TimelineDragEnd()
+{
+  if (!m_TimelineDrag)
+    return 0;
+  m_TimelineDrag = false;
+  unsigned serial = m_TimelineDragStepped ? m_TimelineDragSerial : 0u;
+  // Ended where it began: its step goes (nothing changed)
+  if (serial != 0 && m_TimelineDragTrack == m_SelectedTrack &&
+      SameNodes(m_Tracks[m_SelectedTrack].Nodes, m_TimelineDragBefore) && UndoTopSerial() == serial)
+  {
+    TimelineDragUnstep();
+    serial = 0;
+  }
+  m_TimelineDragStepped = false;
+  m_TimelineDragBefore.clear();
+  m_TimelineDragMoved.clear();
+  m_TimelineDragMask.clear();
+  m_TimelineDragEdges.clear();
+  m_TimelineDragRedo.clear();
+  m_TimelineDragHadFront = false;
+  // (said only while the move stands: something else may have undone it or changed the track meanwhile)
+  if (serial != 0 && m_TimelineDragTrack == m_SelectedTrack && UndoTopSerial() == serial)
+    util::log::Write("Track: keyframes moved on the timeline (%s)", m_Tracks[m_SelectedTrack].Name.c_str());
+  return serial;
+}
+
+void TrackPlayer::TimelineDragCancel()
+{
+  if (!m_TimelineDrag)
+    return;
+  std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  if (m_TimelineDragStepped && m_SelectedTrack == m_TimelineDragTrack && nodes.size() == m_TimelineDragBefore.size() &&
+      UndoTopSerial() == m_TimelineDragSerial)
+  {
+    nodes = m_TimelineDragBefore;
+    TimelineDragUnstep();
+    SyncShadow();
+  }
+  m_TimelineDrag = false;
+  m_TimelineDragStepped = false;
+  m_TimelineDragBefore.clear();
+  m_TimelineDragMoved.clear();
+  m_TimelineDragMask.clear();
+  m_TimelineDragEdges.clear();
+  m_TimelineDragRedo.clear();
+  m_TimelineDragHadFront = false;
+}
+
+unsigned TrackPlayer::TimelineSetMove(std::vector<int> const& indices, int interpolation)
+{
+  std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  if (m_IsPlaying || m_TimelineDrag || interpolation < 0 || interpolation >= Interpolation_Count)
+    return 0;
+  bool any = false;
+  for (int i : indices)
+    if (i >= 0 && i < (int)nodes.size() && nodes[(size_t)i].Interpolation != interpolation)
+      any = true;
+  if (!any)
+    return 0;
+  PushUndo();
+  unsigned serial = UndoTopSerial();
+  for (int i : indices)
+    if (i >= 0 && i < (int)nodes.size())
+      nodes[(size_t)i].Interpolation = interpolation;
+  SyncShadow();
+  return serial;
+}
+
+unsigned TrackPlayer::TimelineDelete(std::vector<int> const& indices)
+{
+  std::vector<CatmullRomNode>& nodes = m_Tracks[m_SelectedTrack].Nodes;
+  if (m_IsPlaying || m_TimelineDrag)
+    return 0;
+  std::vector<int> gone;
+  for (int i : indices)
+    if (i >= 1 && i < (int)nodes.size())
+      gone.push_back(i);
+  std::sort(gone.begin(), gone.end());
+  gone.erase(std::unique(gone.begin(), gone.end()), gone.end());
+  if (gone.empty())
+    return 0;
+  PushUndo();
+  unsigned serial = UndoTopSerial();
+  // (in one pass: the kept ones moved up in their order; erasing each would move every one after it each time)
+  std::vector<char> drop(nodes.size(), 0);
+  for (int i : gone)
+    drop[(size_t)i] = 1;
+  size_t keep = 0;
+  for (size_t i = 0; i < nodes.size(); ++i)
+    if (!drop[i])
+    {
+      if (keep != i)
+        nodes[keep] = std::move(nodes[i]);
+      ++keep;
+    }
+  nodes.resize(keep);
+  FixRotationSigns(nodes);
+  // (the picked keyframe and its orbit notes may be other keyframes now)
+  m_PickedKeyframe = -1;
+  m_OrbitNotes.clear();
+  m_OrbitNotesTrack = -1;
+  SyncShadow();
+  util::log::Write("Track: %d keyframe%s deleted on the timeline, remaining %d", (int)gone.size(),
+    gone.size() == 1 ? "" : "s", (int)nodes.size());
+  return serial;
+}
+
+// ---- Several cameras and the Camera cuts row
+
+void TrackPlayer::TimelineCameras(std::vector<TimelineCamera>& cameras) const
+{
+  cameras.resize(m_Tracks.size());
+  for (size_t t = 0; t < m_Tracks.size(); ++t)
+  {
+    cameras[t].Name = m_Tracks[t].Name;
+    cameras[t].Times.clear();
+    for (CatmullRomNode const& node : m_Tracks[t].Nodes)
+      cameras[t].Times.push_back(node.TimeStamp);
+  }
+}
+
+bool TrackPlayer::TimelineSelectTrack(int index)
+{
+  if (m_IsPlaying || index < 0 || index >= (int)m_Tracks.size())
+    return false;
+  if (index == m_SelectedTrack)
+    return true;
+  m_SelectedTrack = index;
+  m_CurrentTime = 0;
+  m_CurrentNode = 0;
+  SyncShadow();
+  return true;
+}
+
+bool TrackPlayer::TimelineAddCamera(Camera const& camera, std::string& name)
+{
+  name.clear();
+  int keys = 0;
+  for (CameraTrack const& track : m_Tracks)
+    keys += (int)track.Nodes.size();
+  if (m_IsPlaying || (int)m_Tracks.size() >= track_files::MaxTracks || keys >= track_files::MaxKeys)
+    return false;
+  std::set<std::string> taken;
+  for (CameraTrack const& track : m_Tracks)
+    taken.insert(track.Name);
+  for (int n = 1; name.empty(); ++n)
+    if (!taken.count("Camera " + std::to_string(n)))
+      name = "Camera " + std::to_string(n);
+  m_Tracks.emplace_back(name);
+  m_Tracks.back().Nodes.push_back(NodeFromCamera(camera));
+  m_SelectedTrack = (int)m_Tracks.size() - 1;
+  m_CurrentTime = 0;
+  m_CurrentNode = 0;
+  UpdateNameList();
+  SyncShadow();
+  util::log::Write("Timeline: added %s (a camera track, its keyframe at the camera's view)", name.c_str());
+  return true;
+}
+
+unsigned TrackPlayer::TimelineSetCuts(CutsState const& state)
+{
+  // (not under a Timeline drag of keyframes: its step must stay the newest)
+  if (m_IsPlaying || m_TimelineDrag)
+    return 0;
+  CutsState checked = state;
+  track_files::Notes notes;
+  track_files::SanitizeCuts(checked.Row, checked.On, checked.Cuts, checked.End, (int)m_Tracks.size(), notes);
+  if (notes.CutsFixed != 0 || !SameCuts(state.Row, state.On, state.Cuts, state.End, checked) ||
+    SameCuts(state.Row, state.On, state.Cuts, state.End, m_CutsNow))
+    return 0;
+  unsigned serial = m_NextSerial++;
+  m_Undo.push_back({ -1, {}, serial, true, m_CutsNow });
+  if (m_Undo.size() > MaxUndoSteps)
+    m_Undo.erase(m_Undo.begin());
+  m_Redo.clear();
+  m_CutsNow = state;
+  return serial;
+}
+
+unsigned TrackPlayer::TimelineSetLooks(LooksState const& state)
+{
+  if (m_IsPlaying || m_TimelineDrag)
+    return 0;
+  LooksState checked = state;
+  int fixes = looks::SanitizeLooks(checked.Row, checked.On, checked.Sections);
+  bool same = state.Row == m_LooksNow.Row && state.On == m_LooksNow.On &&
+    looks::SameSections(state.Sections, m_LooksNow.Sections);
+  if (fixes != 0 || same)
+    return 0;
+  unsigned serial = m_NextSerial++;
+  m_Undo.push_back(LooksStep(serial, m_LooksNow));
+  if (m_Undo.size() > MaxUndoSteps)
+    m_Undo.erase(m_Undo.begin());
+  m_Redo.clear();
+  m_LooksNow = state;
+  m_LooksPreviewed = false;
+  return serial;
+}
+
+void TrackPlayer::TimelineLooksPreview(LooksState const* state)
+{
+  m_LooksPreviewed = state != nullptr;
+  if (state)
+  {
+    m_LooksPreview = *state;
+    looks::SanitizeLooks(m_LooksPreview.Row, m_LooksPreview.On, m_LooksPreview.Sections);   // (a value typed past its range)
+    m_LooksPreviewTick = GetTickCount64();
+  }
+}
+
+void TrackPlayer::LookMixAt(double time, looks::Mix& mix)
+{
+  if (m_LooksPreviewed && GetTickCount64() - m_LooksPreviewTick > LooksPreviewMs)
+    m_LooksPreviewed = false;
+  LooksState const& state = m_LooksPreviewed ? m_LooksPreview : m_LooksNow;
+  if (!state.Row || !state.On || !(time >= 0.0))
+  {
+    mix.Clear();
+    return;
+  }
+  looks::MixAt(state.Sections, time, mix);
+}
+
+unsigned TrackPlayer::TimelineSetLights(LightsState const& state)
+{
+  if (m_IsPlaying || m_TimelineDrag)
+    return 0;
+  std::vector<tl_lights::Light> checked = state.Lights;
+  if (tl_lights::SanitizeLights(checked) != 0 || tl_lights::SameLights(state.Lights, m_LightsNow.Lights))
+    return 0;
+  std::set<int> uids;
+  for (tl_lights::Light const& l : state.Lights)
+    if (l.Uid <= 0 || l.Uid >= m_LightsNextUid || !uids.insert(l.Uid).second)
+      return 0;
+  unsigned serial = m_NextSerial++;
+  m_Undo.push_back(LightsStep(serial, m_LightsNow));
+  if (m_Undo.size() > MaxUndoSteps)
+    m_Undo.erase(m_Undo.begin());
+  m_Redo.clear();
+  m_LightsNow = state;
+  m_LightsPreviewed = false;
+  return serial;
+}
+
+void TrackPlayer::TimelineLightsPreview(LightsState const* state)
+{
+  m_LightsPreviewed = state != nullptr;
+  if (state)
+  {
+    m_LightsPreview = *state;
+    tl_lights::SanitizeLights(m_LightsPreview.Lights);   // (a value typed past its range)
+    m_LightsPreviewTick = GetTickCount64();
+  }
+}
+
+void TrackPlayer::DriveLights(double time)
+{
+  if (m_LightsPreviewed && GetTickCount64() - m_LightsPreviewTick > LooksPreviewMs)
+    m_LightsPreviewed = false;
+  LightsState const& state = m_LightsPreviewed ? m_LightsPreview : m_LightsNow;
+  // The height fog to its pass, its volumetric part to its own: the Timeline's with a time and its row on (none while
+  // off at this time), else VISUALS's (none while off)
+  int fog = tl_lights::FogIndex(state.Lights);
+  heightfog::Params fogNow;
+  volfog::Settings volNow;
+  bool volOn = false;
+  bool timelineFog = fog >= 0 && time >= 0.0 && state.Lights[(size_t)fog].On;
+  visfog::NoteTimelineDrives(timelineFog);
+  tl_lights::State s;
+  bool fogOn = timelineFog ? (s = tl_lights::StateAt(state.Lights[(size_t)fog], time, nullptr)).On : visfog::Get(s);
+  if (fogOn)
+  {
+    fogNow.Density = s.FogDensity;
+    fogNow.Falloff = s.FogFalloff;
+    fogNow.Height = s.FogHeight;
+    fogNow.MaxOpacity = s.FogOpacity;
+    fogNow.Start = s.FogStart;
+    fogNow.Cutoff = s.FogCutoff;
+    fogNow.Density2 = s.Fog2Density;
+    fogNow.Falloff2 = s.Fog2Falloff;
+    fogNow.Height2 = s.Fog2Height;
+    fogNow.SunExponent = s.SunExponent;
+    fogNow.SunStart = s.SunStart;
+    std::memcpy(fogNow.Color, s.FogColor, sizeof(fogNow.Color));
+    std::memcpy(fogNow.SunColor, s.SunColor, sizeof(fogNow.SunColor));
+    volOn = fogOn && s.Volumetric;
+    volNow.Distribution = s.VolDistribution;
+    std::memcpy(volNow.Albedo, s.VolAlbedo, sizeof(volNow.Albedo));
+    std::memcpy(volNow.Emissive, s.VolEmissive, sizeof(volNow.Emissive));
+    volNow.ExtinctionScale = s.VolExtinction;
+    volNow.ViewDistance = s.VolViewDistance;
+    volNow.AmbientScattering = s.VolAmbient;
+    volNow.SunScattering = s.VolSun;
+    volNow.LampScattering = s.VolLamp;
+  }
+  volfog::Set(volOn ? &fogNow : nullptr, volOn ? &volNow : nullptr);
+  // (with it, the height fog from its View distance on)
+  if (volOn)
+    fogNow.Start = (std::max)(fogNow.Start, volNow.ViewDistance);
+  heightfog::Set(fogOn ? &fogNow : nullptr);
+  LightManager* manager = g_mainHandle->GetLightManager();
+  unsigned long long now = GetTickCount64();
+  int sends = 0;
+  // (a light gone from here, or of another kind under its id: its fixed light removed, within the budget)
+  for (size_t i = 0; i < m_LightsSent.size() && sends < MaxLightSends;)
+  {
+    bool kept = false;
+    for (tl_lights::Light const& l : state.Lights)
+      kept |= l.Uid == m_LightsSent[i].Uid && l.Type == m_LightsSent[i].Type;
+    if (kept)
+    {
+      ++i;
+      continue;
+    }
+    manager->RemoveFixedLight(m_LightsSent[i].Id);
+    m_LightsSent.erase(m_LightsSent.begin() + (std::ptrdiff_t)i);
+    ++sends;
+  }
+  // (each light's last refusal, forgotten after LightRetryMs or once the light is gone)
+  for (size_t i = 0; i < m_LightsTried.size();)
+  {
+    bool listed = false;
+    for (tl_lights::Light const& l : state.Lights)
+      listed |= l.Uid == m_LightsTried[i].first;
+    if (listed && now - m_LightsTried[i].second < LightRetryMs)
+      ++i;
+    else
+      m_LightsTried.erase(m_LightsTried.begin() + (std::ptrdiff_t)i);
+  }
+  auto tried = [&](int uid, bool mark)
+  {
+    for (auto& t : m_LightsTried)
+      if (t.first == uid)
+      {
+        if (mark)
+          t.second = now;
+        return true;
+      }
+    if (mark)
+      m_LightsTried.push_back({ uid, now });
+    return false;
+  };
+  size_t count = state.Lights.size();
+  size_t j = 0;
+  for (; j < count && sends < MaxLightSends; ++j)
+  {
+    tl_lights::Light const& l = state.Lights[(m_LightsTurn + j) % count];
+    if (l.Type == tl_lights::Fog)
+      continue;
+    tl_lights::State want = tl_lights::StateAt(l, time >= 0.0 ? time : 0.0, &LightManager::ColorOfTemperature);
+    if (!(time >= 0.0) || !l.On)
+      want.On = false;
+    LightSent* sent = nullptr;
+    for (LightSent& s : m_LightsSent)
+      if (s.Uid == l.Uid)
+        sent = &s;
+    if (!sent)
+    {
+      // (made once it's lit; none made: tried again after LightRetryMs)
+      if (!want.On || tried(l.Uid, false))
+        continue;
+      float rows[16];
+      tl_lights::Rows(want, rows);
+      int id = manager->AddFixedLight(l.Type == tl_lights::Spot ? LightManager::Spot : LightManager::Sphere, rows,
+        want.Kelvin > 0 ? nullptr : want.Color, want.Kelvin, want.Lumens, want.Radius);
+      ++sends;
+      if (id == 0)
+      {
+        tried(l.Uid, true);
+        continue;
+      }
+      LightSent made;
+      made.Uid = l.Uid;
+      made.Type = l.Type;
+      made.Id = id;
+      m_LightsSent.push_back(made);
+      sent = &m_LightsSent.back();
+    }
+    else
+    {
+      // (unchanged, off as it was, or sent too lately: nothing now; sent again each LightRetryMs anyway, so one the
+      // manager no longer has is made again)
+      bool due = now - sent->SentAt >= LightRetryMs;
+      if ((!due && (tl_lights::SameState(sent->Sent, want) || (!want.On && !sent->Sent.On))) ||
+        now - sent->SentAt < LightSendMs)
+        continue;
+      ++sends;
+    }
+    LightManager::FixedLightSettings s;
+    tl_lights::Rows(want, s.Rows);
+    std::memcpy(s.Color, want.Color, sizeof(s.Color));
+    s.TemperatureK = want.Kelvin;
+    s.Intensity = want.Lumens;
+    s.AttenuationRadius = want.Radius;
+    s.Size = want.Size;
+    s.OuterAngle = want.Cone;
+    s.InnerAngle = want.Cone * (1.f - want.Soft);
+    s.ShadowDimmer = want.Shadow;
+    s.CastShadows = want.Shadows;
+    s.EmissiveShape = want.Shape;
+    s.On = want.On;
+    if (!manager->SetFixedLight(sent->Id, s))
+    {
+      // (not the manager's any more, e.g. the game couldn't update it: made again after LightRetryMs)
+      tried(sent->Uid, true);
+      m_LightsSent.erase(m_LightsSent.begin() + (sent - m_LightsSent.data()));
+      continue;
+    }
+    sent->Sent = want;
+    sent->SentAt = now;
+  }
+  // (the next frame goes on from the light after the last one looked at)
+  m_LightsTurn = count > 0 ? (m_LightsTurn + j) % count : 0;
+}
+
+bool TrackPlayer::PlayCuts(double from, std::string& why)
+{
+  why.clear();
+  std::vector<track_files::Cut> const& cuts = m_CutsNow.Cuts;
+  if (m_IsPlaying)
+  {
+    why = "a track plays";
+    return false;
+  }
+  if (!m_CutsNow.Row || !m_CutsNow.On || cuts.empty())
+  {
+    why = "there are no camera cuts on (the Timeline's Camera cuts row)";
+    return false;
+  }
+  for (track_files::Cut const& cut : cuts)
+    if (cut.Track < 0 || cut.Track >= (int)m_Tracks.size() || m_Tracks[cut.Track].Nodes.empty())
+    {
+      why = cut.Track >= 0 && cut.Track < (int)m_Tracks.size() ? m_Tracks[cut.Track].Name + " has no keyframe" :
+        std::string("a cut names no camera");
+      return false;
+    }
+  double end = m_CutsNow.End;
+  double time = std::isfinite(from) && from > 0.0 ? from : 0.0;
+  if (time >= end)
+    time = 0.0;
+  int k = CutAt(time);
+  m_SelectedTrack = cuts[(size_t)(k < 0 ? 0 : k)].Track;
+  m_IsPlaying = true;
+  m_IsPaused = false;
+  m_SequencePlaying = false;
+  m_CutsPlaying = true;
+  m_CutsTime = time;
+  m_CurrentTime = 0;
+  m_CurrentNode = 0;
+  m_Cut = false;
+  // (a replay along goes to the same time, as Seek sends it)
+  m_Sought = true;
+  m_SoughtTime = time;
+  m_SoughtCuts = true;
+  m_SoughtSequence = false;
+  util::log::Write("Playing the Timeline's camera cuts (%d cuts, %.2f s) from %.2f s: %s", (int)cuts.size(), end, time,
+    m_Tracks[m_SelectedTrack].Name.c_str());
+  return true;
+}
+
+float TrackPlayer::GetTimelineLength()
+{
+  float length = GetTrackLength();
+  if (m_CutsNow.Row && m_CutsNow.On && !m_CutsNow.Cuts.empty() && m_CutsNow.End > length)
+    length = m_CutsNow.End;
+  return length;
+}
+
+int TrackPlayer::CutAt(double time) const
+{
+  std::vector<track_files::Cut> const& cuts = m_CutsNow.Cuts;
+  auto after = std::upper_bound(cuts.begin(), cuts.end(), time,
+    [](double t, track_files::Cut const& cut) { return t < (double)cut.Start; });
+  return (int)(after - cuts.begin()) - 1;
+}
+
+double TrackPlayer::CutsGameTimeAt(double time, float sliderSpeed)
+{
+  std::vector<track_files::Cut> const& cuts = m_CutsNow.Cuts;
+  if (!(time > 0.0))
+    return 0.0;
+  if (cuts.empty())
+    return time * sliderSpeed;
+  // (each cut's stretch as its camera plays it, summed: 240 steps a second, at most 4000 plus one a cut)
+  double perSecond = (std::min)(240.0, 4000.0 / time);
+  auto gameTime = [&](int track, double from, double to)
+  {
+    std::vector<CatmullRomNode> const& nodes = m_Tracks[track].Nodes;
+    if (nodes.size() == 1 && m_LockGameSpeed && nodes[0].GameSpeed > 0.f)
+      return (to - from) * nodes[0].GameSpeed;
+    double steps = std::ceil((to - from) * perSecond);
+    return GameTimeBetween(track, from, to, sliderSpeed, steps < 1.0 ? 1 : (steps > 4000.0 ? 4000 : (int)steps));
+  };
+  double sum = 0.0;
+  for (size_t k = 0; k < cuts.size(); ++k)
+  {
+    int track = cuts[k].Track;
+    if (track < 0 || track >= (int)m_Tracks.size())
+      continue;
+    // (before the first cut, its camera; the last runs on)
+    double from = k == 0 ? 0.0 : (double)cuts[k].Start;
+    double to = k + 1 < cuts.size() ? (double)cuts[k + 1].Start : time;
+    if (to > time)
+      to = time;
+    if (to <= from)
+      break;
+    sum += gameTime(track, from, to);
+  }
+  return sum;
 }

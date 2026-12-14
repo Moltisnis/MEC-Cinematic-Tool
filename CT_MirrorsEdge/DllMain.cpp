@@ -1,6 +1,7 @@
 #include "Main.h"
 #include "Camera/ReplayAudio.h"
 #include "Util/Util.h"
+#include "Util/PlaythroughLog.h"
 #include <cstdio>
 
 // Its destructor runs after every other static object of the tools is gone
@@ -66,6 +67,7 @@ DWORD WINAPI DllMain(_In_ HINSTANCE hInstance, _In_ DWORD fdwReason, _In_ LPVOID
     // thread (one may have held a lock), and the tools' static objects are
     // destroyed after this returns
     replay_audio::OnProcessExit();
+    playlog::OnProcessExit();
     util::log::ExitNote("Exit: the game process is ending (Windows has stopped its other threads): the tools' objects go");
     g_exitNoted = true;
   }

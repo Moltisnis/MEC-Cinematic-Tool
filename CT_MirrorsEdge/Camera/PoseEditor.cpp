@@ -5,8 +5,21 @@
 #include "CameraCollision.h"
 #include "PausedHair.h"
 #include "PoseClips.h"
+#include "PoseGameClips.h"
+#include "GameAnims.h"
+#include "GameAnimsTexts.h"
 #include "PoseKeys.h"
+#include "PoseRowTimes.h"
+#include "PoseSpawn.h"
+#include "PoseLone.h"         // (a kind whose bundle is loaded by itself: its line, its test; 2026-11-29)
+#include "PoseSpawnCatalog.h"
+#include "PoseZones.h"
+#include "PoseView.h"         // (GAME > Pose > See through its eyes: PoseViewEyes.inl; 2026-12-01)
+#include "ReplayAssetLog.h"
+#include "StoryReads.h"
 #include "PoseRest.h"
+#include "WeaponGrip.h"
+#include "../Util/PlaceHold.h"
 #include "Voice.h"
 #include "VoiceAlive.h"
 #include "VoiceFeel.h"
@@ -31,6 +44,8 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <map>
+#include <set>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -162,6 +177,14 @@ namespace
   };
   static_assert(offsetof(PoseOverride, Weight) == 0x18 && offsetof(PoseOverride, Count) == 0x1C &&
     offsetof(PoseOverride, Handle) == 0x20, "the game's layout");
+  // [FLICKER] (2026-11-23) The weight a held pose is handed at: the largest float below 1. The game's frame blend
+  // (0x142FD6180) turns a full-weight override (its handle not -1 and its weight >= 1.0, 0x142FD646F - 0x142FD64A1) from
+  // its full blend of every bone into its reduced one: only its skeleton's ServerSkeletonToSkeletonMap bones (the pose
+  // manager's + 0x150 list, 0x142FD680C; 15 on people and KrugerSec, 4 on the low-detail ones, 27 on Faith) glide between
+  // its 30 Hz animation steps, the others hold each step and jump at the next (a posed limb shaking while it moves).
+  // Below 1 the blend stays the distance's (the full one with Smooth animations). The override blend (0x142FCF620) mixes
+  // in 6e-8 of the game's own animation at this weight (nothing to see); the scale (the 4th float) isn't weighted.
+  const float HeldWeight = 0.99999994f;
 
   // ---- Small maths: quaternions x y z w, a bone as translation x y z, its
   // 4th float, then a quaternion (the game's 0x20 layout) ----
@@ -607,7 +630,7 @@ namespace
   };
   std::mutex g_ViewMutex;
   View g_View{};
-  std::atomic<bool> g_LookCameraWanted{ false };   // a held pose looks at the camera (Update; OnViewWritten reads it)
+  std::atomic<bool> g_LookCameraWanted{ false };   // the view is read with the menu closed too (Update; OnViewWritten reads it)
   __int64 g_ppGameRenderer = 0;
 
   bool ReadMainView(float* transform, float* projection)
@@ -874,7 +897,16 @@ namespace
     bool TravelYawOk = false;
     float Local[MaxBones][FloatsPerBone];    // its locals now (see above for each kind of bone)
     bool LocalOk = false;
+    // A game clip's (the Game animations tab: pose_game_clips; Clip->FromGame): which of its moves play (Bone
+    // lengths: pose_game_clips::Lengths) and whether the face plays the clip's (Face from the clip)
+    int Lengths = 0;
+    bool FaceFromClip = false;
+    int GripKept = -1;                       // the weapon whose hand stays as taken in it (KeepGripInClip), -1 none
   };
+
+  // The Timeline's Animation row of a held pose (2026-12-01, Sequencer 2c.1): its sections of clips, their slots, its
+  // Undo (PoseAnimRow.inl; its work in PoseAnimTrack.inl, at the end)
+#include "PoseAnimRow.inl"
 
   // A voice on a held pose (the Pose window's Voice tab; the user, 2026-11-12: "put a voice file (mp3/wav etc.) and
   // sync it to faiths mouth or ksec mouth"): a sound file's mouth shapes (voice::Sound, worked out from the sound when
@@ -892,6 +924,9 @@ namespace
     double Time = 0.0;                       // seconds into the sound
     int Clock = VoiceOwnTime;
     double Start = 0.0;                      // the keyframes' / the camera track's clock: that clock's time at the voice's start
+    // a Timeline voice section's trim: its player has the sound from From on, and plays and moves the face only
+    // within [From, To) (To -1: to the end)
+    double From = 0.0, To = -1.0;
     bool Heard = true;                       // the sound is played (off: only the mouth moves)
     float Volume = 1.f;                      // 0 - 2
     // How much of the shapes (voice_face::Amounts), 0 - 2. The jaw is what the sound gives best; the lips' shapes are
@@ -985,6 +1020,9 @@ namespace
     voice_face::Offsets Layer;               // this frame's offsets (Count 0: none)
   };
 
+  // the Timeline's Voices row (PoseVoiceRow.inl; its work in PoseVoiceTrack.inl, at the end)
+#include "PoseVoiceRow.inl"
+
   // The kinematics' rig (PoseKinematics.inl, PoseMotion.inl; 2026-11-16): each held pose's limbs, spine, neck, eyes
   // and helper bones by their names (FindKinRig, at Take)
   enum { Limb_LeftArm = 0, Limb_RightArm, Limb_LeftLeg, Limb_RightLeg, LimbCount };
@@ -1021,6 +1059,7 @@ namespace
     unsigned char Steps[MaxBones] = {};      // loose timing: joints above the spine's first bone (0: not delayed)
     bool UpperBody[MaxBones] = {};
     int Sprung[MaxKinSprung] = {}, SprungCount = 0;   // follow-through's bones, parents first
+    signed char Arm[MaxBones] = {};          // the arm a bone is in, collarbone down (Limb_LeftArm, Limb_RightArm; -1 none)
   };
   struct KinPin
   {
@@ -1087,6 +1126,14 @@ namespace
     float Worst;
     ULONGLONG CheckSince;
     char CheckLine[200];
+    // [FLICKER] While the pose moves (the check above is off), each 10 s: the frames, and those in which the game's local
+    // pose changed for a held bone in its reduced list / for another held bone; its locals the frame before
+    int MoveFrames, MoveListed, MoveOther;
+    bool MovePrevOk;
+    float MovePrev[MaxBones][FloatsPerBone];
+    // [FLICKER] The game's reduced frame-blend list of its pose manager (read once: -1 not read yet, -2 not readable)
+    int ReducedCount;
+    bool InReduced[MaxBones];
     // A character's weapons (guns, batons: actors of their own), each going
     // with the bone it was on when taken (see KeepWeapons)
     int GripBone;
@@ -1163,6 +1210,10 @@ namespace
     unsigned KeysAppliedRevision;             // their Revision then
     bool KeysAppliedOk;                      // false: make the pose from them next frame
     unsigned KeysSavedRevision;               // the keys' Revision at the last autosave
+    unsigned AnimSavedRevision;               // its Animation row's Revision and On then
+    bool AnimSavedOn;
+    unsigned VoicesSavedRevision;             // its Voices row's Revision and On then
+    bool VoicesSavedOn;
     ULONGLONG KeysSavedAt;                    // when
     bool KeysAutosaveStarted;                 // whether this pose has written its autosave file yet
     std::wstring KeysFile;                    // its keyframes' file: the one they were last saved in by hand (the
@@ -1174,15 +1225,52 @@ namespace
     double KeyTrackTimeBefore;                // the camera track's time last frame (is it moving?)
     bool KeyTrackMoving;                     // the track moved this frame (PlayingKeys' Clock_Track)
     ClipPlay Clip;                           // an animation clip on it (none: Clip.Clip null)
+    AnimRow Anim;                            // its Animation row on the Timeline (2c.1; PoseAnimRow.inl)
     VoicePlay Voice;                         // a voice on it (none: Voice.Sound null)
+    VoiceRow Voices;                         // its Voices row on the Timeline (PoseVoiceRow.inl)
     // The kinematics (PoseKinematics.inl, PoseMotion.inl; 2026-11-16, ResetKinematics at Take)
     KinRig Kin;                              // its limbs, spine, neck, eyes and helper bones
     KinPin Pins[LimbCount];                  // a hand or foot pinned (the Bone tab's Pin)
-    float MotionWeight;                      // the keyframes' playing layers (loose timing, follow-through, the feet): 0 - 1
+    float MotionWeight;                      // the keyframes' playing layers (loose timing, follow-through, breathing): 0 - 1
     double KeysDt;                           // how far the keyframes' time moved this frame (KeepKeys; a loop's wrap taken out)
+    bool KeysTailOn;                         // a play's end settling: the layers' time goes on KeysTail past the end, up to
+                                             // KeysTailSeconds (KeepKeys); or the layers stopped mid-play (StopLayers)
+    bool KeysTailFrozen;                     // (stopped where it is, fading: a play, a new time, the keys changed or gone,
+                                             // Loop, keys off, a drag, an edit)
+    float ArmStillWeight[2];                 // each arm's hand staying put (ArmStill), eased: no loose timing, held there
+    float LooseShare;                        // loose timing's share of its delays (with MotionWeight, built by the keys' time)
+    float VoiceBreathWeight;                 // a voice's living face breathing: the keyframes' breathing eased out
+    float ArmLooseShare[2];                  // each arm's loose timing share: LooseShare less its hand staying put
+    float LoopLifeWeight;                    // looped or not, eased as Loop changes (breathing, drift, loose timing)
+    bool MotionRising;                       // the layers coming in or on (not fading)
+    float CarryNow[MaxBones];                // each bone's soft stops' carry laid in now (LooseLocal),
+    int CarrySeg[MaxBones];                  // and the key it's past (a new move: all of it)
+    unsigned CarryRevision;                  // the keys' Revision those keys were found in
+    double LifeWrapped;                      // a loop's wraps as its rhythm eases in (the non-loop rhythm's time goes on)
+    bool KeysWrapped;                        // the keyframes' time came to where it is by a loop's wrap (not set or
+                                             // moved back since)
+    pose_keys::Anim TailKeys;                // the keyframes as a play ended or the layers stopped: what they ease from
+    double KeysTail, KeysTailAt;             // (KeysTailAt: the layers' time it started at)
+    unsigned KeysTailRevision;
+    double LayersLength;                     // the keyframes' Length the layers last read (KeepKeys)
+    float FootWeight;                        // Foot lock's own weight: as MotionWeight, but the layers stopping doesn't
+                                             // take it
+    pose_keys::Anim FootKeys;                // the keyframes Foot lock last read (FootKeysOk, FootRevision) and when
+    double FootTime;                         // (FootTime): the feet ease from them as the keys go off or an edit moves
+    unsigned FootRevision;                   // where a foot stands
+    bool FootKeysOk;
+    double KeysTimeBefore;                   // the keyframes' time as this frame's KeepKeys found it (FootLock: a time
+                                             // set between frames)
+    float FootFromPlace[2][3];               // each foot's stand as shown when an edit moved it (FootFromIn: the
+    float FootFromTurn[2][4];                // lock's share of it then), and how far the ease from it has come
+    float FootFromIn[2], FootBlend[2];       // (FootBlend; 1: none);
+    float FootGap[2][3], FootGapTurn[2][4];  // what the edit moved the foot by where the lock didn't hold it
+    float FootRaw[2][FloatsPerBone];         // each foot before its lock, the last frame Foot lock worked on it
+    bool FootRawOk[2];
     float SpringTurn[MaxBones][4];           // follow-through: each sprung bone's turn in the character's frame,
     float SpringSpin[MaxBones][3];           // and its turning speed (radians a second of the keyframes' time)
     bool SpringOk[MaxBones];
+    float SpringWant[MaxBones][4];           // (where each was carried last frame: stopped layers keep its lag)
     int LookMode;                            // Look at: Look_Off, Look_Camera, Look_Point
     float LookPoint[3];                      // Look_Point's place (world)
     bool LookPointOk;
@@ -1222,6 +1310,9 @@ namespace
   const float SelfRadius = 0.5f;             // m: round where a character stands, its own body (see SelfHit)
   bool g_RingsOnBone = true;                 // the rings about the bone's own axes (else the world's)
   bool g_HairWhilePaused = true;             // Faith's hair simulated while time is frozen (PausedHair.cpp)
+  int g_OwnBodies = 2;                       // [Pose] OwnBodies, OwnBodyKeep, HandOver (pose_lone's; not in the menu)
+  bool g_OwnBodyKeep = true;
+  bool g_HandOver = true;
   bool g_WeaponsFollow = true;               // a posed character's guns and batons go with its posed bones (KeepWeapons)
   bool g_IdleOn = false;                     // the game's own animation's small movements over the pose (UpdateIdle)
   float g_IdleAmount = 1.f;                  // how much of them
@@ -1282,9 +1373,17 @@ namespace
   Snapshot g_SliderPress;
   int g_SliderPressHeld = 0;
   bool g_WindowFocus = false;                 // open the Pose window and bring it to the front next frame
+  bool g_SpawnListAsked = false;              // scrolled to its tabs, once
   ImVec2 g_WindowMin, g_WindowMax;            // its rectangle last frame (for the overlay to keep out of)
   bool g_WindowRectOk = false;
-  int g_PoseTab = 0;                          // Bone, Clip, Voice, Files, Options
+  enum { Tab_Bone, Tab_Clip, Tab_Voice, Tab_Files, Tab_Options, Tab_Game, Tab_Spawn, Tab_Count };
+  int g_PoseTab = Tab_Bone;
+  // The keyframes' part, under the tabs: the timeline's height in text lines ([Pose] KeyframesRoom; the line above it
+  // dragged), the height of the lines over it (as last drawn), and the pose that has had keyframes (its Id)
+  const float KeyRoomUsual = 8.f, KeyRoomLeast = 5.f, KeyRoomMost = 60.f, MiddleLeast = 12.f;
+  float g_KeyRoom = KeyRoomUsual;
+  float g_KeyLinesHeight = 0.f;
+  int g_KeyRoomHeld = 0;
   char g_KeySaveName[64] = "";
   bool g_LengthWasActive = false;             // the Length field pushes one key undo when it starts
   int g_BoneListBone = -2, g_BoneListGroup = -2;  // the selection last scrolled to in the bone list
@@ -1405,6 +1504,11 @@ namespace
   float g_LooseTiming = 0.5f;                // while the keyframes play: the head and arms follow the chest a moment later
   float g_FollowThrough = 0.5f;              // while the keyframes play: the head, arms and hands lag and settle
   bool g_FootLock = true;                    // while the keyframes play: a foot still at the keys either side stays put
+  float g_SoftStops = 0.5f;                  // while the keyframes play: a part carries a little past a stop and settles
+  bool g_SidesApart = true;                  // loose timing: the right arm a little after the left
+  float g_Breathing = 0.5f;                  // while the keyframes play: the chest and shoulders breathe
+  float g_Drift = 0.5f;                      // while the keyframes play: the upper body drifts a little, most in holds
+  const double KeysTailSeconds = 0.8;        // s of the keys' time: a play's end settles this long
   bool g_ShowTrail = true;                   // the picked bone's path over the keyframes, on the picture
   bool g_ShowGhosts = false;                 // the pose at the keyframes before and after the playhead, on the picture
   void FindKinRig(Held& h);
@@ -1429,12 +1533,19 @@ namespace
   int RemoveSelectedKeys(Held& h);
   bool UndoStep(Held& h, bool redo);
   void RemoveAllKeys(Held& h);
+  void StopLayers(Held& h, double at);
+  void RemoveBoneKeys(Held& h, int bone);
+  bool LayersAsked();
+  void StopLayersFor(Held& h, int const* bones, int count, double at = -1.0, bool firstKeys = false);
+  void StopLayersAt(Held& h, double at);
+  void StopLayersForKeys(Held& h, std::vector<pose_keys::Channel> const& keys);
   void SetPlayhead(Held& h, double t);
   void AutoKeyChanges();
   void KeepKeys(Held& h);
   void ApplyKeysNow(Held& h);
   bool SaveKeys(Held const& h, char const* name, bool quiet = false);
-  int KeysFileOf(Held const& h, pose_keys::File& file);
+  int KeysFileOf(Held const& h, pose_keys::File& file, bool quiet = false);
+  std::string RowSavedWords(pose_keys::File const& file, int sections, int voiceSections);
   bool LoadKeys(Held& h, char const* name);
   void ListKeyFiles();
   bool CleanName(char const* in, char* out, size_t size);
@@ -1444,7 +1555,6 @@ namespace
   bool g_Available = false;
   char g_Unavailable[200] = "";
   std::unique_ptr<attach::Scan> g_Scan;
-  std::vector<attach::Target> g_Found;
   bool g_ClassesFound = false, g_ClassesLogged = false;
   bool g_DronesLogged = false;
   ULONGLONG g_ReplayAsideLoggedAt = 0;
@@ -1522,10 +1632,12 @@ namespace
 
   // The held bone's local pose as the editor has it (the 4th float always 1:
   // the game's blend takes it as the bone's scale and never puts it back)
-  // The pose a bone's edits are on: an animation clip's while one is on
-  // (ClipPlay), else the pose taken
+  // The pose a bone's edits are on: its Timeline's Animation row's while that drives (2c.1; PoseAnimTrack.inl), else
+  // an animation clip's while one is on (ClipPlay), else the pose taken
   float const* BaseOf(Held const& h, int bone)
   {
+    if (h.Anim.Drives && h.Anim.LocalOk)
+      return h.Anim.Local[bone];
     return h.Clip.On && h.Clip.LocalOk ? h.Clip.Local[bone] : h.Base[bone];
   }
 
@@ -1980,7 +2092,9 @@ namespace
   // Where a weapon is wanted: its frame (its bone's posed place, or the
   // world's) times its offset with its edit (the move in that frame, the turn
   // about its own place)
-  void WeaponFrame(Held const& h, HeldWeapon const& w, float (*world)[FloatsPerBone], float* frame)
+  // (Owner, here and below: a Held, or a LooseWeapon)
+  template <class Owner>
+  void WeaponFrame(Owner const& h, HeldWeapon const& w, float (*world)[FloatsPerBone], float* frame)
   {
     if (w.Bone >= 0 && w.Bone < h.Bones)
       memcpy(frame, world[w.Bone], FloatsPerBone * sizeof(float));
@@ -1992,7 +2106,8 @@ namespace
     }
   }
 
-  void WeaponWanted(Held const& h, HeldWeapon const& w, float (*world)[FloatsPerBone], float const* offset, float* out)
+  template <class Owner>
+  void WeaponWanted(Owner const& h, HeldWeapon const& w, float (*world)[FloatsPerBone], float const* offset, float* out)
   {
     float frame[FloatsPerBone], edited[FloatsPerBone];
     WeaponFrame(h, w, world, frame);
@@ -2005,7 +2120,8 @@ namespace
   }
 
   // Its body's pose override handed for the next frame: bone 1 at wanted
-  void HandWeaponPose(Held const& h, HeldWeapon& w, float const* wanted)
+  template <class Owner>
+  void HandWeaponPose(Owner const& h, HeldWeapon& w, float const* wanted)
   {
     LiveSlot slot{};
     bool ok = false;
@@ -2064,7 +2180,8 @@ namespace
   // tools had it (else it isn't where the game has the weapon now, and the
   // game's next update and move put it in the hand once time runs). The
   // tools' own lists are always let go.
-  void LetGoWeapon(Held const& h, HeldWeapon& w, bool characterThere)
+  template <class Owner>
+  void LetGoWeapon(Owner const& h, HeldWeapon& w, bool characterThere)
   {
     float local[FloatsPerBone], world[FloatsPerBone];
     bool there = characterThere && (w.Drawing || w.Holding || w.Rows0Ok) && WeaponPlace(w, h.Entity, local, world);
@@ -2090,7 +2207,8 @@ namespace
     w.Drawing = w.Placing = w.Holding = w.WrittenOk = w.GapOk = w.Rows0Ok = w.Rebased = w.TimeRan = w.FirstLocal1Ok = false;
   }
 
-  void LetGoWeapons(Held& h, bool characterThere)
+  template <class Owner>
+  void LetGoWeapons(Owner& h, bool characterThere)
   {
     for (int i = 0; i < h.WeaponCount; ++i)
       LetGoWeapon(h, h.Weapons[i], characterThere);
@@ -2114,7 +2232,8 @@ namespace
   // drawn: the world pose of the character as the game drew it this frame
   // (KeepHeld's chain: the pose handed last frame), which the weapon goes with
   // (h.World is the one handed now, drawn next frame)
-  void KeepWeapons(Held& h, ULONGLONG now, float (*drawn)[FloatsPerBone], bool timeFrozen)
+  template <class Owner>
+  void KeepWeapons(Owner& h, ULONGLONG now, float (*drawn)[FloatsPerBone], bool timeFrozen)
   {
     bool check = now - h.WeaponsCheckedAt >= 1000;
     if (check)
@@ -2316,7 +2435,9 @@ namespace
   // and as the game itself last wrote it (Game: the record just before the
   // pose's first blend, then each channel the game wrote since a pass). A
   // channel (scale, rotation or translation: 4 floats) that is, at a pass's
-  // start, bit for bit as Seen is one the game didn't write since:
+  // start, bit for bit as Seen is one the game didn't write since ([FLICKER]
+  // since 2026-11-23 also one the game's frame blend made of the slot's last
+  // passes: ToolsMix, below):
   //  - while our override is in, the idle movement leaves it out (it holds
   //    the tools' own pose, not the game's animation; CaptureIdle);
   //  - while it's out (let go, stepped aside for a replay, its slot taken by
@@ -2344,8 +2465,10 @@ namespace
     unsigned int List[MaxBones];             // the held bones (skeleton bones)
     // The game thread's say, per slot
     std::atomic<bool> PutBack[2];            // our override isn't in it: its channels put back at its passes
-    std::atomic<int> Passes[2];              // its passes that did (zeroed as PutBack goes on)
-    std::atomic<int> Channels, Changed;      // channels put back; those of them more than PutBackNoticed off
+    std::atomic<int> Passes[2];              // its passes that did (zeroed as PutBack goes on; not the settling ones)
+    std::atomic<int> Channels, Changed;      // channels put back at a slot's first such pass; those of them more than PutBackNoticed off
+    std::atomic<int> ChannelsAgain;          // [FLICKER] channels put back at a slot's second such pass (Let go waits for 2;
+                                             // one slot's later ones, while the other's still to come, not counted)
     // Learnt by the hook at our blends (a slot's passes come one at a time)
     std::atomic<__int64> Records[2], Manager[2];  // the slot's records and their manager
     std::atomic<unsigned int> RecordCount[2];
@@ -2354,6 +2477,16 @@ namespace
     std::atomic<bool> SeenOk[2];             // Seen holds (the hook's own gate)
     float Game[2][MaxBones][12];             // per skeleton bone: its record (scale, rotation, translation) as the game last wrote it
     float Seen[2][MaxBones][12];             // as the slot's last pass left it
+    // [FLICKER] as the pass before it left it, and the one before that: between two passes the game's full frame blend
+    // writes a mix of its two steps into every bone's record, and those are mostly the slot's last two passes, not always
+    // (a tick without our pass, a pass whose Seen didn't hold: see ToolsMix). After a pass whose Seen didn't hold (the
+    // slot's first one included) both are copies of Seen.
+    float SeenBefore[2][MaxBones][12];
+    float SeenBefore2[2][MaxBones][12];
+    bool Ours[2][3];                         // [FLICKER] whether the pass of SeenBefore2 [0], SeenBefore [1], Seen [2] had our override
+    bool PassOurs[2];                        // [FLICKER] whether this pass of the slot has it (SeeBlend to AfterBlend)
+    std::atomic<int> Settle[2];              // [FLICKER] passes of the slot still settling after one whose Seen didn't hold (ToolsMix)
+    std::atomic<int> OurPasses;              // [FLICKER] the body slot's passes with our override (the 10 s line's count)
     // The idle capture's copy, made before its seqlock opens (the body's passes only)
     float Scratch[MaxBones][12];
     unsigned char ScratchKept[MaxBones];
@@ -2362,7 +2495,13 @@ namespace
   std::atomic<int> g_Watched{ 0 };           // watches on
   std::atomic<int> g_BlendFaults{ 0 };       // passes whose reads or writes faulted (the rest of them skipped)
   const float PutBackNoticed = 1e-4f;        // a channel put back more than this off (m, or a rotation's part): changed
-  const ULONGLONG PutBackMs = 3000;          // letting go waits this long for the game's pass at most
+  const ULONGLONG PutBackMs = 3000;          // letting go waits this long for the game's passes at most
+  // [FLICKER] (2026-11-23, the review's F3) Letting go waits for this many put-back passes of each slot: at the first the
+  // game's frame blend still has the last posed pass as one of its two steps [inferred: the blend writes the records in
+  // place, design_flicker.md section 8], so a channel the game doesn't animate would settle part of the way back towards
+  // the pose; at the second both steps hold the put-back value (with a pass at every tick between them)
+  const int PutBackPasses = 2;
+  const int SettlePasses = 2;                // [FLICKER] (F2) passes not learnt from after one whose Seen didn't hold
   const unsigned int MaxRecords = 65536;     // a slot's record count above this isn't taken as one
 
   // The hook out of a watch: none is in it once this returns. Game thread.
@@ -2385,6 +2524,84 @@ namespace
     if (on)
       w.Passes[k].store(0, std::memory_order_relaxed);
     w.PutBack[k].store(on, std::memory_order_seq_cst);
+  }
+
+  // [FLICKER] The game's reduced frame-blend list of a pose manager (+ 0x150 a vector of bone indices, + 0x158 its end,
+  // + 0x194 its count; filled from the SkeletonAsset's ServerSkeletonToSkeletonMap at 0x142FC8CC0 - 0x142FC8DEC, read by
+  // the reduced blend's loop at 0x142FD680C): its count, its bones marked in in[]; -2 not readable or not as known
+  int ReducedListOf(__int64 manager, int bones, bool* in, int* first, int firstMost)
+  {
+    __try
+    {
+      if (manager < 0x10000)
+        return -2;
+      unsigned int const* begin = *(unsigned int const* const*)(manager + 0x150);
+      unsigned int const* end = *(unsigned int const* const*)(manager + 0x158);
+      unsigned int count = *(unsigned int const*)(manager + 0x194);
+      if (!begin || end < begin || (size_t)(end - begin) != count || count > (unsigned int)bones)
+        return -2;
+      for (unsigned int n = 0; n < count; ++n)
+        if (begin[n] >= (unsigned int)bones)
+          return -2;
+      for (unsigned int n = 0; n < count; ++n)
+      {
+        in[begin[n]] = true;
+        if ((int)n < firstMost)
+          first[n] = (int)begin[n];
+      }
+      return (int)count;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return -2;
+    }
+  }
+
+  // [FLICKER] Once a hold (game thread), after its first hand-over: its pose manager's reduced list read and said. What
+  // the line says of the game's rule was read in the image (2026-11-23, the review's F6): the frame blend's mode comes
+  // from the body's distance (0x142FD7A10: 2, the trajectory only, past AntSettings + 0x1C when that isn't 0, its value
+  // not read; 1, the reduced blend, past + 0x18, 10 m as the tools read it, 0 with Smooth animations; else 0, the full
+  // blend); an override at weight 1 or more (its handle not -1) turns mode 0 into 1 (0x142FD646F - 0x142FD64A1: test
+  // ecx / cmove), mode 2 stays, and the reduced loop then skips the listed bones the override doesn't hold (its map entry
+  // -1, 0x142FD6823 - 0x142FD6833; Take holds the held root and the bones below it)
+  void SayReducedList(Held& h)
+  {
+    if (h.ReducedCount != -1)
+      return;
+    memset(h.InReduced, 0, sizeof(h.InReduced));
+    const int Most = 40;
+    int first[Most];
+    h.ReducedCount = ReducedListOf(h.Manager, h.Bones, h.InReduced, first, Most);
+    char const* distance = "below 1 the game's frame blend between its 30 Hz animation steps is the one its distance gives "
+      "(the full one near or with Smooth animations, the reduced one past 10 m without them, the trajectory only past "
+      "AntSettings + 0x1C, not read)";
+    if (h.ReducedCount < 0)
+    {
+      memset(h.InReduced, 0, sizeof(h.InReduced));
+      util::log::Write("Pose: %s 0x%I64X: handed at weight %.8f: %s; its pose manager's reduced list couldn't be read",
+        h.Label, h.Entity, HeldWeight, distance);
+      return;
+    }
+    char held[400] = "", others[300] = "";
+    int heldCount = 0, otherCount = 0;
+    for (int i = 0; i < h.Bones && i < MaxBones; ++i)
+    {
+      if (!h.InReduced[i])
+        continue;
+      bool in = h.InHeld[i];
+      char* names = in ? held : others;
+      size_t size = in ? sizeof(held) : sizeof(others);
+      int& count = in ? heldCount : otherCount;
+      size_t used = strlen(names);
+      if (used + 4 < size)
+        _snprintf_s(names + used, size - used, _TRUNCATE, "%s%s", count ? ", " : "", BoneName(h, i));
+      ++count;
+    }
+    util::log::Write("Pose: %s 0x%I64X: handed at weight %.8f; its pose manager's reduced frame-blend list (read): %d bones, "
+      "%d of them held by the pose (%s)%s%s. At weight 1 the game's frame blend turns its full blend (mode 0, all %d of its "
+      "bones) into the reduced one, which then blends only those %d; %s", h.Label, h.Entity, HeldWeight, h.ReducedCount,
+      heldCount, heldCount ? held : "none", otherCount ? ", not held: " : "", otherCount ? others : "", h.Bones, heldCount,
+      distance);
   }
 
   // A held pose's slots watched from its first blend on (Take). Game thread.
@@ -2410,10 +2627,15 @@ namespace
       w.RecordCount[k].store(0, std::memory_order_relaxed);
       w.GameOk[k].store(false, std::memory_order_relaxed);
       w.SeenOk[k].store(false, std::memory_order_relaxed);
+      w.Settle[k].store(0, std::memory_order_relaxed);
+      w.PassOurs[k] = false;
+      w.Ours[k][0] = w.Ours[k][1] = w.Ours[k][2] = false;
     }
     w.Channels.store(0, std::memory_order_relaxed);
     w.Changed.store(0, std::memory_order_relaxed);
+    w.ChannelsAgain.store(0, std::memory_order_relaxed);
     w.RecordsMoved.store(0, std::memory_order_relaxed);
+    w.OurPasses.store(0, std::memory_order_relaxed);
     w.On.store(true, std::memory_order_seq_cst);
     g_Watched.fetch_add(1, std::memory_order_seq_cst);
     return true;
@@ -2457,6 +2679,8 @@ namespace
     IdleUnwanted(index);
     h.Clip.Clip.reset();
     h.Clip.On = h.Clip.Playing = h.Clip.LocalOk = false;
+    ClearAnimRow(h);   // (2c.1: its sections' clips go too)
+    ClearVoiceRow(h);
     // Its voice goes with it (the sound stops, a reading of its feeling too)
     if (h.Voice.Player >= 0)
       voice_player::Close(h.Voice.Player);
@@ -2472,8 +2696,8 @@ namespace
     h.FutureStash.clear();
     h.FutureStash.shrink_to_fit();
     h.TrimmedStash = HistoryStep();
-    h.TrimmedOk = h.StashOk = h.KeysTimeMoved = false;
-    h.Keys = pose_keys::Anim();
+    h.TrimmedOk = h.StashOk = h.KeysTimeMoved = h.KeysTailOn = h.FootKeysOk = false;
+    h.Keys = h.TailKeys = h.FootKeys = pose_keys::Anim();
     h.KeysFile.clear();
     h.KeysSuggest.clear();
     Unpick(index);
@@ -2516,6 +2740,10 @@ namespace
     }
     bool saved = SaveKeys(h, name, quiet);
     h.KeysSavedRevision = h.Keys.Revision;
+    h.AnimSavedRevision = h.Anim.Revision;
+    h.AnimSavedOn = h.Anim.On;
+    h.VoicesSavedRevision = h.Voices.Revision;
+    h.VoicesSavedOn = h.Voices.On;
     h.KeysSavedAt = GetTickCount64();
     return saved;
   }
@@ -2528,42 +2756,92 @@ namespace
     return pose_keys::KeyCount(a) > 0 && pose_keys::LastKeyTime(a) - pose_keys::FirstKeyTime(a) > pose_keys::TimeEpsilon;
   }
 
+  // Sections on its Animation or Voices row
+  bool RowsHaveSections(Held const& h)
+  {
+    return !h.Anim.Sections.empty() || !h.Voices.Sections.empty();
+  }
+
+  // An animation to keep: keyframes at more than one time, or its Animation or Voices row's sections (autosaved, asked
+  // at Let go)
+  bool KeysToKeep(Held const& h)
+  {
+    return KeysSpanTime(h.Keys) || RowsHaveSections(h);
+  }
+
+  // What Let go saves of it, as said ("keyframes, Animation row and Voices row"; "" none)
+  std::string KeptWords(bool keys, bool anim, bool voices)
+  {
+    std::vector<char const*> parts;
+    if (keys) parts.push_back("keyframes");
+    if (anim) parts.push_back("Animation row");
+    if (voices) parts.push_back("Voices row");
+    std::string words;
+    for (size_t k = 0; k < parts.size(); ++k)
+      words += std::string(k == 0 ? "" : k + 1 == parts.size() ? " and " : ", ") + parts[k];
+    return words;
+  }
+
   void AutosaveKeysNow()
   {
     for (int i = 0; i < MaxHeld; ++i)
     {
       Held& h = g_Held[i];
-      if (!h.Used || h.Restoring || !KeysSpanTime(h.Keys) ||
-          h.Keys.Revision == h.KeysSavedRevision || GetTickCount64() - h.KeysSavedAt < AutosaveMs)
+      if (!h.Used || h.Restoring || !KeysToKeep(h) || (h.Keys.Revision == h.KeysSavedRevision &&
+          h.Anim.Revision == h.AnimSavedRevision && h.Anim.On == h.AnimSavedOn &&
+          h.Voices.Revision == h.VoicesSavedRevision && h.Voices.On == h.VoicesSavedOn) ||
+          GetTickCount64() - h.KeysSavedAt < AutosaveMs)
         continue;
       WriteAutosave(h, true);
     }
   }
 
   // Let go: its overrides out at once, and (see BlendWatch) the pose held on
-  // (Restoring, not editable) until the game's own pass of each slot it was
-  // blended into has put back what the game didn't write since (KeepLettingGo).
+  // (Restoring, not editable) until the game's own passes of each slot it was
+  // blended into (PutBackPasses of them) have put back what the game didn't
+  // write since (KeepLettingGo).
   // gone: the character or its slot was found gone or changed this frame: at
   // once (its weapons are then only let go of, nothing written into them).
   void Release(Held& h, char const* why, bool gone = false)
   {
     int index = (int)(&h - g_Held);
-    if (!h.Restoring && KeysSpanTime(h.Keys))
+    if (!h.Restoring && KeysToKeep(h))
     {
       char name[128];
       AutosaveName(h, name, sizeof(name));
-      if (WriteAutosave(h, false))
+      bool keys = KeysSpanTime(h.Keys), row = !h.Anim.Sections.empty(), voices = !h.Voices.Sections.empty();
+      // (its sections whose clip or file name a file can't hold are left out of it, as Save says)
+      std::vector<std::string> rowLines;
+      int leftOut = row ? AnimRowLines(h, rowLines) : 0;
+      int voicesLeftOut = voices ? VoiceRowLines(h, rowLines) : 0;
+      bool rowLost = row && leftOut >= (int)h.Anim.Sections.size();
+      bool voicesLost = voices && voicesLeftOut >= (int)h.Voices.Sections.size();
+      std::string what = KeptWords(keys, row && !rowLost, voices && !voicesLost);
+      bool plural = keys || (row && !rowLost && voices && !voicesLost);
+      std::string lost = rowLost ? std::string("; its Animation row could NOT be saved (no section's clip name can be "
+        "written)") : leftOut > 0 ? ", " + std::to_string(leftOut) + " Animation row section" + (leftOut == 1 ? "" :
+        "s") + " left out (a clip name that can't be written)" : std::string();
+      lost += voicesLost ? std::string("; its Voices row could NOT be saved (no section's file name can be written)") :
+        voicesLeftOut > 0 ? ", " + std::to_string(voicesLeftOut) + " Voices row section" + (voicesLeftOut == 1 ? "" :
+        "s") + " left out (a file name that can't be written)" : std::string();
+      bool written = WriteAutosave(h, false);
+      if (written && !what.empty())
       {
         _snprintf_s(g_FileMessage, sizeof(g_FileMessage), _TRUNCATE,
-          "%s was let go: its keyframes are saved as \"%s\" (Files tab)", h.Label, name);
+          "%s was let go: its %s %s saved as \"%s\" (Files tab)%s", h.Label, what.c_str(), plural ? "are" : "is", name,
+          lost.c_str());
         _snprintf_s(g_LetGoMessage, sizeof(g_LetGoMessage), _TRUNCATE, "%s", g_FileMessage);
+        if (leftOut > 0 || voicesLeftOut > 0)
+          util::log::Warning("Pose: %s", g_FileMessage);
       }
       else
       {
         char reason[200];
-        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "%s", g_FileMessage);
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "%s", !written ? g_FileMessage : rowLost && voicesLost ?
+          "no section's clip or file name can be written" : rowLost ? "no section's clip name can be written" :
+          "no section's file name can be written");
         _snprintf_s(g_FileMessage, sizeof(g_FileMessage), _TRUNCATE,
-          "%s was let go: its keyframes could NOT be saved (%s)", h.Label, reason);
+          "%s was let go: its %s could NOT be saved (%s)", h.Label, KeptWords(keys, row, voices).c_str(), reason);
         _snprintf_s(g_LetGoMessage, sizeof(g_LetGoMessage), _TRUNCATE, "%s", g_FileMessage);
         util::log::Warning("Pose: %s", g_FileMessage);
       }
@@ -2571,14 +2849,15 @@ namespace
     if (h.Restoring)
     {
       // Gone, or let go again while it waits (the menu)
-      FinishRelease(h, why, gone ? "; gone before the game's pass put its bones back" : "; let go again before the game's "
-        "pass: what the game doesn't animate stays as posed");
+      FinishRelease(h, why, gone ? "; gone before the game's passes put its bones back" : "; let go again before the "
+        "game's passes put its bones back: what the game doesn't animate stays as posed, or partly so after one");
       return;
     }
     bool there = !gone && (h.Kind != Kind_Person || StillThere(h.Entity, h.VTable, h.BodyOffset, h.Animatable));
     LetGoWeapons(h, there);
     IdleUnwanted(index);
     // Its voice ends here (the sound stops at once, not when the game's pass is through; a reading of its feeling too)
+    ClearVoiceRow(h);
     if (h.Voice.Player >= 0)
       voice_player::Close(h.Voice.Player);
     voice_emotion::Cancel(h.Voice.Emotion);   // [EMOTION] [REVIEW]
@@ -2587,6 +2866,10 @@ namespace
     TakeBack(h.Box, h.BoxTable, h.BoxTableHandle);
     BlendWatch& w = g_Watches[index];
     bool watched = w.On.load(std::memory_order_relaxed), blended = false;
+    // ([FLICKER] the Let go line's counts are the letting go's own, not a replay's step aside before)
+    w.Channels.store(0, std::memory_order_relaxed);
+    w.Changed.store(0, std::memory_order_relaxed);
+    w.ChannelsAgain.store(0, std::memory_order_relaxed);
     if (there)
       for (int k = 0; k < 2; ++k)
         if (w.GameOk[k].load(std::memory_order_acquire))
@@ -2598,6 +2881,12 @@ namespace
         }
     if (blended)
     {
+      // Its clip goes now, not when the game's passes are through (which waits as long as the game doesn't animate
+      // the body): the pose isn't handed any more (TakeBack above), KeepHeld uses no clip of a pose being let go, and
+      // a game clip's bytes come back to the live budget at once (pose_game_clips::OnFree)
+      h.Clip.Clip.reset();
+      h.Clip.On = h.Clip.Playing = h.Clip.LocalOk = false;
+      ClearAnimRow(h);   // (2c.1: its sections' clips go too)
       h.Restoring = true;
       h.RestoreSince = GetTickCount64();
       h.RestoreWaitLogged = false;
@@ -2610,23 +2899,77 @@ namespace
       "");
   }
 
-  // Each frame while letting go: done once the game's own pass of each slot
-  // the pose was blended into has put its channels back (the box pose's only
-  // while it's still the one). While the game doesn't animate the body (far
-  // away: its distance switch) no pass comes: it waits (KeepHeld lets it go
-  // if the character or its slot goes). A body the game switched off for its
-  // death isn't switched on again: let go then. With the game animating it
-  // and still no pass in PutBackMs (the slot not recognised): let go, logged.
+  // The most an upper lid is turned in a local pose (degrees): open about 10 at most, shut 30 or more
+  float LidsTurned(int skeleton, float const* local)
+  {
+    float most = 0.f;
+    for (char const* name : { "LeftUpEyelid", "RightUpEyelid" })
+    {
+      int i = BoneByName(skeleton, name);
+      float q[4];
+      if (i >= 0 && CopyFrom(local + i * FloatsPerBone + 4, q, 4))
+        most = (std::max)(most, 2.f * 57.29578f * atan2f(sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]), fabsf(q[3])));
+    }
+    return most;
+  }
+
+  // The game poses a person's face itself within 10 m of the camera and in view; else its clip's face shows, maybe of
+  // another shape. True too when it can't be told (away: m from the camera, -1 not known)
+  const float FaceReach = 9.5f;
+  bool FaceNear(__int64 entity, int skeleton, float& away)
+  {
+    View view;
+    {
+      std::lock_guard<std::mutex> lock(g_ViewMutex);
+      view = g_View;
+    }
+    float const* t = view.T;
+    float place[3];
+    away = -1.f;
+    if (!view.Ok || BoneByName(skeleton, "LeftEye") < 0 || !EntityPlace(entity, place))
+      return true;
+    away = Distance3(place, t + 12);
+    for (float up = 0.f; up < 2.f && away < FaceReach; up += 0.3f)
+    {
+      float at[3] = { place[0] - t[12], place[1] + up - t[13], place[2] - t[14] };
+      float depth = -(at[0] * t[8] + at[1] * t[9] + at[2] * t[10]);
+      if (fabsf(view.P[0] * (at[0] * t[0] + at[1] * t[1] + at[2] * t[2])) < depth &&
+          fabsf(view.P[5] * (at[0] * t[4] + at[1] * t[5] + at[2] * t[6])) < depth)
+        return true;
+    }
+    return false;
+  }
+
+  // [FLICKER] A slot done with letting go: not blended by us, not the same
+  // slot any more (the box pose's), or its PutBackPasses put-back passes
+  // through (2026-11-23, the review's F3: after the first only, the game's
+  // frame blend still had the last posed pass as a step)
+  bool PutBackDone(BlendWatch& w, int k, bool same)
+  {
+    return !w.GameOk[k].load(std::memory_order_acquire) || !same ||
+      w.Passes[k].load(std::memory_order_acquire) >= PutBackPasses;
+  }
+
+  // Each frame while letting go: done once the game's own passes of each slot
+  // the pose was blended into have put its channels back (PutBackDone; the
+  // box pose's only while it's still the one). While the game doesn't
+  // animate the body (far away: its distance switch) no pass comes: it waits
+  // (KeepHeld lets it go if the character or its slot goes). A body the game
+  // switched off for its death isn't switched on again: let go then. With the
+  // game animating it and still not its passes in PutBackMs (the slot not
+  // recognised): let go, logged.
   void KeepLettingGo(Held& h, bool boxSame, ULONGLONG now)
   {
     BlendWatch& w = g_Watches[&h - g_Held];
-    bool body = !w.GameOk[0].load(std::memory_order_acquire) || w.Passes[0].load(std::memory_order_acquire) > 0;
-    bool box = !w.GameOk[1].load(std::memory_order_acquire) || !boxSame || w.Passes[1].load(std::memory_order_acquire) > 0;
-    char done[260];
+    bool body = PutBackDone(w, 0, true);
+    bool box = PutBackDone(w, 1, boxSame);
+    char done[400];
     if (body && box)
     {
+      // (the second pass's count: the game's own slow-moving channels can be among them, ToolsMix's last paragraph)
       sprintf_s(done, ": %d of its bones' channels the game hadn't written since the pose put back as the game last had "
-        "them, %d of them more than %g off (its body's records: %u)", w.Channels.load(), w.Changed.load(), PutBackNoticed,
+        "them (%d of them more than %g off), %d at its second pass (the game's own slow-moving channels can be among "
+        "these) (its body's records: %u)", w.Channels.load(), w.Changed.load(), PutBackNoticed, w.ChannelsAgain.load(),
         w.RecordCount[0].load());
       FinishRelease(h, h.RestoreWhy, done);
       return;
@@ -2636,8 +2979,8 @@ namespace
     {
       if (animated == 0 && util::hooks::IsBodyDead(h.Animatable + BodyUpdateOffset))
       {
-        sprintf_s(done, ": dead (the game switched its body off) before the game's pass, so what it doesn't animate stays "
-          "as posed (%d channels put back)", w.Channels.load());
+        sprintf_s(done, ": dead (the game switched its body off) before the game's passes put its bones back, so what it "
+          "doesn't animate stays as posed, or partly so after one (%d channels put back)", w.Channels.load());
         FinishRelease(h, h.RestoreWhy, done);
         return;
       }
@@ -2652,11 +2995,39 @@ namespace
     if (now >= h.RestoreSince + PutBackMs)
     {
       int k = body ? 1 : 0;
-      sprintf_s(done, ": the game animates it, but no pass of its %s reached the tools within %.0f s (records 0x%I64X, "
-        "manager 0x%I64X), so what it doesn't animate there stays as posed (%d channels put back)", k ? "box pose" : "body",
-        PutBackMs / 1000.0, w.Records[k].load(), w.Manager[k].load(), w.Channels.load());
+      int passes = w.Passes[k].load();
+      sprintf_s(done, ": the game animates it, but %d of the %d passes of its %s the tools wait for reached them within "
+        "%.0f s (records 0x%I64X, manager 0x%I64X), so what it doesn't animate there %s (%d channels put back)", passes,
+        PutBackPasses, k ? "box pose" : "body", PutBackMs / 1000.0, w.Records[k].load(), w.Manager[k].load(),
+        passes > 0 ? "was put back at one pass only" : "stays as posed", w.Channels.load());
       FinishRelease(h, h.RestoreWhy, done);
     }
+  }
+
+  enum MadeBy { Made_NotHere, Made_ByTools, Made_ByGame };
+  MadeBy MadeHere(__int64 client);                       // (below, with the spawned characters)
+  bool LetLooseGo(__int64 character);
+
+  // A spawned or taken one's weapon that the game has away from its hand, put in its right hand as its kind is held: the
+  // knife of one the tools made, and another known one on a Wep_Root (grip) that is too near or too far (apart, m).
+  // local, world: its bone 1 now
+  bool PutInHand(HeldWeapon& w, MadeBy made, int rightHand, int grip, float apart, float const* local, float const* world)
+  {
+    weapon_grip::Grip const* g = weapon_grip::Of(w.Name);
+    if (!g || made == Made_NotHere || rightHand < 0 || grip < 0)
+      return false;
+    if (weapon_grip::Never(*g) ? made != Made_ByTools : w.Bone != grip || weapon_grip::InHand(*g, apart))
+      return false;
+    w.Bone = rightHand;
+    memcpy(w.OffsetLocal, g->Hold.Move, sizeof(g->Hold.Move));
+    w.OffsetLocal[3] = 1.f;
+    memcpy(w.OffsetLocal + 4, g->Hold.Turn, sizeof(g->Hold.Turn));
+    QNorm(w.OffsetLocal + 4);
+    // (its body's placement is a quarter turn off its entity's: kept)
+    float turned[FloatsPerBone];
+    Relative(local, world, turned);
+    Compose(w.OffsetLocal, turned, w.OffsetWorld);
+    return true;
   }
 
   // The candidate's pose taken as it is now, and held. Game thread.
@@ -2831,13 +3202,20 @@ namespace
       QIdentity(h.Turn[i]);
       h.Move[i][0] = h.Move[i][1] = h.Move[i][2] = 0.f;
     }
+    float away, herPlace[3], itsPlace[3];
+    bool faceNear = FaceNear(c.Entity, skeleton, away);
+    if (c.Kind == Kind_Person && away >= 0.f)
+      util::log::Write("Pose: %s 0x%I64X: its face as taken: the upper lids turned %.0f degrees, %.1f m from the camera, "
+        "%.1f m from Faith%s", kind, c.Entity, LidsTurned(skeleton, &h.Base[0][0]), away,
+        EntityPlace(soldier, herPlace) && EntityPlace(c.Entity, itsPlace) ? Distance3(herPlace, itsPlace) : -1.f,
+        faceNear ? "" : " (about 10 m or more from the camera or out of view: the game may show its clip's face there)");
     __int64 allocator = (__int64)g_gameHandle + GameAllocatorRva;
     h.ListVector = { allocator, h.List, (unsigned int)h.Count, (unsigned int)h.Count };
     h.MapVector = { allocator, h.Map, (unsigned int)h.Bones, (unsigned int)h.Bones };
     for (int k = 0; k < 2; ++k)
     {
-      h.Body[k] = { h.Buffer[k], &h.ListVector, &h.MapVector, 1.f, (unsigned int)h.Count, -1, 0 };
-      h.Box[k] = { h.Buffer[k], &h.ListVector, &h.MapVector, 1.f, (unsigned int)h.Count, -1, 0 };
+      h.Body[k] = { h.Buffer[k], &h.ListVector, &h.MapVector, HeldWeight, (unsigned int)h.Count, -1, 0 };
+      h.Box[k] = { h.Buffer[k], &h.ListVector, &h.MapVector, HeldWeight, (unsigned int)h.Count, -1, 0 };
     }
     h.Next = 0;
     h.BodyTable = h.BoxTable = nullptr;
@@ -2848,18 +3226,27 @@ namespace
     h.Worst = 0.f;
     h.CheckSince = GetTickCount64();
     h.CheckLine[0] = 0;
+    h.MoveFrames = h.MoveListed = h.MoveOther = 0;
+    h.MovePrevOk = false;
+    h.ReducedCount = -1;
+    memset(h.InReduced, 0, sizeof(h.InReduced));
     h.Status[0] = 0;
     h.History.clear();
     h.Future.clear();
     h.HistoryHasKeys = false;
     h.FutureStash.clear();
     h.TrimmedStash = HistoryStep();
-    h.TrimmedOk = h.StashOk = h.KeysTimeMoved = false;
-    h.Keys = pose_keys::Anim();
+    h.TrimmedOk = h.StashOk = h.KeysTimeMoved = h.KeysTailOn = h.FootKeysOk = false;
+    h.Keys = h.TailKeys = h.FootKeys = pose_keys::Anim();
     h.KeysAppliedTime = 0.0;
     h.KeysAppliedRevision = 0;
     h.KeysAppliedOk = true;
+    h.KeysWrapped = false;
     h.KeysSavedRevision = 0;
+    h.AnimSavedRevision = 0;
+    h.AnimSavedOn = true;
+    h.VoicesSavedRevision = 0;
+    h.VoicesSavedOn = true;
     h.KeysSavedAt = 0;
     h.KeysAutosaveStarted = false;
     h.KeysFile.clear();
@@ -2886,6 +3273,8 @@ namespace
     h.RestoreSince = 0;
     h.RestoreWaitLogged = false;
     h.Clip = ClipPlay();
+    ClearAnimRow(h);   // (2c.1)
+    ClearVoiceRow(h);
     voice_emotion::Cancel(h.Voice.Emotion);   // [EMOTION] [REVIEW] (none is expected here)
     h.Voice = VoicePlay();
     // Its slots' records watched from its first blend (see BlendWatch)
@@ -2895,24 +3284,42 @@ namespace
     _snprintf_s(h.Label, sizeof(h.Label), _TRUNCATE, "%s", kind);
     // Its weapons: each on the bone it's on now (the pose is the game's yet).
     // In the grip's hand if it's near the grip, else with the nearest body
-    // bone (a holster), else left where the game has it.
+    // bone (a holster), else left where the game has it; one spawned or taken
+    // here: see PutInHand.
     h.GripBone = grip >= 0 && h.InHeld[grip] ? grip : -1;
     h.WeaponCount = 0;
     h.WeaponsCheckedAt = 0;
-    char weaponText[200] = "";
+    char weaponText[600] = "";
     if (c.Kind == Kind_Person)
     {
+      bool loose = LetLooseGo(c.Entity);
       static float takeWorld[MaxBones][FloatsPerBone];
       bool worldOk = CopyFrom(body.World, &takeWorld[0][0], (size_t)h.Bones * FloatsPerBone);
       static HeldWeapon found[MaxWeapons];
       int count = worldOk ? FindWeapons(c.Entity, found, MaxWeapons) : 0;
+      bool handOk = count > 0 && rightHand >= 0 && h.InHeld[rightHand] && grip >= 0;
+      float gripAt[FloatsPerBone] = {}, apart = 0.f;
+      char gripText[96] = "";
+      if (handOk)
+      {
+        Relative(takeWorld[rightHand], takeWorld[grip], gripAt);
+        apart = Distance3(takeWorld[rightHand], takeWorld[grip]);
+        _snprintf_s(gripText, sizeof(gripText), _TRUNCATE, "; Wep_Root %.1f cm from RightHand, at %.1f %.1f %.1f",
+          apart * 100.f, gripAt[0] * 100.f, gripAt[1] * 100.f, gripAt[2] * 100.f);
+      }
       for (int k = 0; k < count; ++k)
       {
         HeldWeapon& w = found[k];
         WeaponName(w);
+        char line[220];
         float local[FloatsPerBone], world[FloatsPerBone];
         if (!WeaponPlace(w, c.Entity, local, world))
+        {
+          _snprintf_s(line, sizeof(line), _TRUNCATE, "%s%s left to the game (its place couldn't be read)",
+            weaponText[0] ? ", " : "", w.Name);
+          strncat_s(weaponText, line, _TRUNCATE);
           continue;
+        }
         float nearest = FLT_MAX;
         if (grip >= 0 && h.InHeld[grip] && Distance3(takeWorld[grip], local) <= GripReach)
         {
@@ -2931,21 +3338,22 @@ namespace
               w.Bone = i;
             }
           }
-        char line[96];
         QIdentity(w.EditTurn);
-        w.TakenBone = w.Bone;
         if (w.Bone >= 0)
         {
           Relative(takeWorld[w.Bone], local, w.OffsetLocal);
           Relative(takeWorld[w.Bone], world, w.OffsetWorld);
-          memcpy(w.TakenOffsetLocal, w.OffsetLocal, sizeof(w.TakenOffsetLocal));
-          memcpy(w.TakenOffsetWorld, w.OffsetWorld, sizeof(w.TakenOffsetWorld));
-          _snprintf_s(line, sizeof(line), _TRUNCATE, "%s%s on %s (%.0f cm)", weaponText[0] ? ", " : "", w.Name,
-            s.Names[w.Bone], nearest * 100.f);
+          _snprintf_s(line, sizeof(line), _TRUNCATE, "%s%s on %s (%.0f cm%s)", weaponText[0] ? ", " : "", w.Name,
+            s.Names[w.Bone], nearest * 100.f, gripText);
         }
         else
-          _snprintf_s(line, sizeof(line), _TRUNCATE, "%s%s left to the game (no bone within %.0f cm)",
-            weaponText[0] ? ", " : "", w.Name, CarryReach * 100.f);
+          _snprintf_s(line, sizeof(line), _TRUNCATE, "%s%s left to the game (no bone within %.0f cm%s)",
+            weaponText[0] ? ", " : "", w.Name, CarryReach * 100.f, gripText);
+        if (handOk && g_WeaponsFollow && PutInHand(w, MadeHere(c.Entity), rightHand, grip, apart, local, world))
+          strncat_s(line, loose ? ": put in its right hand" : ": not in its hand there, put in its right hand", _TRUNCATE);
+        w.TakenBone = w.Bone;
+        memcpy(w.TakenOffsetLocal, w.OffsetLocal, sizeof(w.TakenOffsetLocal));
+        memcpy(w.TakenOffsetWorld, w.OffsetWorld, sizeof(w.TakenOffsetWorld));
         strncat_s(weaponText, line, _TRUNCATE);
         h.Weapons[h.WeaponCount++] = w;
       }
@@ -2966,6 +3374,1410 @@ namespace
       util::log::Write("Pose: %s 0x%I64X: %d bones below %s are left out of the pose, its animation rig has no channel "
         "for them or for a bone they hang on: %s%s", h.Label, h.Entity, leftOut, s.Names[h.Root], leftOutNames,
         leftOut > 8 ? ", ..." : "");
+  }
+
+  // ---- Spawned characters (2026-11-22, PoseSpawn.h) ----
+  //
+  // The Spawn tab: a kind (a spawn template the level's spawners have) asked from the menu; on
+  // the game's thread its place is found (where the camera looks: the floor there, by the game's own collision sweeps;
+  // or next to Faith) and pose_spawn asks for it. Once its server character is in place, its client copy is the
+  // character nearest that place (within SpawnMatch, none of those that stood within SpawnBeforeRadius when it was
+  // asked, nor another spawn's), and after SpawnSettleMs (its weapons' client entities, which Take looks for only once)
+  // its pose is taken like any other's. One the game doesn't animate (its distance switch, far from Faith) is switched
+  // on first (util::hooks::ForceBodyUpdate, as the replay does; never a dead body), kept on while it's held or being
+  // taken, and handed back to the game (switched off again unless the game switched it itself) once it's neither.
+
+  struct SpawnTrack
+  {
+    int Id = 0;                          // pose_spawn's
+    std::vector<__int64> Before;         // the client characters near its place when it was asked
+    __int64 Client = 0;                  // its client copy, once found
+    __int64 ClientVTable = 0;
+    ULONGLONG FoundAt = 0, LookedAt = 0, TakeTriedAt = 0;
+    ULONGLONG SettleFrom = 0;            // the take waits SpawnSettleMs from this (its finding; a Take press: at once)
+    bool Pressed = false;                // ... a Take press with its client copy there
+    ULONGLONG FindFrom = 0;              // the client copy looked for since (0: since it was put in place)
+    __int64 ForcedBody = 0;              // its body switched on (ForceBodyUpdate), to hand back
+    ULONGLONG ForceSince = 0;            // not animated since (the switch-on time-out: unbroken time not animated; 0
+                                         // once it's seen animated, or on a Take press)
+    ULONGLONG ForceAgainAt = 0;          // not switched on again before this (after the game switched it off)
+    int ForceCount = 0;                  // times switched on for this take
+    int GameOffCount = 0;                // times the game switched it off again meanwhile (its call seen, the switch's
+                                         // byte 0 after it)
+    bool Take = true;                    // its pose taken once it's there
+    bool Taken = false, GaveUp = false;
+    bool FarFace = false;                // taken where its face may be its clip's (FaceNear): its Note says so while held
+    // A taken one (the game's own): its client copy matched where the game had it, before it was moved (PreMatched),
+    // used once it's seen where it was put (PlaceChecked); the server told (ClientSaid)
+    bool PreMatched = false, PlaceChecked = false, ClientSaid = false;
+    ULONGLONG FoundLookFrom = 0;
+    bool GameOwn = false;                // asked as a take
+    bool Knife = false, KnifeSaid = false;   // it carries one (KeepLoose); said in CT.log
+    ULONGLONG KnifeFrom = 0, KnifeLookedAt = 0;   // looked for since, and last
+    char Note[200] = {};                 // the Pose window's side of it (pose_spawn's message is the server's)
+  };
+  std::vector<SpawnTrack> g_SpawnTracks;       // under g_Mutex
+  std::vector<pose_spawn::Info> g_SpawnRowsNow;   // pose_spawn's list, by Id, read once a frame (KeepSpawns); under g_Mutex
+  // From the menu, done on the game's thread
+  bool g_SpawnAsk = false;
+  char g_SpawnAskTemplate[128] = "";
+  char g_SpawnAskZone[16] = "";                // its home zone to bring in first ("" none)
+  bool g_SpawnAskTakeIt = false;               // the game's own taken (pose_spawn::Take), by its zone or its set
+  unsigned g_SpawnAskSetFlags = 0;             // ... its character set's Flags (0: its zone; a story place's: its
+                                               // group's first row, the trigger chosen by the take)
+  bool g_SpawnAskStoryOff = false;             // ... a story place's: the tick (its place switched on if the story has
+                                               // it off: pose_spawn::Take's storyOff)
+  char g_SpawnAskLookOf[96] = "";              // a look-alike: the kind it's made for (its label; "" none)
+  char const* g_SpawnAskLookDiff = nullptr;    // ... how their templates differ
+  char g_SpawnAskWorld[64] = "";               // a mission kind's: its mission's world brought in first (pose_spawn_catalog::
+                                               // Worlds[].Mission; "" none)
+  char g_SpawnAskLook[128] = "";               // a look kind's (2026-11-29): its Kind, its person taken (pose_spawn::Take's
+                                               // lookKind; "" none)
+  int g_SpawnAskLone = -1;                     // a kind whose bundle is loaded by itself (2026-11-29): its
+                                               // pose_spawn_catalog::Lones row (pose_spawn::Spawn's lone; -1 none)
+  int SpawnLookOf(char const* name);           // (below, with the list's lines)
+  char const* SpawnShortName(char const* name);
+  std::vector<int> g_SpawnRemoves;             // pose_spawn ids, -1 all
+  std::vector<int> g_SpawnTakes;               // pose_spawn ids whose pose is to be taken (their Take button)
+  char g_SpawnMessage[512] = "";
+  char g_SpawnPicked[128] = "";                // the kind picked in the list (its template)
+  int g_SpawnWhere = 0;                        // 0 where the camera looks, 1 next to Faith
+  bool g_SpawnTake = true;
+  bool g_SpawnStoryOff = false;                // the tick under the list, "Also the places the story has off": this
+                                               // session only (off at each start, never saved)
+  ULONGLONG g_SpawnShownAt = 0;                // the menu showed the kinds (pose_spawn::Watch while it does)
+  ULONGLONG g_SpawnBeforeAt = 0;               // who stands near those not made yet read (LookBefore)
+  // An ask whose place another one has: the rings round it looked at, over a few frames (AskSpawn)
+  struct SpawnRingLook
+  {
+    bool On;
+    float Place[3], Facing[2];
+    int Next, Frames;                          // the ring place looked at next, from the nearest ring out
+    ULONGLONG At;                              // its last frame
+  };
+  SpawnRingLook g_SpawnRingLook{};
+  const float SpawnReach = 40.f;               // m: where the camera looks, at most
+  const float SpawnFaithGap = 1.5f;            // m from Faith (next to her)
+  const float SpawnFaithMin = 0.6f;            // ... at least, when something solid is nearer
+  const float SpawnFaithSelf = 0.55f;          // m round her: a sweep's touch there may be her own body (see ProbeSelf)
+  const float SpawnWalkable = 0.7f;            // a floor's normal's up at least (else the floor in front of it is looked for)
+  const float SpawnOverhead = -0.3f;           // ... at most for a ceiling (between the two: a wall)
+  const float SpawnBodyRadius = 0.3f, SpawnBodyTop = 1.8f, SpawnBodyFoot = 0.5f;   // m: room for a body
+  const float SpawnWallGap = 0.45f;            // m out from a wall it's put in front of
+  const float SpawnSkin = 0.05f;               // m kept from what a sweep touched
+  const float SpawnMatch = 1.5f;               // m: its client copy from its server character
+  const float SpawnBeforeRadius = 3.f;
+  const float SpawnApart = 0.6f, SpawnRing = 0.9f;   // m: one asked nearer another's place goes on a ring round it
+  const int SpawnRings = 12;                   // (468 places)
+  const int SpawnSweeps = 40;                  // collision sweeps a frame on the rings, BodyRoom's at most
+  const int SpawnBodySweeps = 34;
+  const int SpawnRingFrames = 240;             // frames on the rings for one ask (a place or more each)
+  const ULONGLONG SpawnRingGapMs = 2000;       // no frame for longer (a loading screen): the ask dropped
+  const ULONGLONG SpawnLookEveryMs = 250, SpawnFindMs = 15000, SpawnSettleMs = 1500, SpawnForceWaitMs = 3000;
+  const ULONGLONG SpawnForceAgainMs = 1000;    // after the game switched a forced body off (the replay waits 60 frames)
+  const ULONGLONG SpawnShownMs = 2000;
+  const ULONGLONG SpawnLidsMs = 1500, SpawnLidsPressedMs = 300;   // a blink waited for, at most (a Take press: less)
+  const float SpawnLidsShut = 12.f;            // degrees an upper lid is turned in one
+
+  SpawnTrack* TrackOf(int id)
+  {
+    for (SpawnTrack& t : g_SpawnTracks)
+      if (t.Id == id)
+        return &t;
+    return nullptr;
+  }
+
+  // The track whose client copy that is
+  SpawnTrack* TrackOfClient(__int64 entity)
+  {
+    for (SpawnTrack& t : g_SpawnTracks)
+      if (t.Client && t.Client == entity)
+        return &t;
+    return nullptr;
+  }
+
+  MadeBy MadeHere(__int64 client)
+  {
+    SpawnTrack const* t = TrackOfClient(client);
+    return !t ? Made_NotHere : t->GameOwn ? Made_ByGame : Made_ByTools;
+  }
+
+  // That one in the frame's list, null when it isn't
+  pose_spawn::Info const* SpawnRowOf(int id)
+  {
+    auto it = std::lower_bound(g_SpawnRowsNow.begin(), g_SpawnRowsNow.end(), id,
+      [](pose_spawn::Info const& info, int i) { return info.Id < i; });
+    return it != g_SpawnRowsNow.end() && it->Id == id ? &*it : nullptr;
+  }
+
+  // The client characters within radius of place, and where they are (not Faith, no swarm members). Game thread.
+  void ClientCharactersNear(__int64 soldier, float const* place, float radius, std::vector<__int64>& out,
+    std::vector<DirectX::XMFLOAT3>* places = nullptr)
+  {
+    out.clear();
+    if (places)
+      places->clear();
+    if (!g_ClassesFound)
+    {
+      bool fromFaith = false;
+      g_ClassesFound = attach::FindClasses(soldier, fromFaith);
+      if (!g_ClassesFound && !g_ClassesLogged)
+      {
+        util::log::Warning("Pose: the game's entity classes weren't found: only Faith and drones are listed");
+        g_ClassesLogged = true;
+      }
+    }
+    if (!g_ClassesFound)
+      return;
+    if (!g_Scan)
+      g_Scan = std::make_unique<attach::Scan>();
+    static std::vector<attach::Target> found(128);
+    attach::View view{};
+    view.Camera = DirectX::XMFLOAT3(place[0], place[1], place[2]);
+    view.Look = DirectX::XMFLOAT3(0.f, 0.f, 1.f);
+    view.Skip = soldier;
+    int count = attach::ScanCharacters(view, radius, found.data(), (int)found.size(), *g_Scan);
+    while (count >= (int)found.size() && found.size() < (1u << 16))   // (full: read again with twice the room)
+    {
+      found.resize(found.size() * 2);
+      count = attach::ScanCharacters(view, radius, found.data(), (int)found.size(), *g_Scan);
+    }
+    for (int i = 0; i < count; ++i)
+    {
+      attach::Target const& target = found[i];
+      if (target.Agent >= 0 || target.Entity == soldier || strcmp(attach::KindOf(target), "character") != 0)
+        continue;
+      float p[3];
+      if (!EntityPlace(target.Entity, p) || Distance3(p, place) > radius)
+        continue;
+      out.push_back(target.Entity);
+      if (places)
+        places->push_back(DirectX::XMFLOAT3(p));
+    }
+  }
+
+  // The first floor a ray straight down from from (at most depth) hits; false: none (or not a floor)
+  bool FloorBelow(float const* from, float depth, float* ground)
+  {
+    float down[3] = { from[0], from[1] - depth, from[2] };
+    float fraction = 1.f, normal[3] = { 0.f, 1.f, 0.f };
+    if (!collision::Sweep(from, down, 0.f, &fraction, normal) || normal[1] < SpawnWalkable)
+      return false;
+    for (int k = 0; k < 3; ++k)
+      ground[k] = from[k] + (down[k] - from[k]) * fraction;
+    return true;
+  }
+
+  // How far a ray from a to b gets (0 - 1 of the way: 1, nothing in the way)
+  float RayFree(float const* a, float const* b)
+  {
+    float fraction = 1.f, normal[3];
+    return collision::Sweep(a, b, 0.f, &fraction, normal) ? fraction : 1.f;
+  }
+
+  // Room round where it stands, at its knees and chest: 8 rays of SpawnBodyRadius + SpawnSkin out from there; what
+  // they touch moves it away along the touched surfaces (once, the floor read again there), then they're cast again.
+  // (A ray that starts inside something may not touch it, as with the room ball.)
+  bool RoomAround(float* ground, char* why, size_t whySize)
+  {
+    const float reach = SpawnBodyRadius + SpawnSkin;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      float push[2] = { 0.f, 0.f };
+      bool touched = false;
+      for (float height : { 0.5f, 1.3f })
+        for (int k = 0; k < 8; ++k)
+        {
+          float a = k * 0.78539816f, dx = cosf(a), dz = sinf(a);
+          float from[3] = { ground[0], ground[1] + height, ground[2] };
+          float to[3] = { from[0] + dx * reach, from[1], from[2] + dz * reach };
+          float fraction = 1.f, normal[3];
+          if (!collision::Sweep(from, to, 0.f, &fraction, normal) || fraction >= 0.999f)
+            continue;
+          touched = true;
+          float need = reach * (1.f - fraction) + 0.02f;   // (2 cm more: the next cast doesn't end on it again)
+          float nx = normal[0], nz = normal[2], nl = sqrtf(nx * nx + nz * nz);
+          if (nl < 0.3f)
+          {
+            // (not a wall: straight back)
+            nx = -dx;
+            nz = -dz;
+            nl = 1.f;
+          }
+          float px = nx / nl * need, pz = nz / nl * need;
+          if (fabsf(px) > fabsf(push[0]))
+            push[0] = px;
+          if (fabsf(pz) > fabsf(push[1]))
+            push[1] = pz;
+        }
+      if (!touched)
+        return true;
+      if (pass == 1)
+        break;
+      float moved[3] = { ground[0] + push[0], ground[1] + 0.5f, ground[2] + push[1] };
+      float under[3];
+      if (!FloorBelow(moved, 1.f, under))
+      {
+        strncpy_s(why, whySize, "Too near something solid there, and no floor where it would be moved away from it",
+          _TRUNCATE);
+        return false;
+      }
+      if (fabsf(under[1] - ground[1]) > 0.3f)
+      {
+        _snprintf_s(why, whySize, _TRUNCATE, "Too near something solid there, and the floor where it would be moved away "
+          "from it is %.2f m higher or lower", fabsf(under[1] - ground[1]));
+        return false;
+      }
+      memcpy(ground, under, sizeof(under));
+    }
+    strncpy_s(why, whySize, "Too near something solid there (no room round a body at its knees or chest)", _TRUNCATE);
+    return false;
+  }
+
+  // Room round it (a floor hit at a wall's foot moved out from it), then for a body there: a ball down from its head's
+  // height to its knees' touches nothing (one that starts inside something may not touch it: not every wall is found so)
+  bool BodyRoom(float* ground, char* why, size_t whySize)
+  {
+    if (!RoomAround(ground, why, whySize))
+      return false;
+    float top[3] = { ground[0], ground[1] + SpawnBodyTop, ground[2] }, foot[3] = { ground[0], ground[1] + SpawnBodyFoot, ground[2] };
+    float fraction = 1.f, normal[3];
+    if (!collision::Sweep(top, foot, SpawnBodyRadius, &fraction, normal))
+      return true;
+    _snprintf_s(why, whySize, _TRUNCATE, "No room there for a body (something solid within %.1f m above the floor)", SpawnBodyTop);
+    return false;
+  }
+
+  // Where it goes: its feet's place and its facing (x, z: towards the camera). False with why when there's nowhere.
+  bool SpawnPlace(__int64 soldier, int where, float* place, float* facing, char* why, size_t whySize)
+  {
+    View view{};
+    {
+      std::lock_guard<std::mutex> lock(g_ViewMutex);
+      view = g_View;
+    }
+    if (!view.Ok)
+    {
+      strncpy_s(why, whySize, "The camera's view isn't read yet: try again", _TRUNCATE);
+      return false;
+    }
+    if (!collision::Available())
+    {
+      strncpy_s(why, whySize, "The game's collision checks aren't available (see CT.log): no floor can be found for it",
+        _TRUNCATE);
+      return false;
+    }
+    float camera[3] = { view.T[12], view.T[13], view.T[14] };
+    float look[3] = { -view.T[8], -view.T[9], -view.T[10] };
+    Normalize3(look);
+    float ground[3];
+    float fraction = 1.f, normal[3] = { 0.f, 1.f, 0.f };
+    if (where == 0)
+    {
+      float to[3] = { camera[0] + look[0] * SpawnReach, camera[1] + look[1] * SpawnReach, camera[2] + look[2] * SpawnReach };
+      if (!collision::Sweep(camera, to, 0.f, &fraction, normal))
+      {
+        _snprintf_s(why, whySize, _TRUNCATE, "Nothing solid where the camera looks (within %.0f m)", SpawnReach);
+        return false;
+      }
+      float distance = fraction * SpawnReach;
+      float hit[3] = { camera[0] + look[0] * distance, camera[1] + look[1] * distance, camera[2] + look[2] * distance };
+      // A point on the camera's ray just short of what it hit: free (the ray got there)
+      float back = (std::max)(0.f, distance - 0.3f);
+      float clear[3] = { camera[0] + look[0] * back, camera[1] + look[1] * back, camera[2] + look[2] * back };
+      float nl = sqrtf(normal[0] * normal[0] + normal[2] * normal[2]);
+      if (normal[1] >= SpawnWalkable)
+        memcpy(ground, hit, sizeof(ground));
+      else if (normal[1] <= SpawnOverhead || nl < 1e-3f)
+      {
+        // A ceiling (or an overhang): the floor under the point just short of it, never from above it
+        if (!FloorBelow(clear, SpawnReach, ground))
+        {
+          strncpy_s(why, whySize, "No floor under what the camera looks at (a ceiling)", _TRUNCATE);
+          return false;
+        }
+      }
+      else
+      {
+        // A wall: the floor in front of it, SpawnWallGap out along its face's normal, its body's room out there checked
+        // (something nearer than its radius more: brought in from it, or refused)
+        float nx = normal[0] / nl, nz = normal[2] / nl;
+        const float outReach = SpawnWallGap + SpawnBodyRadius + SpawnSkin;
+        float start[3] = { hit[0] + nx * 0.02f, hit[1], hit[2] + nz * 0.02f };
+        float out[3] = { hit[0] + nx * outReach, hit[1], hit[2] + nz * outReach };
+        float freeOut = RayFree(start, out);
+        float gap = SpawnWallGap;
+        if (freeOut < 1.f)
+          gap = (std::min)(gap, 0.02f + (outReach - 0.02f) * freeOut - SpawnBodyRadius - SpawnSkin);
+        if (gap < SpawnBodyRadius + SpawnSkin)
+        {
+          strncpy_s(why, whySize, "No room in front of what the camera looks at (a corner?)", _TRUNCATE);
+          return false;
+        }
+        float spot[3] = { hit[0] + nx * gap, hit[1], hit[2] + nz * gap };
+        // (down from a little over it, no higher than what's over it)
+        float up[3] = { spot[0], spot[1] + 0.5f, spot[2] };
+        float lift = (std::max)(0.f, 0.5f * RayFree(spot, up) - SpawnSkin);
+        float from[3] = { spot[0], spot[1] + lift, spot[2] };
+        if (!FloorBelow(from, SpawnReach, ground))
+        {
+          strncpy_s(why, whySize, "No floor in front of what the camera looks at", _TRUNCATE);
+          return false;
+        }
+      }
+    }
+    else
+    {
+      float faith[3];
+      if (soldier < 0x10000 || !EntityPlace(soldier, faith))
+      {
+        strncpy_s(why, whySize, "Faith isn't found", _TRUNCATE);
+        return false;
+      }
+      bool alongLook = false;
+      float dx = camera[0] - faith[0], dz = camera[2] - faith[2], dl = sqrtf(dx * dx + dz * dz);
+      if (dl < 0.2f)
+      {
+        // (the camera on her: in front of where it looks)
+        alongLook = true;
+        dx = look[0];
+        dz = look[2];
+        dl = sqrtf(dx * dx + dz * dz);
+        if (dl < 1e-3f)
+        {
+          dx = 0.f;
+          dz = 1.f;
+          dl = 1.f;
+        }
+      }
+      dx /= dl;
+      dz /= dl;
+      char const* way = alongLook ? "in front of her (where the camera looks)" : "towards the camera";
+      // The way from her out to the spot and its body's room past it, at her knees and chest (0.5 and 1.3 m): out from
+      // SpawnFaithSelf (the spot brought in before the first thing solid), and back in to her middle from short of
+      // that (or from past the spot): what that touches farther from her middle than her own body is in the way.
+      // Her own body at each height, as ProbeSelf does for a held one (4 rays from 0.8 m to her middle): 3 or more
+      // reaching it untouched, the sweeps don't hit her there (anything past 0.1 m counts); 3 or more touching 0.1 -
+      // 0.55 m from it, her body ends at the farthest of those within 5 cm of the nearest (+ 2 cm); else it can't be
+      // told (anything within SpawnFaithSelf is left out). A thing she's pressed against can't be told from her own
+      // body that way.
+      const float reach = SpawnFaithGap + SpawnBodyRadius + SpawnSkin;
+      const float ways[4][2] = { { 1.f, 0.f }, { -1.f, 0.f }, { 0.f, 1.f }, { 0.f, -1.f } };
+      float gap = SpawnFaithGap, nearest = -1.f, inside = -1.f;
+      for (float height : { 0.5f, 1.3f })
+      {
+        float middle[3] = { faith[0], faith[1] + height, faith[2] };
+        int clear = 0, band = 0;
+        float bandHits[4], bandNearest = 1.f;
+        for (int k = 0; k < 4; ++k)
+        {
+          float from[3] = { middle[0] + ways[k][0] * 0.8f, middle[1], middle[2] + ways[k][1] * 0.8f };
+          float f = RayFree(from, middle);
+          float d = 0.8f * (1.f - f);
+          if (f >= 1.f)
+            ++clear;
+          else if (d >= 0.1f && d <= SpawnFaithSelf)
+          {
+            bandHits[band++] = d;
+            bandNearest = (std::min)(bandNearest, d);
+          }
+        }
+        // (her body: the in-band hits within 5 cm of the nearest, as she may stand off her place's middle by a little;
+        // something more than that past her nearest surface is still in the way)
+        float bandTop = bandNearest;
+        for (int k = 0; k < band; ++k)
+          if (bandHits[k] - bandNearest <= 0.05f)
+            bandTop = (std::max)(bandTop, bandHits[k]);
+        float self = clear >= 3 ? 0.1f : band >= 3 ? bandTop + 0.02f : SpawnFaithSelf;
+        float nearHer[3] = { faith[0] + dx * SpawnFaithSelf, faith[1] + height, faith[2] + dz * SpawnFaithSelf };
+        float outer[3] = { faith[0] + dx * reach, faith[1] + height, faith[2] + dz * reach };
+        float outward = RayFree(nearHer, outer);
+        float from = reach;
+        if (outward < 1.f)
+        {
+          float e = SpawnFaithSelf + (reach - SpawnFaithSelf) * outward;
+          gap = (std::min)(gap, e - SpawnBodyRadius - SpawnSkin);
+          nearest = nearest < 0.f ? e : (std::min)(nearest, e);
+          from = (std::max)(SpawnFaithSelf, e - 0.02f);
+        }
+        float start[3] = { faith[0] + dx * from, faith[1] + height, faith[2] + dz * from };
+        float inward = RayFree(start, middle);
+        float touch = from * (1.f - inward);
+        if (inward < 1.f && touch > self)
+          inside = inside < 0.f ? touch : (std::min)(inside, touch);
+      }
+      if (inside >= 0.f)
+      {
+        _snprintf_s(why, whySize, _TRUNCATE, "No room next to Faith %s (something solid within %.2f m of her middle)", way,
+          inside);
+        return false;
+      }
+      if (gap < SpawnFaithMin)
+      {
+        _snprintf_s(why, whySize, _TRUNCATE, "No room next to Faith %s (something solid %.1f m from her)", way, nearest);
+        return false;
+      }
+      float spot[3] = { faith[0] + dx * gap, faith[1], faith[2] + dz * gap };
+      float from[3] = { spot[0], spot[1] + 1.f, spot[2] };
+      if (!FloorBelow(from, 4.f, ground))
+      {
+        _snprintf_s(why, whySize, _TRUNCATE, "No floor %.1f m from Faith %s", gap, way);
+        return false;
+      }
+    }
+    if (!BodyRoom(ground, why, whySize))
+      return false;
+    float fx = camera[0] - ground[0], fz = camera[2] - ground[2], fl = sqrtf(fx * fx + fz * fz);
+    if (fl < 0.2f)
+    {
+      fx = -look[0];
+      fz = -look[2];
+      fl = sqrtf(fx * fx + fz * fz);
+      if (fl < 1e-3f)
+      {
+        fx = 0.f;
+        fz = 1.f;
+        fl = 1.f;
+      }
+    }
+    memcpy(place, ground, sizeof(ground));
+    facing[0] = fx / fl;
+    facing[1] = fz / fl;
+    return true;
+  }
+
+  // Two standing there: nearer than apart sideways, their heights overlapping
+  bool PlacesTouch(float const* a, float const* b, float apart)
+  {
+    float dx = a[0] - b[0], dz = a[2] - b[2];
+    return dx * dx + dz * dz < apart * apart && fabsf(a[1] - b[1]) < SpawnBodyTop;
+  }
+
+  // The places live and queued ones have
+  void SpawnPlacesUsed(std::vector<DirectX::XMFLOAT3>& out)
+  {
+    out.clear();
+    for (pose_spawn::Info const& info : g_SpawnRowsNow)
+      if (info.State != pose_spawn::State_Failed && info.State != pose_spawn::State_Gone &&
+          info.State != pose_spawn::State_TakingOut)
+        out.push_back(DirectX::XMFLOAT3(info.Wanted));
+  }
+
+  bool PlaceUsed(std::vector<DirectX::XMFLOAT3> const& used, float const* place)
+  {
+    return std::any_of(used.begin(), used.end(), [place](DirectX::XMFLOAT3 const& u) {
+      return PlacesTouch(&u.x, place, SpawnApart); });
+  }
+
+  // The nearest free place with a floor and a body's room on the rings round place, with nothing solid between, not on
+  // Faith (faith: where she is, null not known). 1: place moved there; 0: none; -1: SpawnSweeps made, next to go on from
+  int SpreadSpawn(float* place, float const* faith, int& next)
+  {
+    std::vector<DirectX::XMFLOAT3> used;
+    SpawnPlacesUsed(used);
+    auto taken = [&](float const* at) {
+      return (faith && PlacesTouch(at, faith, SpawnFaithMin)) || PlaceUsed(used, at);
+    };
+    float chest[3] = { place[0], place[1] + 1.f, place[2] };
+    int sweeps = 0;
+    for (; next < 3 * SpawnRings * (SpawnRings + 1); ++next)
+    {
+      int ring = 1, k = next;
+      while (k >= 6 * ring)
+        k -= 6 * ring++;
+      float a = k * 6.2831853f / (6 * ring), r = SpawnRing * ring;
+      float from[3] = { chest[0] + r * cosf(a), chest[1], chest[2] + r * sinf(a) };
+      float at[3] = { from[0], place[1], from[2] }, ground[3];
+      char why[200];
+      if (taken(at))   // (no sweep for it)
+        continue;
+      if (sweeps + 2 > SpawnSweeps)
+        return -1;
+      ++sweeps;
+      if (RayFree(chest, from) < 1.f)
+        continue;
+      ++sweeps;
+      if (!FloorBelow(from, 2.f, ground) || taken(ground))
+        continue;
+      if (sweeps + SpawnBodySweeps > SpawnSweeps)
+        return -1;
+      sweeps += SpawnBodySweeps;
+      if (!BodyRoom(ground, why, sizeof(why)) || taken(ground))
+        continue;
+      memcpy(place, ground, sizeof(ground));
+      return 1;
+    }
+    return 0;
+  }
+
+  // False: the rings round its place are still looked at (the next frame goes on)
+  bool AskSpawn(__int64 soldier)
+  {
+    SpawnRingLook& rings = g_SpawnRingLook;
+    float place[3], facing[2], moved = 0.f;
+    bool onAnother = false, allSeen = false;
+    char why[200];
+    ULONGLONG now = GetTickCount64();
+    if (rings.On && now - rings.At > SpawnRingGapMs)
+    {
+      rings.On = false;
+      _snprintf_s(g_SpawnMessage, sizeof(g_SpawnMessage), _TRUNCATE, "Not %s: no frame for over %.0f s while its place was looked "
+        "for (a loading screen?): ask again", g_SpawnAskTakeIt ? "taken" : "spawned", SpawnRingGapMs / 1000.0);
+      return true;
+    }
+    rings.At = now;
+    if (!rings.On)
+    {
+      g_SpawnMessage[0] = 0;
+      if (!SpawnPlace(soldier, g_SpawnWhere, place, facing, why, sizeof(why)))
+      {
+        _snprintf_s(g_SpawnMessage, sizeof(g_SpawnMessage), _TRUNCATE, "Not %s: %s", g_SpawnAskTakeIt ? "taken" : "spawned", why);
+        return true;
+      }
+      std::vector<DirectX::XMFLOAT3> used;
+      SpawnPlacesUsed(used);
+      float faith[3];
+      bool onFaith = soldier >= 0x10000 && EntityPlace(soldier, faith) && PlacesTouch(place, faith, SpawnFaithMin);
+      if (onFaith || PlaceUsed(used, place))
+      {
+        rings = SpawnRingLook{ true, { place[0], place[1], place[2] }, { facing[0], facing[1] }, 0, 0, now };
+        return false;
+      }
+    }
+    else
+    {
+      float faith[3];
+      memcpy(place, rings.Place, sizeof(place));
+      memcpy(facing, rings.Facing, sizeof(facing));
+      int found = SpreadSpawn(place, soldier >= 0x10000 && EntityPlace(soldier, faith) ? faith : nullptr, rings.Next);
+      if (found < 0 && ++rings.Frames < SpawnRingFrames)
+        return false;
+      rings.On = false;
+      moved = Distance3(place, rings.Place);
+      onAnother = found <= 0;
+      allSeen = !found;
+    }
+    SpawnTrack t;
+    ClientCharactersNear(soldier, place, SpawnBeforeRadius, t.Before);
+    int n = (int)t.Before.size();
+    int id = g_SpawnAskTakeIt ? pose_spawn::Take(g_SpawnAskTemplate, place, facing, why, sizeof(why), g_SpawnAskZone[0] ?
+      g_SpawnAskZone : nullptr, g_SpawnAskSetFlags, g_SpawnAskStoryOff, g_SpawnAskLook[0] ? g_SpawnAskLook : nullptr) :
+      pose_spawn::Spawn(g_SpawnAskTemplate, place, facing, why, sizeof(why),
+      g_SpawnAskZone[0] ? g_SpawnAskZone : nullptr, pose_zones::Layer_Props, g_SpawnAskWorld[0] ? g_SpawnAskWorld : nullptr,
+      g_SpawnAskLone);
+    if (!id)
+    {
+      _snprintf_s(g_SpawnMessage, sizeof(g_SpawnMessage), _TRUNCATE, "Not %s: %s", g_SpawnAskTakeIt ? "taken" : "spawned", why);
+      return true;
+    }
+    t.Id = id;
+    t.Take = g_SpawnTake;
+    t.GameOwn = g_SpawnAskTakeIt;
+    // (a look kind's, 2026-11-29)
+    int look = g_SpawnAskTakeIt && g_SpawnAskLook[0] ? SpawnLookOf(g_SpawnAskLook) : -1;
+    if (look >= 0)
+      _snprintf_s(g_SpawnMessage, sizeof(g_SpawnMessage), _TRUNCATE, "Take #%d is asked: %s, to be dressed in %s by %s", id,
+        SpawnShortName(g_SpawnAskTemplate), pose_spawn_catalog::Looks[look].Ccd, pose_spawn_catalog::Looks[look].Entity);
+    if (g_SpawnAskLookOf[0])
+    {
+      char const* slash = strrchr(g_SpawnAskTemplate, '/');
+      util::log::Write("Pose: spawn #%d: %s asked as the look-alike of %s (%s)", id, slash ? slash + 1 : g_SpawnAskTemplate,
+        g_SpawnAskLookOf, g_SpawnAskLookDiff ? g_SpawnAskLookDiff : "");
+      _snprintf_s(g_SpawnMessage, sizeof(g_SpawnMessage), _TRUNCATE, "Spawn #%d is asked as the look-alike of %s: %s", id,
+        g_SpawnAskLookOf, g_SpawnAskLookDiff ? g_SpawnAskLookDiff : "");
+    }
+    size_t used = strlen(g_SpawnMessage);
+    if (onAnother && allSeen)
+      _snprintf_s(g_SpawnMessage + used, sizeof(g_SpawnMessage) - used, _TRUNCATE, "%sPut right where Faith or another is: no "
+        "free place found within %.0f m of it", used ? ". " : "", SpawnRings * SpawnRing);
+    else if (onAnother)
+      _snprintf_s(g_SpawnMessage + used, sizeof(g_SpawnMessage) - used, _TRUNCATE, "%sPut right where Faith or another is: no "
+        "free place found in time", used ? ". " : "");
+    else if (moved > 0.f)
+      _snprintf_s(g_SpawnMessage + used, sizeof(g_SpawnMessage) - used, _TRUNCATE, "%sPut %.1f m from the place asked: Faith or "
+        "another is there or asked there", used ? ". " : "", moved);
+    if (n)
+      util::log::Write("Pose: spawn #%d: %d character%s stood within %.0f m of its place when it was asked (none of them is "
+        "taken for it)", id, n, n == 1 ? "" : "s", SpawnBeforeRadius);
+    g_SpawnTracks.push_back(std::move(t));
+    return true;
+  }
+
+  // Its body no longer switched on by the tools: switched off again (if switchOff, and the game didn't switch it
+  // meanwhile) or just let go of (the character going or gone)
+  void StopForcing(SpawnTrack& t, bool switchOff)
+  {
+    if (t.ForcedBody)
+      util::hooks::ReleaseBodyUpdate(t.ForcedBody, switchOff);
+    t.ForcedBody = 0;
+  }
+
+  // Its pose let go (as gone: it's about to be taken out), its body no longer switched on
+  void LetSpawnPoseGo(SpawnTrack& t, char const* why)
+  {
+    // (a taken one, the game's own, lives on: its bones put back, its body handed back as the game had it)
+    pose_spawn::Info info;
+    bool taken = pose_spawn::Get(t.Id, info) && info.Taken;
+    if (t.Client)
+      for (int i = 0; i < MaxHeld; ++i)
+        if (g_Held[i].Used && g_Held[i].Entity == t.Client && !(taken && g_Held[i].Restoring))
+          Release(g_Held[i], why, !taken);
+    // (a taken one: its body kept switched on, and its client copy kept, till the game's pass has put its bones back;
+    // KeepSpawns hands it back then)
+    if (!taken)
+    {
+      StopForcing(t, false);
+      t.Client = 0;
+    }
+  }
+
+  // A body's (animatable + 0x70) always-update byte, the one the game's switch sets: 1 on, 0 off, -1 unreadable
+  int AlwaysUpdateByte(__int64 body)
+  {
+    __try
+    {
+      return *(BYTE const*)(body + BodyAlwaysUpdateOffset) ? 1 : 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return -1;
+    }
+  }
+
+  bool HeldEntity(__int64 entity, bool letGoToo)
+  {
+    for (int k = 0; k < MaxHeld; ++k)
+      if (g_Held[k].Used && (letGoToo || !g_Held[k].Restoring) && g_Held[k].Entity == entity)
+        return true;
+    return false;
+  }
+
+  // now - stamp, 0 for a stamp later than now: the server's thread stamps PlacedAt with its own clock read, maybe
+  // after Update read now, and now - PlacedAt then wrapped to about 1.8e19 ms (the review of round 3.4, the check of
+  // FINAL 4)
+  ULONGLONG Since(ULONGLONG now, ULONGLONG stamp)
+  {
+    return now > stamp ? now - stamp : 0;
+  }
+
+  void FindSpawnClient(SpawnTrack& t, pose_spawn::Info const& info, __int64 soldier, ULONGLONG now)
+  {
+    if (now - t.LookedAt < SpawnLookEveryMs)
+      return;
+    t.LookedAt = now;
+    std::vector<__int64> nearby;
+    ClientCharactersNear(soldier, info.Place, SpawnMatch, nearby);
+    __int64 best = 0;
+    float bestDistance = SpawnMatch;
+    for (__int64 e : nearby)
+    {
+      if (std::find(t.Before.begin(), t.Before.end(), e) != t.Before.end() || TrackOfClient(e))
+        continue;
+      float p[3];
+      if (!EntityPlace(e, p))
+        continue;
+      float d = Distance3(p, info.Place);
+      if (d <= bestDistance)
+      {
+        bestDistance = d;
+        best = e;
+      }
+    }
+    if (best)
+    {
+      t.Client = best;
+      t.ClientVTable = ReadVTable(best);
+      t.FoundAt = t.SettleFrom = now;
+      t.Note[0] = 0;
+      if (info.Taken)
+        pose_spawn::TakeClientLate(t.Id, best);   // (held in place too)
+      pose_spawn::SpawnClient(t.Id, best);        // (the next queued one may start; a lone spawn's bundle waits for it)
+      // (its pose taken by hand already: taken)
+      t.Taken = HeldEntity(best, true);
+      util::log::Write("Pose: spawn #%d: its client copy 0x%I64X found %.2f m from its server character 0x%I64X, %.1f s after "
+        "it was put in place%s", t.Id, best, bestDistance, info.Server, Since(now, info.PlacedAt) / 1000.0,
+        t.Taken ? " (its pose held already)" : "");
+      return;
+    }
+    ULONGLONG from = (std::max)(info.PlacedAt, t.FindFrom);
+    if (!t.GaveUp && Since(now, from) > SpawnFindMs)
+    {
+      t.GaveUp = true;
+      pose_spawn::SpawnClient(t.Id, 0);            // (a lone spawn's: its let-go waits 5 s after its server copy goes)
+      _snprintf_s(t.Note, sizeof(t.Note), _TRUNCATE, "Its client copy wasn't found within %.1f m of it: its Take button "
+        "looks again", SpawnMatch);
+      util::log::Warning("Pose: spawn #%d: no client character within %.1f m of its server character 0x%I64X (%.1f %.1f %.1f) "
+        "%.0f s after it was looked for", t.Id, SpawnMatch, info.Server, info.Place[0], info.Place[1], info.Place[2],
+        SpawnFindMs / 1000.0);
+    }
+  }
+
+  // A taken one, found (State_Found): its client copy where the game has it, before it's moved; one a replay or a Dash
+  // ghost poses is left as it is (the server's told: it isn't moved)
+  const ULONGLONG TakeMatchMs = 1500;
+  void MatchTakenClient(SpawnTrack& t, pose_spawn::Info const& info, __int64 soldier, ULONGLONG now)
+  {
+    if (t.ClientSaid)
+      return;
+    if (!t.FoundLookFrom)
+      t.FoundLookFrom = now;
+    if (now - t.LookedAt < SpawnLookEveryMs)
+      return;
+    t.LookedAt = now;
+    std::vector<__int64> nearby;
+    ClientCharactersNear(soldier, info.Origin, SpawnMatch, nearby);
+    __int64 best = 0;
+    float bestDistance = SpawnMatch;
+    for (__int64 e : nearby)
+    {
+      if (TrackOfClient(e))
+        continue;
+      float p[3];
+      if (!EntityPlace(e, p))
+        continue;
+      float d = Distance3(p, info.Origin);
+      if (d <= bestDistance)
+      {
+        bestDistance = d;
+        best = e;
+      }
+    }
+    if (best)
+    {
+      __int64 animatable = 0;
+      LiveSlot slot{};
+      if (BodySlot(best, CharacterBodyOffset, animatable, slot))
+      {
+        __int64 entry = OverrideIn(slot);
+        if (entry == -1 && now - t.FoundLookFrom < TakeMatchMs)
+          return;   // (its slot unreadable this frame: looked at again)
+        if (entry != 0 && entry != -1)
+        {
+          bool ours = false;
+          for (int i = 0; i < MaxHeld; ++i)
+            ours = ours || (g_Held[i].Used && IsOurs(g_Held[i].Body, entry));
+          if (!ours)
+          {
+            pose_spawn::TakeClient(t.Id, -1);
+            t.ClientSaid = true;
+            util::log::Write("Pose: take #%d: its client copy 0x%I64X is posed by a replay or a Dash ghost: it's left as it is",
+              t.Id, best);
+            return;
+          }
+        }
+      }
+      t.Client = best;
+      t.ClientVTable = ReadVTable(best);
+      t.PreMatched = true;
+      t.FoundAt = now;
+      t.Taken = HeldEntity(best, true);
+      t.Before.erase(std::remove(t.Before.begin(), t.Before.end(), best), t.Before.end());
+      pose_spawn::TakeClient(t.Id, 1, best);
+      t.ClientSaid = true;
+      util::log::Write("Pose: take #%d: its client copy 0x%I64X found %.2f m from where the game has it, before it's moved",
+        t.Id, best, bestDistance);
+      return;
+    }
+    if (now - t.FoundLookFrom > TakeMatchMs)
+    {
+      pose_spawn::TakeClient(t.Id, 0);
+      t.ClientSaid = true;
+      util::log::Write("Pose: take #%d: no client character within %.1f m of where the game has it (%.1f %.1f %.1f): looked "
+        "for where it's put", t.Id, SpawnMatch, info.Origin[0], info.Origin[1], info.Origin[2]);
+    }
+  }
+
+  void GiveUpTaking(SpawnTrack& t, char const* reason, bool offNote = true)
+  {
+    t.GaveUp = true;
+    _snprintf_s(t.Note, sizeof(t.Note), _TRUNCATE, "Its pose isn't taken: %s", reason);
+    util::log::Warning("Pose: spawn #%d (client 0x%I64X): its pose isn't taken: %s%s", t.Id, t.Client, reason,
+      offNote && t.GameOffCount ? " (the game switched its body off again meanwhile)" : "");
+  }
+
+  void TakeSpawn(SpawnTrack& t, __int64 soldier, ULONGLONG now)
+  {
+    if (now - t.SettleFrom < SpawnSettleMs || now - t.TakeTriedAt < SpawnLookEveryMs)
+      return;
+    t.TakeTriedAt = now;
+    // (all held: given up, so one let go stays free for another; one being let go is waited for, not one whose body the
+    // game doesn't animate)
+    bool free = false, soon = false;
+    for (Held const& h : g_Held)
+    {
+      free = free || !h.Used;
+      soon = soon || (h.Used && h.Restoring && !h.RestoreWaitLogged);
+    }
+    if (!free)
+    {
+      t.GaveUp = !soon;
+      _snprintf_s(t.Note, sizeof(t.Note), _TRUNCATE, soon ? "%d poses are held, one is being let go: waiting for it" :
+        "Its pose isn't taken: %d were held. With one free, its Take button takes it", MaxHeld);
+      return;
+    }
+    __int64 animatable = 0;
+    LiveSlot slot{};
+    if (!BodySlot(t.Client, CharacterBodyOffset, animatable, slot))
+    {
+      if (now - t.SettleFrom > SpawnSettleMs + SpawnForceWaitMs)
+        GiveUpTaking(t, "its pose slot isn't found");
+      return;
+    }
+    int animated = AnimatedByGame(animatable);
+    if (animated < 0)
+      return;
+    if (animated == 0)
+    {
+      __int64 body = animatable + BodyUpdateOffset;
+      if (util::hooks::IsBodyDead(body))
+      {
+        GiveUpTaking(t, "it's dead (the game switched its body off)", false);
+        return;
+      }
+      if (!util::hooks::BodySwitchHooked())
+      {
+        GiveUpTaking(t, "the game doesn't animate it now (far from Faith?), and the tools' switch for that isn't hooked "
+          "(see CT.log)");
+        return;
+      }
+      if (!t.ForceSince)
+        t.ForceSince = now;
+      if (now - t.ForceSince > SpawnForceWaitMs)
+      {
+        char reason[200];
+        if (t.GameOffCount && !t.ForcedBody)
+          _snprintf_s(reason, sizeof(reason), _TRUNCATE, "the game switched its body off again (%d time%s) before it could "
+            "be taken", t.GameOffCount, t.GameOffCount == 1 ? "" : "s");
+        else if (t.GameOffCount)
+          _snprintf_s(reason, sizeof(reason), _TRUNCATE, "the game doesn't animate it even switched on again (the game "
+            "switched it off %d time%s before)", t.GameOffCount, t.GameOffCount == 1 ? "" : "s");
+        else
+          strcpy_s(reason, "the game doesn't animate it even switched on");
+        GiveUpTaking(t, reason, false);
+        return;
+      }
+      if (!t.ForcedBody && now >= t.ForceAgainAt)
+      {
+        if (util::hooks::ForceBodyUpdate(body))
+        {
+          t.ForcedBody = body;
+          if (++t.ForceCount == 1)
+            util::log::Write("Pose: spawn #%d (client 0x%I64X): the game doesn't animate its body (far from Faith?): "
+              "switched on", t.Id, t.Client);
+        }
+        else
+          GiveUpTaking(t, "the game doesn't animate it now, and it isn't one the game's distance switch turned off (so it "
+            "isn't switched on)");
+      }
+      return;
+    }
+    // (animated: the switch-on time-out counts unbroken time not animated only)
+    t.ForceSince = 0;
+    Candidate c{};
+    c.Entity = t.Client;
+    c.VTable = ReadVTable(t.Client);
+    c.Animatable = animatable;
+    c.Kind = Kind_Person;
+    c.Bones = slot.Bones;
+    c.Skeleton = SkeletonOf(animatable, slot, g_Body, c.Cant);
+    c.Animated = animated;
+    if (c.Skeleton < 0)
+    {
+      GiveUpTaking(t, "its skeleton isn't known (CT.log says what was read of it)");
+      return;
+    }
+    if (c.Cant != Cant_No)
+    {
+      GiveUpTaking(t, c.Cant == Cant_NoRoot ? "its bones don't hang on one bone" : c.Cant == Cant_RootUnanimated ?
+        "the game animates no main bone of it" : "its bones can't be posed");
+      return;
+    }
+    __int64 entry = OverrideIn(slot);
+    if (entry == -1)
+      return;   // (its slot unreadable this frame: tried again)
+    if (entry != 0)
+    {
+      for (int i = 0; i < MaxHeld; ++i)
+        if (g_Held[i].Used && IsOurs(g_Held[i].Body, entry))
+        {
+          t.Taken = true;   // (held already: the Pose window's own)
+          t.Note[0] = 0;
+          return;
+        }
+      GiveUpTaking(t, "a replay or a Dash ghost poses it");
+      return;
+    }
+    if (now - t.SettleFrom < SpawnSettleMs + (t.Pressed ? SpawnLidsPressedMs : SpawnLidsMs) &&
+        LidsTurned(c.Skeleton, slot.Local) > SpawnLidsShut)
+      return;
+    Take(c, soldier);
+    if (HeldEntity(t.Client, false))
+    {
+      float away;
+      t.Taken = true;
+      t.FarFace = !FaceNear(t.Client, c.Skeleton, away);
+      strcpy_s(t.Note, t.FarFace ? "Its face may be off: it was taken about 10 m or more from the camera, or out of view. Let "
+        "it go and press Take nearer to it" : "");
+      util::log::Write("Pose: spawn #%d: its pose taken (client 0x%I64X, %.1f s after its client copy was found%s)", t.Id,
+        t.Client, (now - t.FoundAt) / 1000.0, t.ForceCount ? ", its body switched on by the tools" : "");
+      return;
+    }
+    GiveUpTaking(t, "Take refused it (CT.log says why)");
+  }
+
+  // Who stands near the places of those not made yet (a queued one may start past others that wait, and be made within one
+  // server update): one look for them all. A take being brought in isn't read again: the game's own may be near its place
+  void LookBefore(__int64 soldier, ULONGLONG now)
+  {
+    if (now - g_SpawnBeforeAt < SpawnLookEveryMs)
+      return;
+    std::vector<std::pair<SpawnTrack*, float const*>> rows;   // (and the place each was asked for)
+    float reach = 0.f;
+    for (SpawnTrack& t : g_SpawnTracks)
+    {
+      pose_spawn::Info const* info = SpawnRowOf(t.Id);
+      if (!info || (info->State != pose_spawn::State_Queued && (info->State != pose_spawn::State_Asking || info->Taken)))
+        continue;
+      rows.push_back({ &t, info->Wanted });
+      reach = (std::max)(reach, Distance3(info->Wanted, rows[0].second));
+    }
+    if (rows.empty())
+      return;
+    g_SpawnBeforeAt = now;
+    std::vector<__int64> people;
+    std::vector<DirectX::XMFLOAT3> places;
+    ClientCharactersNear(soldier, rows[0].second, reach + SpawnBeforeRadius, people, &places);
+    for (auto const& row : rows)
+    {
+      row.first->Before.clear();
+      for (size_t i = 0; i < people.size(); ++i)
+        if (Distance3(&places[i].x, row.second) <= SpawnBeforeRadius)
+          row.first->Before.push_back(people[i]);
+    }
+  }
+
+  // Every frame on the game's thread (Update, under g_Mutex)
+  void KeepSpawns(__int64 soldier, ULONGLONG now)
+  {
+    // Where the real Faith is, for a mission world's gates (replay_assetlog's: 60 m beyond its player triggers to ask,
+    // 30 m to keep): her soldier's place as "next to Faith" reads it (EntityPlace: its components' place row; the
+    // soldier is CameraManager's GetPlayerSoldier, GetPlayerTransform's path; that its slot 24 copies this very row isn't
+    // checked [inferred from the server characters' getTransform])
+    {
+      float faith[3];
+      bool known = soldier >= 0x10000 && EntityPlace(soldier, faith);
+      replay_assetlog::SetPoseFaithPlace(known, known ? faith : nullptr);
+    }
+    if (!pose_spawn::IsAvailable())
+      return;
+    pose_spawn::Watch(g_SpawnShownAt && now - g_SpawnShownAt <= SpawnShownMs);
+    // (Remove all: an ask still looking for its place is dropped too)
+    bool removeAll = std::find(g_SpawnRemoves.begin(), g_SpawnRemoves.end(), -1) != g_SpawnRemoves.end();
+    if (removeAll)
+      g_SpawnRingLook.On = false;
+    if (g_SpawnAsk && (removeAll || AskSpawn(soldier)))
+    {
+      g_SpawnAsk = false;
+      g_SpawnAskZone[0] = 0;   // (taken with this ask only)
+      g_SpawnAskTakeIt = false;
+      g_SpawnAskSetFlags = 0;
+      g_SpawnAskStoryOff = false;
+      g_SpawnAskLookOf[0] = 0;
+      g_SpawnAskLookDiff = nullptr;
+      g_SpawnAskWorld[0] = 0;
+      g_SpawnAskLook[0] = 0;
+      g_SpawnAskLone = -1;
+    }
+    if (!g_SpawnRemoves.empty())
+    {
+      std::vector<int> removes;
+      removes.swap(g_SpawnRemoves);
+      for (int id : removes)
+      {
+        for (SpawnTrack& t : g_SpawnTracks)
+          if (id == -1 || t.Id == id)
+            LetSpawnPoseGo(t, "its spawned character removed");
+        if (id == -1)
+          pose_spawn::RemoveAll();
+        else
+          pose_spawn::Remove(id);
+      }
+    }
+    pose_spawn::List(g_SpawnRowsNow);
+    // (one destroyed isn't near any more: a spawn's client copy may be made at its address)
+    std::vector<__int64> gone;
+    util::hooks::ClientCharactersGone(!g_SpawnTracks.empty(), gone);
+    if (!gone.empty())
+      for (SpawnTrack& t : g_SpawnTracks)
+        t.Before.erase(std::remove_if(t.Before.begin(), t.Before.end(), [&gone](__int64 e) {
+          return std::find(gone.begin(), gone.end(), e) != gone.end(); }), t.Before.end());
+    LookBefore(soldier, now);
+    // Its Take button (or Take pose on its client copy in the list): taken now, its client copy looked for again
+    if (!g_SpawnTakes.empty())
+    {
+      std::vector<int> takes;
+      takes.swap(g_SpawnTakes);
+      for (int id : takes)
+        if (SpawnTrack* t = TrackOf(id))
+        {
+          t->Take = true;
+          t->GaveUp = false;
+          t->Note[0] = 0;
+          t->ForceSince = 0;
+          t->ForceCount = 0;
+          t->GameOffCount = 0;
+          t->TakeTriedAt = 0;
+          t->FindFrom = now;
+          t->Taken = t->Client && HeldEntity(t->Client, true);
+          t->Pressed = t->Client != 0;
+          if (t->Client)
+            t->SettleFrom = now - SpawnSettleMs;
+        }
+    }
+    for (size_t i = 0; i < g_SpawnTracks.size();)
+    {
+      SpawnTrack& t = g_SpawnTracks[i];
+      pose_spawn::Info const* row = SpawnRowOf(t.Id);
+      if (!row)
+      {
+        // Forgotten (failed or gone, out of the list)
+        if (t.Client)
+          for (int k = 0; k < MaxHeld; ++k)
+            if (g_Held[k].Used && !g_Held[k].Restoring && g_Held[k].Entity == t.Client)
+              Release(g_Held[k], "its spawned character is out of the list", !t.GameOwn);
+        StopForcing(t, false);
+        g_SpawnTracks.erase(g_SpawnTracks.begin() + i);
+        continue;
+      }
+      pose_spawn::Info const& info = *row;
+      ++i;
+      if ((info.State == pose_spawn::State_Failed || info.State == pose_spawn::State_Gone ||
+           info.State == pose_spawn::State_TakingOut) && !info.Alive)
+      {
+        // Going or gone: nothing of the tools' on its client copy any more
+        if (t.Client)
+          for (int k = 0; k < MaxHeld; ++k)
+            if (g_Held[k].Used && g_Held[k].Entity == t.Client)
+              Release(g_Held[k], info.Taken ? "its taken character went (the game took it out)" : "its spawned character went",
+                true);
+        StopForcing(t, false);
+        t.Client = 0;
+        continue;
+      }
+      // A taken one the game still has, being given back or let go to it: its pose let go with its bones put back, its
+      // body kept switched on till the game's pass has done that, then handed back
+      if (info.Taken && (info.State == pose_spawn::State_GivingBack || info.State == pose_spawn::State_Failed ||
+          info.State == pose_spawn::State_Gone))
+      {
+        bool letting = false;
+        if (t.Client)
+          for (int k = 0; k < MaxHeld; ++k)
+            if (g_Held[k].Used && g_Held[k].Entity == t.Client)
+            {
+              if (!g_Held[k].Restoring)
+                Release(g_Held[k], "its taken character is let go to the game", false);
+              letting = letting || (g_Held[k].Used && g_Held[k].Restoring);
+            }
+        if (!letting)
+        {
+          StopForcing(t, true);
+          t.Client = 0;
+        }
+        continue;
+      }
+      // A taken one, found: its client copy matched before it's moved
+      if (info.Taken && info.State == pose_spawn::State_Found)
+      {
+        MatchTakenClient(t, info, soldier, now);
+        continue;
+      }
+      if (info.State != pose_spawn::State_Placed)
+        continue;
+      if (t.Client && ReadVTable(t.Client) != t.ClientVTable)
+      {
+        util::log::Warning("Pose: spawn #%d: its client copy 0x%I64X isn't the one it was any more", t.Id, t.Client);
+        StopForcing(t, false);
+        t.Client = 0;
+        t.Taken = false;
+        // (looked for again from now: before, the search counted from when it was put in place and gave up at once, its
+        // line saying "15 s after it was looked for": CT.log 2026-11-22 22:15:12)
+        t.FindFrom = now;
+        // (its take given up: found again, taken by its Take button only)
+        t.Take = t.Take && !t.GaveUp;
+        t.GaveUp = false;
+        t.Knife = false;
+        t.KnifeFrom = 0;
+      }
+      // A taken one's client copy matched before it was moved: used once it's seen where it was put (two people can stand
+      // close where the game had them), else looked for there as a spawn's is
+      if (info.Taken && t.Client && t.PreMatched && !t.PlaceChecked)
+      {
+        float p[3];
+        if (EntityPlace(t.Client, p) && Distance3(p, info.Place) <= SpawnMatch)
+        {
+          t.PlaceChecked = true;
+          t.SettleFrom = now;
+          util::log::Write("Pose: take #%d: its client copy 0x%I64X is where it was put (%.2f m from its server character)",
+            t.Id, t.Client, Distance3(p, info.Place));
+        }
+        else if (Since(now, info.PlacedAt) > SpawnFindMs)
+        {
+          util::log::Warning("Pose: take #%d: the client copy matched where the game had it (0x%I64X) isn't where it was put "
+            "%.0f s after: looked for there instead", t.Id, t.Client, SpawnFindMs / 1000.0);
+          StopForcing(t, false);
+          t.Client = 0;
+          t.PreMatched = false;
+          t.Taken = false;
+          t.FindFrom = now;
+        }
+        continue;
+      }
+      if (!t.Client)
+      {
+        if (!t.GaveUp)
+          FindSpawnClient(t, info, soldier, now);
+        continue;
+      }
+      bool held = HeldEntity(t.Client, true), posing = HeldEntity(t.Client, false);
+      // Taken by hand (Take pose in the list)
+      if (held && !t.Taken)
+      {
+        t.Taken = true;
+        t.Note[0] = 0;
+      }
+      if (t.FarFace && !held)
+      {
+        t.FarFace = false;
+        t.Note[0] = 0;
+      }
+      // Switched off again by the game (its distance switch): on again after SpawnForceAgainMs while it's held or
+      // being taken
+      if (t.ForcedBody && util::hooks::GameSwitchedBody(t.ForcedBody))
+      {
+        // (the game's call on its switch, on or off: off when the switch's byte is 0 after it)
+        if (AlwaysUpdateByte(t.ForcedBody) == 0)
+          ++t.GameOffCount;
+        StopForcing(t, false);
+        t.ForceAgainAt = now + SpawnForceAgainMs;
+      }
+      if (posing && !t.ForcedBody && now >= t.ForceAgainAt)
+      {
+        __int64 animatable = 0;
+        LiveSlot slot{};
+        if (BodySlot(t.Client, CharacterBodyOffset, animatable, slot) && AnimatedByGame(animatable) == 0)
+        {
+          __int64 body = animatable + BodyUpdateOffset;
+          t.ForceAgainAt = now + SpawnForceAgainMs;
+          if (!util::hooks::IsBodyDead(body) && util::hooks::ForceBodyUpdate(body))
+            t.ForcedBody = body;
+        }
+      }
+      // Neither held (nor being let go: its bones' put-back pass) nor being taken: its body handed back to the game
+      bool taking = t.Take && !t.Taken && !t.GaveUp;
+      if (t.ForcedBody && !held && !taking)
+      {
+        StopForcing(t, true);
+        util::log::Write("Pose: spawn #%d (client 0x%I64X): not held: its body handed back to the game (switched off again "
+          "unless the game switched it itself)", t.Id, t.Client);
+      }
+      if (taking)
+        TakeSpawn(t, soldier, now);
+    }
+  }
+
+  // A pose let go in the menu while all were held stays free: those still being made don't take it. (the menu's ask, before
+  // it's let go)
+  void KeepLetGoFree()
+  {
+    if (std::any_of(g_Held, g_Held + MaxHeld, [](Held const& h) { return !h.Used; }))
+      return;
+    bool any = false;
+    for (SpawnTrack& t : g_SpawnTracks)
+    {
+      pose_spawn::Info const* row = SpawnRowOf(t.Id);
+      // (no row yet: asked just now)
+      if (t.Take && !t.Taken && !t.GaveUp && (!row || (row->State != pose_spawn::State_Failed && row->State !=
+          pose_spawn::State_Gone && row->State != pose_spawn::State_TakingOut && row->State != pose_spawn::State_GivingBack)))
+      {
+        t.Take = false;
+        t.Note[0] = 0;
+        any = true;
+      }
+    }
+    if (any)
+      strcpy_s(g_SpawnMessage, "The pose let go stays free: those still being made aren't posed (their Take button does it)");
+  }
+
+  // ---- A knife while its character isn't posed ----
+  //
+  // The game has the Omnistat agent's knife on a Wep_Root over 1 m from the hand in the clips a spawned one plays. So
+  // while it isn't posed the tools keep it in the right hand as they keep a posed one's weapon (KeepWeapons), only for
+  // those the tools made. Game thread. Its character and weapon are looked at again each frame before anything is
+  // written: the game destroys the client's characters on this thread too.
+  struct LooseWeapon
+  {
+    __int64 Entity;                            // its character (0: free)
+    __int64 VTable, Animatable;
+    int Hand, HandBones;                       // its RightHand, of so many bones
+    char Label[64];
+    // (as a Held has them, for KeepWeapons: World is the hand as drawn now)
+    int Bones;
+    float World[1][FloatsPerBone];
+    HeldWeapon Weapons[1];
+    int WeaponCount;
+    ULONGLONG WeaponsCheckedAt;
+  };
+  const int MaxLoose = 16;
+  LooseWeapon g_Loose[MaxLoose];               // (the game reads its override's buffers by address: never moved)
+  const ULONGLONG KnifeFindMs = 10000;
+  bool g_LooseFullSaid = false;
+
+  // why: null, its pose is taken
+  void LetGoLoose(LooseWeapon& l, bool characterThere, char const* why)
+  {
+    LetGoWeapons(l, characterThere);
+    if (why)
+      util::log::Write("Pose: %s: its %s left to the game (%s)", l.Label, l.Weapons[0].Name, why);
+    else
+      util::log::Write("Pose: %s: its %s goes with its pose now", l.Label, l.Weapons[0].Name);
+    l.Entity = 0;
+  }
+
+  // Whether its knife was kept
+  bool LetLooseGo(__int64 character)
+  {
+    for (LooseWeapon& l : g_Loose)
+      if (l.Entity && l.Entity == character)
+      {
+        LetGoLoose(l, StillThere(l.Entity, l.VTable, CharacterBodyOffset, l.Animatable), nullptr);
+        return true;
+      }
+    return false;
+  }
+
+  // Why one isn't kept now, null: it may be
+  char const* WhyNotLoose(__int64 character, __int64 animatable, bool replayBusy)
+  {
+    return HeldEntity(character, false) ? "it's posed" : replayBusy ? "a replay records or plays" : !g_WeaponsFollow ?
+      "[Pose] WeaponsFollow is off" : AlwaysUpdateByte(animatable + BodyUpdateOffset) == 0 &&
+      util::hooks::IsBodyDead(animatable + BodyUpdateOffset) ? "it's dead" : nullptr;
+  }
+
+  // Its knife looked for, and put in a free one of g_Loose
+  void FindLoose(SpawnTrack& t, bool replayBusy, ULONGLONG now)
+  {
+    __int64 animatable = 0;
+    LiveSlot slot{};
+    if (!BodySlot(t.Client, CharacterBodyOffset, animatable, slot))
+      return;
+    if (WhyNotLoose(t.Client, animatable, replayBusy))
+    {
+      // (looked for at once when that's over, but for one that has none)
+      t.KnifeLookedAt = 0;
+      if (now - t.KnifeFrom <= KnifeFindMs)
+        t.KnifeFrom = 0;
+      return;
+    }
+    if (!t.KnifeFrom)
+      t.KnifeFrom = now;
+    LooseWeapon* l = std::find_if(g_Loose, g_Loose + MaxLoose, [](LooseWeapon const& one) { return !one.Entity; });
+    bool full = l == g_Loose + MaxLoose;
+    if (now - t.KnifeLookedAt < SpawnLookEveryMs || (t.Knife ? full : now - t.KnifeFrom > KnifeFindMs))
+      return;
+    t.KnifeLookedAt = now;
+    static HeldWeapon found[MaxWeapons];
+    int count = FindWeapons(t.Client, found, MaxWeapons), k = 0;
+    weapon_grip::Grip const* g = nullptr;
+    for (; k < count; ++k)
+    {
+      WeaponName(found[k]);
+      g = weapon_grip::Of(found[k].Name);
+      if (g && weapon_grip::Never(*g))
+        break;
+    }
+    float local[FloatsPerBone], world[FloatsPerBone];
+    if (k == count || !WeaponPlace(found[k], t.Client, local, world))
+      return;
+    t.Knife = true;
+    if (full)
+    {
+      if (!g_LooseFullSaid)
+        util::log::Write("Pose: spawn #%d: its %s isn't kept in its hand: %d are already", t.Id, found[k].Name, MaxLoose);
+      g_LooseFullSaid = true;
+      return;
+    }
+    int cant = Cant_Unknown, skeleton = SkeletonOf(animatable, slot, g_Body, cant);
+    int hand = BoneByName(skeleton, "RightHand"), grip = BoneByName(skeleton, "Wep_Root");
+    static float pose[MaxBones][FloatsPerBone];
+    if (hand < 0 || grip < 0 || hand >= slot.Bones || grip >= slot.Bones ||
+        !CopyFrom(slot.World, &pose[0][0], (size_t)slot.Bones * FloatsPerBone))
+      return;
+    HeldWeapon& w = found[k];
+    if (!PutInHand(w, MadeHere(t.Client), hand, grip, Distance3(pose[hand], pose[grip]), local, world))
+      return;
+    w.Bone = 0;                                // (World's)
+    QIdentity(w.EditTurn);
+    *l = LooseWeapon{};
+    l->Entity = t.Client;
+    l->VTable = t.ClientVTable;
+    l->Animatable = animatable;
+    l->Hand = hand;
+    l->HandBones = slot.Bones;
+    _snprintf_s(l->Label, sizeof(l->Label), _TRUNCATE, "spawn #%d", t.Id);
+    l->Bones = l->WeaponCount = 1;
+    l->Weapons[0] = w;
+    if (!t.KnifeSaid)
+      util::log::Write("Pose: %s: its %s kept in its right hand while it isn't posed (the game has it %.0f cm from there)",
+        l->Label, w.Name, Distance3(pose[hand], local) * 100.f);
+    t.KnifeSaid = true;
+  }
+
+  // Every frame, after KeepSpawns (under g_Mutex)
+  void KeepLoose(ULONGLONG now, bool replayBusy, bool timeFrozen)
+  {
+    for (SpawnTrack& t : g_SpawnTracks)
+    {
+      pose_spawn::Info const* row = SpawnRowOf(t.Id);
+      if (!t.GameOwn && t.Client && row && row->State == pose_spawn::State_Placed && std::none_of(g_Loose, g_Loose + MaxLoose,
+          [&t](LooseWeapon const& l) { return l.Entity == t.Client; }))
+        FindLoose(t, replayBusy, now);
+    }
+    for (LooseWeapon& l : g_Loose)
+    {
+      if (!l.Entity)
+        continue;
+      __int64 animatable = 0;
+      LiveSlot slot{};
+      if (!TrackOfClient(l.Entity) || !StillThere(l.Entity, l.VTable, CharacterBodyOffset, l.Animatable))
+      {
+        LetGoLoose(l, false, "its character went");
+        continue;
+      }
+      if (char const* why = WhyNotLoose(l.Entity, l.Animatable, replayBusy))
+      {
+        LetGoLoose(l, true, why);
+        continue;
+      }
+      float hand[FloatsPerBone];
+      if (!BodySlot(l.Entity, CharacterBodyOffset, animatable, slot) || slot.Bones != l.HandBones ||
+          !CopyFrom(slot.World + l.Hand * FloatsPerBone, hand, FloatsPerBone))
+      {
+        LetGoLoose(l, true, "its pose can't be read");
+        continue;
+      }
+      QNorm(hand + 4);
+      memcpy(l.World[0], hand, sizeof(hand));
+      KeepWeapons(l, now, l.World, timeFrozen);
+      if (l.Weapons[0].Gone)
+        l.Entity = 0;
+    }
+    // The hook that holds weapons back stays on while one with a knife is here: on and off at each Take and Let go it
+    // stops the game's threads (g_Loose: an address no weapon has)
+    static bool s_hook = false;
+    bool knives = g_WeaponsFollow && std::any_of(g_SpawnTracks.begin(), g_SpawnTracks.end(), [](SpawnTrack const& t) {
+      return t.Knife && t.Client; });
+    if (knives != s_hook && util::hooks::PoseHoldActor((__int64)g_Loose, knives))
+      s_hook = knives;
   }
 
   // ---- Idle movement ----
@@ -3067,6 +4879,271 @@ namespace
     return memcmp(a, b, 4 * sizeof(float)) == 0;
   }
 
+  double Dot4(double const* a, double const* b)
+  {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  }
+
+  // [FLICKER] (2026-11-23) A channel (part 0 its scale, 4 its rotation, 8 its translation) as the game's frame blend
+  // makes it between a slot's two last passes (before, after: the records as they left them): after itself, or on the
+  // way from before to after (the scale and the translation: a lerp; the rotation: a lerp or slerp of before, turned
+  // towards after as the game turns it (0x142FD6898 - 0x142FD68CC), and after). Such a channel holds the tools' own pose,
+  // not the game's animation: with the full frame blend (HeldWeight) the game writes one into every held bone's record
+  // between its 30 Hz steps. The rotation is tested in an orthonormal basis of the plane of before and after, in double,
+  // with absolute limits: at most 2e-6 off that plane, and its angle from after (the quaternions' angle) from -2e-6 to
+  // before's + 2e-6 (2026-11-23, the review's F1: the 2 x 2 solve it replaced divided by the step's sin^2, so slow turns,
+  // about 2e-6 to 2e-5 rad a pass, failed about half the time in an offline float model of the game's nlerp).
+  bool FrameBlendOf(float const* r, float const* before, float const* after, int part)
+  {
+    if (SameBits(r, after))
+      return true;
+    double R[4], A[4], B[4];
+    for (int j = 0; j < 4; ++j)
+    {
+      R[j] = r[j];
+      A[j] = before[j];
+      B[j] = after[j];
+      if (!std::isfinite(R[j]) || !std::isfinite(A[j]) || !std::isfinite(B[j]))
+        return false;
+    }
+    if (part == 4)
+    {
+      if (Dot4(A, B) < 0.0)
+        for (int j = 0; j < 4; ++j)
+          A[j] = -A[j];
+      double bn = sqrt(Dot4(B, B));
+      if (!(bn > 1e-20))
+        return false;
+      double e[4], v[4];
+      for (int j = 0; j < 4; ++j)
+        e[j] = B[j] / bn;
+      double ae = Dot4(A, e), re = Dot4(R, e);
+      for (int j = 0; j < 4; ++j)
+        v[j] = A[j] - ae * e[j];
+      double vn = sqrt(Dot4(v, v));
+      double worst = 0.0;
+      if (vn < 1e-9)
+      {
+        // (before and after the same turn: r must be it)
+        for (int j = 0; j < 4; ++j)
+        {
+          double d = fabs(R[j] - re * e[j]);
+          worst = d > worst ? d : worst;
+        }
+        return re > 0.0 && worst <= 2e-6;
+      }
+      double u[4];
+      for (int j = 0; j < 4; ++j)
+        u[j] = v[j] / vn;
+      double ru = Dot4(R, u);
+      for (int j = 0; j < 4; ++j)
+      {
+        double d = fabs(R[j] - re * e[j] - ru * u[j]);
+        worst = d > worst ? d : worst;
+      }
+      if (!(worst <= 2e-6))
+        return false;
+      double angle = atan2(ru, re), most = atan2(vn, ae);
+      return angle >= -2e-6 && angle <= most + 2e-6;
+    }
+    double d[4], dd = 0.0, rd = 0.0, most = 0.0;
+    for (int j = 0; j < 4; ++j)
+    {
+      d[j] = B[j] - A[j];
+      dd += d[j] * d[j];
+      rd += (R[j] - A[j]) * d[j];
+      most = fabs(B[j]) > most ? fabs(B[j]) : most;
+    }
+    double t = dd > 1e-24 ? rd / dd : 1.0;
+    if (t < -1e-4 || t > 1.0 + 1e-4)
+      return false;
+    double worst = 0.0;
+    for (int j = 0; j < 4; ++j)
+    {
+      double e = fabs(R[j] - (A[j] + t * d[j]));
+      worst = e > worst ? e : worst;
+    }
+    return worst <= 1e-6 * (1.0 + most);
+  }
+
+  // [FLICKER] The distance from x to the triangle 0, a, b (4 coordinates, double): off the plane of a and b, and in it,
+  // in an orthonormal basis of that plane (so a thin triangle or tiny sides keep their precision); a and b on one line
+  // through 0: the segment the three span on it
+  double TriangleDistance(double const* x, double const* a, double const* b)
+  {
+    double la = sqrt(Dot4(a, a)), lb = sqrt(Dot4(b, b));
+    double const* p = la >= lb ? a : b;
+    double const* q = la >= lb ? b : a;
+    double lp = la >= lb ? la : lb;
+    if (!(lp > 0.0))
+      return sqrt(Dot4(x, x));
+    double e1[4], w[4], e2[4], rest[4];
+    for (int j = 0; j < 4; ++j)
+      e1[j] = p[j] / lp;
+    double q1 = Dot4(q, e1), x1 = Dot4(x, e1);
+    for (int j = 0; j < 4; ++j)
+      w[j] = q[j] - q1 * e1[j];
+    double lw = sqrt(Dot4(w, w));
+    if (!(lw > 1e-12 * lp))
+    {
+      double lo = q1 < 0.0 ? q1 : 0.0, hi = q1 > lp ? q1 : lp;
+      for (int j = 0; j < 4; ++j)
+        rest[j] = x[j] - x1 * e1[j];
+      double along = x1 < lo ? lo - x1 : (x1 > hi ? x1 - hi : 0.0);
+      return sqrt(Dot4(rest, rest) + along * along);
+    }
+    for (int j = 0; j < 4; ++j)
+      e2[j] = w[j] / lw;
+    double x2 = Dot4(x, e2);
+    for (int j = 0; j < 4; ++j)
+      rest[j] = x[j] - x1 * e1[j] - x2 * e2[j];
+    // In the plane: (0, 0), (lp, 0), (q1, lw), counter-clockwise (lp, lw > 0)
+    double const corner[3][2] = { { 0.0, 0.0 }, { lp, 0.0 }, { q1, lw } };
+    bool inside = true;
+    double nearest = DBL_MAX;
+    for (int s = 0; s < 3; ++s)
+    {
+      double const* from = corner[s];
+      double const* to = corner[(s + 1) % 3];
+      double dx = to[0] - from[0], dy = to[1] - from[1], px = x1 - from[0], py = x2 - from[1];
+      if (dx * py - dy * px < 0.0)
+        inside = false;
+      double dd = dx * dx + dy * dy;
+      double t = dd > 0.0 ? (px * dx + py * dy) / dd : 0.0;
+      t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+      double ex = px - t * dx, ey = py - t * dy;
+      nearest = ex * ex + ey * ey < nearest ? ex * ex + ey * ey : nearest;
+    }
+    return sqrt(Dot4(rest, rest) + (inside ? 0.0 : nearest));
+  }
+
+  // [FLICKER] How far a channel r is from the hull of a slot's last three passes (p0 the oldest, p2 the last), and the
+  // two steps between them (step0: p0 to p1, step1: p1 to p2), in double. The scale and the translation: straight. The
+  // rotation: each pass turned towards the next as the game turns step A towards B, then in the plane that touches the
+  // unit sphere at p2 (gnomonic: q / (q.e) - e, where the game's nlerps and slerps of turns are straight lines and the
+  // distances near p2 its quaternions' angles); -1 when r isn't on p2's side of the sphere (no blend of these) or a
+  // value isn't finite.
+  double MixDistance(float const* r, float const* p0, float const* p1, float const* p2, int part, double& step0,
+    double& step1)
+  {
+    step0 = step1 = 0.0;
+    double R[4], P0[4], P1[4], P2[4];
+    for (int j = 0; j < 4; ++j)
+    {
+      R[j] = r[j];
+      P0[j] = p0[j];
+      P1[j] = p1[j];
+      P2[j] = p2[j];
+      if (!std::isfinite(R[j]) || !std::isfinite(P0[j]) || !std::isfinite(P1[j]) || !std::isfinite(P2[j]))
+        return -1.0;
+    }
+    double x[4], a[4], b[4], ab[4];
+    if (part != 4)
+    {
+      for (int j = 0; j < 4; ++j)
+      {
+        x[j] = R[j] - P2[j];
+        a[j] = P1[j] - P2[j];
+        b[j] = P0[j] - P2[j];
+        ab[j] = P0[j] - P1[j];
+      }
+      step1 = sqrt(Dot4(a, a));
+      step0 = sqrt(Dot4(ab, ab));
+      return TriangleDistance(x, a, b);
+    }
+    if (Dot4(P1, P2) < 0.0)
+      for (int j = 0; j < 4; ++j)
+        P1[j] = -P1[j];
+    if (Dot4(P0, P1) < 0.0)
+      for (int j = 0; j < 4; ++j)
+        P0[j] = -P0[j];
+    double n2 = sqrt(Dot4(P2, P2));
+    if (!(n2 > 1e-20))
+      return -1.0;
+    double e[4];
+    for (int j = 0; j < 4; ++j)
+      e[j] = P2[j] / n2;
+    double re = Dot4(R, e), c1 = Dot4(P1, e), c0 = Dot4(P0, e);
+    if (!(re > 1e-6 * sqrt(Dot4(R, R))) || !(c1 > 1e-6 * sqrt(Dot4(P1, P1))))
+      return -1.0;
+    bool use0 = c0 > 1e-6 * sqrt(Dot4(P0, P0));   // (else that pass a quarter turn of the sphere off: left out)
+    for (int j = 0; j < 4; ++j)
+    {
+      x[j] = (R[j] - re * e[j]) / re;
+      a[j] = (P1[j] - c1 * e[j]) / c1;
+      b[j] = use0 ? (P0[j] - c0 * e[j]) / c0 : a[j];
+      ab[j] = b[j] - a[j];
+    }
+    step1 = sqrt(Dot4(a, a));
+    step0 = sqrt(Dot4(ab, ab));
+    return TriangleDistance(x, a, b);
+  }
+
+  // [FLICKER] (2026-11-23, the review's F2) Whether a held bone's channel (part 0, 4, 8), as it is at a pass's start,
+  // holds the tools' own pose: a mix the game's frame blend made of the slot's passes, not the game's animation.
+  //
+  // Why more than the segment of the slot's last two passes (FrameBlendOf): the game's two steps aren't always those
+  // two passes. Read in the image: the step copy (0x142FCCAED - 0x142FCCB18, the records into the step) runs on every
+  // tick, the override blend (the tools' pass) only on ticks with the pose update on (slot + 0xBC, 0x142FCC870 -
+  // 0x142FCC88B), which the temporal LOD turns off on the ticks its interval skips (read in data: about 1 tick in 6 at
+  // 30 - 60 m from the camera, 1 in 2 at 60 - 90 m; whether held people lose ticks so hasn't been seen in game).
+  // Inferred (0x142FCFB10 not decoded; that the frame blend writes the records in place isn't decoded either): that such
+  // a tick makes the last pass the older step and the records, the frame blend's last mix of the two, the newer one.
+  // The game then mixes that mix with the next pass: off the segment of the last two passes on a curved path (5.6e-6 m
+  // on a 0.1 m circle at 0.05 rad a pass in the review's model, where FrameBlendOf allows about 1.1e-6 - 1.6e-6), but
+  // inside the hull of the last three; after more such ticks a little of older passes is still carried (its weight a
+  // product of (1 - the last frame's alpha) at each). So the channel counts as the tools' when it is within the hull of
+  // the last three passes, or within 0.25 x the larger of the tools' last two steps of it (a step only between two
+  // passes with our override: a jump between the game's records and the tools' pose isn't the tools' motion), plus a
+  // float's error (2e-6 for the rotation; 1e-6 x (1 + its largest value) for the scale and the translation). Not by
+  // real time: game speed changes the ticks' spacing. (Modelled offline in the Pose harness, scenario 4e; in that model
+  // ticks without a pass between or right after Let go's put-back passes still leave part of the pose in the channels
+  // the game doesn't animate.) The model's limit (2026-11-24, the fix check's P1): with every other tick without a pass
+  // this covers the older passes' part when the last frame before a tick has an alpha of about 0.3 or more; with less
+  // (an alpha of 0.2 or less comes only below about 37 fps, if alpha is the part of the 30 Hz tick gone by [inferred]),
+  // a curved path can still be learnt as the game's at some passes (4e prints two such cases as Notes, not checked).
+  //
+  // Why it leans this way: a game channel taken for the tools' only gets its last game value put back once (at Let go;
+  // the game then animates it again) or is left out of an idle capture; the tools' channel taken for the game's would
+  // stay posed after Let go (2026-11-09, "free moved bones don't return to their original position") or feed the idle
+  // movement its own pose. After a pass whose Seen didn't hold the history is gone: see SeeBlend's settling passes.
+  // At Let go's second put-back pass the tools' last step still counts (SeenBefore2 and SeenBefore are their last two
+  // passes), so a channel the game animates slowly, within 0.25 x that step of the first put-back pass, gets its last
+  // game value for one tick; the Let go line counts it with the others of that pass. Kept (the fix check's P3): without
+  // that step, after ticks without a pass, the older passes' part would be learnt as the game's and stay posed.
+  bool ToolsMix(BlendWatch const& w, int k, unsigned int bone, float const* r, int part)
+  {
+    float const* p2 = w.Seen[k][bone] + part;
+    float const* p1 = w.SeenBefore[k][bone] + part;
+    float const* p0 = w.SeenBefore2[k][bone] + part;
+    if (FrameBlendOf(r, p1, p2, part))
+      return true;
+    double step0 = 0.0, step1 = 0.0;
+    double distance = MixDistance(r, p0, p1, p2, part, step0, step1);
+    if (distance < 0.0)
+      return false;
+    double floor = 2e-6;
+    if (part != 4)
+    {
+      double most = 0.0;
+      for (int j = 0; j < 4; ++j)
+      {
+        double m = fabs((double)r[j]);
+        m = fabs((double)p0[j]) > m ? fabs((double)p0[j]) : m;
+        m = fabs((double)p1[j]) > m ? fabs((double)p1[j]) : m;
+        m = fabs((double)p2[j]) > m ? fabs((double)p2[j]) : m;
+        most = m > most ? m : most;
+      }
+      floor = 1e-6 * (1.0 + most);
+    }
+    double carried = 0.0;
+    if (w.Ours[k][1] && w.Ours[k][2])
+      carried = step1;
+    if (w.Ours[k][0] && w.Ours[k][1] && step0 > carried)
+      carried = step0;
+    return distance <= floor + 0.25 * carried;
+  }
+
   // Inside the pose job, before our blend of the body's slot: the held
   // pose's records copied for its idle movement, each bone's rotation and
   // translation the game didn't write since the slot's last pass marked (they
@@ -3092,8 +5169,9 @@ namespace
       }
       float const* record = (float const*)(records + (size_t)toRecord[bone] * RecordBytes);
       memcpy(w.Scratch[bone], record, sizeof(w.Scratch[bone]));
-      unsigned char kept = (unsigned char)(seen ? ((SameBits(record + 4, w.Seen[0][bone] + 4) ? 1 : 0) |
-        (SameBits(record + 8, w.Seen[0][bone] + 8) ? 2 : 0)) : 0);
+      // ([FLICKER] the game's frame blend of the tools' own last passes is the tools' too: ToolsMix)
+      unsigned char kept = (unsigned char)(seen ? ((ToolsMix(w, 0, bone, record + 4, 4) ? 1 : 0) |
+        (ToolsMix(w, 0, bone, record + 8, 8) ? 2 : 0)) : 0);
       w.ScratchKept[bone] = kept;
       written = written || kept != 3;
     }
@@ -3114,22 +5192,24 @@ namespace
 
   // A slot's pass with no override of ours: each held bone's channel that's
   // bit for bit as the slot's last pass left it (the game didn't write it
-  // since) put back as the game last had it
+  // since; [FLICKER] or a mix of its last passes, ToolsMix) put back as the
+  // game last had it
   void PutBackChannels(BlendWatch& w, int k, BYTE* records, unsigned int const* toRecord, unsigned int recordCount,
     int bones)
   {
     int channels = 0, changed = 0;
+    int passes = w.Passes[k].load(std::memory_order_relaxed);
+    bool first = passes == 0;
     for (int n = 0; n < w.Count; ++n)
     {
       unsigned int bone = w.List[n];
       if (bone >= (unsigned int)bones || toRecord[bone] >= recordCount)
         continue;
       float* record = (float*)(records + (size_t)toRecord[bone] * RecordBytes);
-      float const* seen = w.Seen[k][bone];
       float const* game = w.Game[k][bone];
       for (int part = 0; part < 12; part += 4)
       {
-        if (!SameBits(record + part, seen + part) || SameBits(record + part, game + part))
+        if (!ToolsMix(w, k, bone, record + part, part) || SameBits(record + part, game + part))
           continue;
         float off = 0.f;
         for (int j = 0; j < 4; ++j)
@@ -3142,8 +5222,13 @@ namespace
         changed += !(off <= PutBackNoticed);
       }
     }
-    w.Channels.fetch_add(channels, std::memory_order_relaxed);
-    w.Changed.fetch_add(changed, std::memory_order_relaxed);
+    if (first)
+    {
+      w.Channels.fetch_add(channels, std::memory_order_relaxed);
+      w.Changed.fetch_add(changed, std::memory_order_relaxed);
+    }
+    else if (passes == 1)
+      w.ChannelsAgain.fetch_add(channels, std::memory_order_relaxed);
     w.Passes[k].fetch_add(1, std::memory_order_release);
   }
 
@@ -3183,6 +5268,16 @@ namespace
         return 0;
     }
     bool seen = w.SeenOk[k].load(std::memory_order_acquire);
+    // [FLICKER] (2026-11-23, the review's F2) The SettlePasses passes after one whose Seen didn't hold (the slot's
+    // first, its records found somewhere else, a fault; AfterBlend counts them in): the game's older step then holds
+    // something the watch never saw (before the first, the game's own pose: at Take normally the same as the pose, a copy
+    // of its local pose), so its mixes can't be told from the game's animation. Those passes neither learn the game's
+    // values, nor mark the idle capture (none is made), nor put back, and aren't counted in Passes.
+    int settle = w.Settle[k].load(std::memory_order_relaxed);
+    bool settling = settle > 0;
+    if (settling)
+      w.Settle[k].store(settle - 1, std::memory_order_relaxed);
+    w.PassOurs[k] = ours;
     if (!w.GameOk[k].load(std::memory_order_relaxed))
     {
       // The pose's first blend of the slot: the records are the game's own
@@ -3194,7 +5289,7 @@ namespace
       }
       w.GameOk[k].store(true, std::memory_order_release);
     }
-    else if (seen)
+    else if (seen && !settling)
       for (int n = 0; n < w.Count; ++n)
       {
         unsigned int bone = w.List[n];
@@ -3202,12 +5297,16 @@ namespace
           continue;
         float const* record = (float const*)(records + (size_t)toRecord[bone] * RecordBytes);
         for (int part = 0; part < 12; part += 4)
-          if (!SameBits(record + part, w.Seen[k][bone] + part))
+          if (!ToolsMix(w, k, bone, record + part, part))
             memcpy(w.Game[k][bone] + part, record + part, 4 * sizeof(float));
       }
     if (ours && k == 0)
-      CaptureIdle(g_IdleCaptures[index], w, records, toRecord, recordCount, bones, seen);
-    if (!ours && seen && w.PutBack[k].load(std::memory_order_acquire))
+    {
+      w.OurPasses.fetch_add(1, std::memory_order_relaxed);
+      if (!settling)
+        CaptureIdle(g_IdleCaptures[index], w, records, toRecord, recordCount, bones, seen);
+    }
+    if (!ours && seen && !settling && w.PutBack[k].load(std::memory_order_acquire))
       PutBackChannels(w, k, records, toRecord, recordCount, bones);
     return ours ? 2 : 3;
   }
@@ -3273,12 +5372,26 @@ namespace
   void AfterBlend(BlendWatch& w, int k, BYTE const* records, unsigned int const* toRecord, unsigned int recordCount,
     int bones)
   {
+    // ([FLICKER] the two passes before kept for the frame blend's mixes, ToolsMix; after a slot's first pass, or one whose
+    // Seen didn't hold, both the same as this one, and the next SettlePasses passes settling: see SeeBlend)
+    bool had = w.SeenOk[k].load(std::memory_order_acquire);
     for (int n = 0; n < w.Count; ++n)
     {
       unsigned int bone = w.List[n];
       if (bone < (unsigned int)bones && toRecord[bone] < recordCount)
-        memcpy(w.Seen[k][bone], records + (size_t)toRecord[bone] * RecordBytes, sizeof(w.Seen[k][bone]));
+      {
+        float const* record = (float const*)(records + (size_t)toRecord[bone] * RecordBytes);
+        memcpy(w.SeenBefore2[k][bone], had ? w.SeenBefore[k][bone] : record, sizeof(w.SeenBefore2[k][bone]));
+        memcpy(w.SeenBefore[k][bone], had ? w.Seen[k][bone] : record, sizeof(w.SeenBefore[k][bone]));
+        memcpy(w.Seen[k][bone], record, sizeof(w.Seen[k][bone]));
+      }
     }
+    bool ours = w.PassOurs[k];
+    w.Ours[k][0] = had ? w.Ours[k][1] : ours;
+    w.Ours[k][1] = had ? w.Ours[k][2] : ours;
+    w.Ours[k][2] = ours;
+    if (!had)
+      w.Settle[k].store(SettlePasses, std::memory_order_relaxed);
     w.SeenOk[k].store(true, std::memory_order_release);
   }
 
@@ -3493,7 +5606,7 @@ namespace
     // key frames animating". The captures are the game's own animation under the pose, whatever the pose is, and
     // channels the game doesn't write hold the tools' pose and are left out (Kept) as at any time; a clip playing
     // still stops it: a whole animation of its own)
-    bool want = g_IdleOn && g_IdleAmount > 0.f && !(h.Clip.On && h.Clip.Playing) && BlendHook();
+    bool want = g_IdleOn && g_IdleAmount > 0.f && !(h.Clip.On && h.Clip.Playing) && !AnimRowOn(h) && BlendHook();
     if (!want)
     {
       // No more captures; the last movement fades out
@@ -3825,6 +5938,10 @@ namespace
   int g_ClipLongFrames = 0;                  // frames over 0.1 s in a row, this one counted
   // (g_ClipGameScale: with the idle movement's settings, above)
   double g_ClipTrackTime = -1.0;
+  bool g_TrackPreview = false;               // that time is the Timeline window's playhead previewing (2026-11-30)
+  bool g_TrackPaused = false;                // that time is a paused track's (it moves only when its playhead is moved)
+  int g_TrackKept = 0;                       // (2a.1, 2a.2) and they're kept at it, not at the Timeline window's
+                                             // playhead, until it moves: pose_editor::TrackKept, why
   const wchar_t* const ClipFolderW = L"Cinematic Tools\\Animations";
 
   // A clip being read: one at a time, on a thread of its own
@@ -3835,7 +5952,20 @@ namespace
     std::shared_ptr<pose_clips::Clip const> Clip;
     std::string Error;
     int HeldId = 0;                          // the held pose it's for (Held::Id)
-    std::string File;                        // its file's name (UTF-8)
+    std::string File;                        // its file's name (UTF-8); a game clip: its label ("<name>[ #n]")
+    // One of the game's own clips (the Game animations tab, StartGameClipLoad): its list and row (set before the
+    // thread starts, read by it alone until Done), its whole message on failure in Error (U52 / U53), and how long
+    // the read and its checks took (L6)
+    bool FromGame = false;
+    std::shared_ptr<game_anims::Index const> List;
+    uint32_t Row = 0;
+    int ReadMs = 0;
+    // (2c.1) for its held pose's Animation row (pose_editor::AddAnimSection): a section at RowAt (track s) once read,
+    // its Undo step's serial RowSerial; the Pose window's clip stays as it is
+    bool ForRow = false;
+    double RowAt = 0.0;
+    unsigned RowSerial = 0;
+    std::string Key;                         // for a loaded row's sections by this key (AnimKeyRead); else ""
   };
   std::shared_ptr<ClipLoad> g_ClipLoad;
   std::vector<std::wstring> g_ClipFiles;     // the folder's .fbx and .anim files
@@ -3851,9 +5981,11 @@ namespace
     return s;
   }
 
-  void ListClipFiles()
+  // The folder's .fbx and .anim files into files (2c.1: a list of the caller's, so the Timeline's "+" reads the
+  // folder outside g_Mutex)
+  void ListClipFilesInto(std::vector<std::wstring>& files)
   {
-    g_ClipFiles.clear();
+    files.clear();
     CreateDirectoryW(L"Cinematic Tools", nullptr);
     CreateDirectoryW(ClipFolderW, nullptr);
     WIN32_FIND_DATAW data;
@@ -3866,27 +5998,39 @@ namespace
         do
         {
           if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-            g_ClipFiles.push_back(data.cFileName);
+            files.push_back(data.cFileName);
         } while (FindNextFileW(find, &data));
         FindClose(find);
       }
     }
-    std::sort(g_ClipFiles.begin(), g_ClipFiles.end());
+    std::sort(files.begin(), files.end());
+  }
+
+  void ListClipFiles()
+  {
+    ListClipFilesInto(g_ClipFiles);
   }
 
   // A file read on a thread of its own (the menu and the game go on), handed
   // over by KeepClipLoad
-  void StartClipLoad(Held const& h, std::wstring const& file)
+  void StartClipLoad(Held const& h, std::wstring const& file, bool forRow = false, double rowAt = 0.0,
+    unsigned rowSerial = 0, std::string const& key = std::string())
   {
     if (g_ClipLoad)
       return;
     auto job = std::make_shared<ClipLoad>();
     job->HeldId = h.Id;
     job->File = Utf8Of(file);
+    job->ForRow = forRow;
+    job->RowAt = rowAt;
+    job->RowSerial = rowSerial;
+    job->Key = key;
     std::wstring path = std::wstring(ClipFolderW) + L"\\" + file;
     g_ClipLoad = job;
-    _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "Reading %s...", job->File.c_str());
-    std::thread([job, path]
+    // (a row's read says so on its sections, not here: the Pose window's message stays the user's)
+    if (key.empty())
+      _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "Reading %s...", job->File.c_str());
+    auto work = [job, path]
     {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
       std::string error;
@@ -3898,13 +6042,143 @@ namespace
       catch (...)
       {
         clip.reset();
-        error = "couldn't be read (out of memory?)";
+        try
+        {
+          error = "couldn't be read (out of memory?)";
+        }
+        catch (...)
+        {
+          error.clear();
+        }
       }
       std::lock_guard<std::mutex> lock(job->Mutex);
       job->Clip = clip;
-      job->Error = error;
+      job->Error = std::move(error);
       job->Done = true;
-    }).detach();
+    };
+    try
+    {
+      std::thread(work).detach();
+    }
+    catch (...)
+    {
+      // (no thread: the read answers at once, as one that ran out of memory; done first, its words if they can be made)
+      std::lock_guard<std::mutex> lock(job->Mutex);
+      job->Done = true;
+      try
+      {
+        job->Error = "couldn't be read (no thread for it)";
+      }
+      catch (...)
+      {
+      }
+    }
+  }
+
+  // One of the game's own clips (the Game animations tab): its row of the list read from clips.bin on a thread of its
+  // own (game_anims::ReadClip: the commit floor and the live budget checked first), made a clip (pose_clips::Clip with
+  // FromGame and its Data), handed over by KeepClipLoad as a file's is: the same g_ClipLoad, one read at a time. Locks:
+  // under g_Mutex here; the thread takes no lock but the job's own at its end (game_anims::ReadClip takes none either:
+  // its budget is an atomic count)
+  // A game clip's key (its Clip's File; keyframe files carry it as their clip): "game:<bank short>:<anim id hex>:<name>",
+  // "#<n>" after the name for a duplicate
+  std::string GameClipFile(game_anims::Index const& l, uint32_t row)
+  {
+    if (row >= l.File.RowCount())
+      return std::string();
+    game_anims_format::RowRec const& r = l.File.Row(row);
+    char id[16];
+    _snprintf_s(id, sizeof(id), _TRUNCATE, "%x", r.AnimId);
+    std::string file = std::string("game:") + game_anims_texts::BankShort(l, r.AnimBank != 0xFFFF ? r.AnimBank : r.Bank) +
+      ":" + id + ":" + l.File.Str(r.Name);
+    if (r.Duplicate)
+      file += "#" + std::to_string((unsigned)r.Duplicate);
+    return file;
+  }
+
+  void StartGameClipLoad(Held const& h, std::shared_ptr<game_anims::Index const> const& list, uint32_t row,
+    std::string const& key = std::string())
+  {
+    if (g_ClipLoad || !list || row >= list->File.RowCount())
+      return;
+    auto job = std::make_shared<ClipLoad>();
+    job->HeldId = h.Id;
+    job->Key = key;
+    job->FromGame = true;
+    job->List = list;
+    job->Row = row;
+    job->File = game_anims_texts::Label(*list, row);
+    g_ClipLoad = job;
+    if (key.empty())
+      _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "%s",
+        game_anims_texts::Reading(job->File.c_str()).c_str());
+    auto work = [job]
+    {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      ULONGLONG started = GetTickCount64();
+      std::string why;
+      std::shared_ptr<pose_clips::Clip const> made;
+      try
+      {
+        game_anims::Index const& l = *job->List;
+        std::shared_ptr<pose_game_clips::Data const> data = game_anims::ReadClip(l, job->Row, why);
+        if (data)
+        {
+          game_anims_format::RowRec const& r = l.File.Row(job->Row);
+          auto clip = std::make_shared<pose_clips::Clip>();
+          clip->FromGame = true;
+          clip->Game = data;
+          clip->GameRow = job->Row;
+          clip->GameBuild = l.BuildId;
+          clip->GameBank = game_anims_texts::BankShort(l, r.AnimBank != 0xFFFF ? r.AnimBank : r.Bank);
+          clip->File = GameClipFile(l, job->Row);
+          clip->Take = job->File;
+          clip->Fps = data->Fps;
+          clip->Frames = game_anims_texts::SinglePose(r) ? 1 : (int)r.EndFrame + 1 + (data->Cycle ? 1 : 0);
+          // (its Report one line: the row's tooltip lines 2 and 3, as U37's tooltip has them)
+          pose_clips::Fit none;
+          std::string lines = game_anims_texts::InfoTip(l, job->Row, none);
+          for (char c : lines)
+            clip->Report += c == '\n' ? std::string("; ") : std::string(1, c);
+          made = clip;
+        }
+      }
+      catch (...)
+      {
+        made.reset();
+        try
+        {
+          why = game_anims_texts::ReadFailed(job->File.c_str(), "out of memory");
+        }
+        catch (...)
+        {
+          why.clear();
+        }
+      }
+      int ms = (int)(GetTickCount64() - started);
+      std::lock_guard<std::mutex> lock(job->Mutex);
+      job->Clip = made;
+      job->Error = std::move(why);
+      job->ReadMs = ms;
+      job->Done = true;
+    };
+    try
+    {
+      std::thread(work).detach();
+    }
+    catch (...)
+    {
+      // (no thread: the read answers at once, as one that ran out of memory; done first, its words if they can be made)
+      std::lock_guard<std::mutex> lock(job->Mutex);
+      job->Done = true;
+      try
+      {
+        job->Error = game_anims_texts::ReadFailed(job->File.c_str(), "out of memory");
+      }
+      catch (...)
+      {
+      }
+    }
   }
 
   // The clip faced the way the pose taken's Hips face (a turn about up): the
@@ -3913,9 +6187,9 @@ namespace
   // up carried more than 60 deg off up): +X in bone 1's frame, the way people
   // face there (Faith's recorded median 90.3 deg, men 86 - 100; offline
   // 2026-11-11).
-  void FaceClip(Held& h)
+  // (2c.1: any ClipPlay of h's: its clip's or an Animation row's slot; FaceClip(h) is h.Clip's)
+  void FaceClip(Held& h, ClipPlay& c)
   {
-    ClipPlay& c = h.Clip;
     QIdentity(c.Facing);
     if (h.Root < 0 || !c.Fit.Ok)
       return;
@@ -3948,6 +6222,14 @@ namespace
     c.Facing[3] = cosf(yaw * 0.5f);
   }
 
+  void FaceClip(Held& h)
+  {
+    FaceClip(h, h.Clip);
+  }
+
+  void KeepGameClipLoad(std::shared_ptr<pose_clips::Clip const> const& clip, std::string const& error,
+    std::string const& label, int heldId, int readMs, std::shared_ptr<game_anims::Index const> const& list, uint32_t row);
+
   // A finished read handed to its held pose (under g_Mutex)
   void KeepClipLoad()
   {
@@ -3956,16 +6238,43 @@ namespace
     std::shared_ptr<pose_clips::Clip const> clip;
     std::string error, file;
     int heldId = 0;
+    bool fromGame = false;
+    int readMs = 0;
+    std::shared_ptr<game_anims::Index const> list;
+    uint32_t row = 0;
+    bool forRow = false;
+    double rowAt = 0.0;
+    unsigned rowSerial = 0;
+    std::string key;
     {
       std::lock_guard<std::mutex> lock(g_ClipLoad->Mutex);
       if (!g_ClipLoad->Done)
         return;
+      key = g_ClipLoad->Key;
+      forRow = g_ClipLoad->ForRow;
+      rowAt = g_ClipLoad->RowAt;
+      rowSerial = g_ClipLoad->RowSerial;
       clip = g_ClipLoad->Clip;
       error = g_ClipLoad->Error;
       file = g_ClipLoad->File;
       heldId = g_ClipLoad->HeldId;
+      fromGame = g_ClipLoad->FromGame;
+      readMs = g_ClipLoad->ReadMs;
+      list = g_ClipLoad->List;
+      row = g_ClipLoad->Row;
     }
     g_ClipLoad.reset();
+    if (!key.empty())
+    {
+      // (a loaded row's: its sections take it, or why not; the Pose window's clip and message stay)
+      AnimKeyRead(key, fromGame, clip, clip ? std::string() : fromGame ? error : file + " " + error);
+      return;
+    }
+    if (fromGame)
+    {
+      KeepGameClipLoad(clip, error, file, heldId, readMs, list, row);
+      return;
+    }
     if (!clip)
     {
       _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "%s %s", file.c_str(), error.c_str());
@@ -3992,10 +6301,21 @@ namespace
       return;
     }
     Held& h = *held;
+    if (forRow)
+    {
+      // (2c.1) a section of its Animation row (fitted when it first plays, KeepAnimRow); the clip on it stays
+      if (AddAnimRun(h, clip, rowAt, ClipStay, 1.0, pose_game_clips::LengthsBodyFaceClip, -1, rowSerial))
+        _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "%s is on %s's Animation row on the Timeline, at "
+          "%.2f s", file.c_str(), h.Label, rowAt);
+      else
+        _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "%s was read, but %s's Animation row is full",
+          file.c_str(), h.Label);
+      return;
+    }
     ClipPlay& c = h.Clip;
     pose_skeletons::Skeleton const& s = pose_skeleton_live::At(h.Skeleton);
     c.Clip = clip;
-    pose_clips::FitTo(*clip, s.Asset, h.Bones, s.Names, s.Parents, &h.Base[0][0], c.Fit);
+    pose_clips::FitTo(*clip, s.Asset, h.Asset, h.Bones, s.Names, s.Parents, &h.Base[0][0], c.Fit);
     c.Time = 0.0;
     c.TrackStart = 0.0;
     c.LocalOk = false;
@@ -4013,6 +6333,331 @@ namespace
     g_ClipMessage[0] = 0;
   }
 
+  // ---- A game clip compared with the game's own pose (Diagnostics: U46 - U49, L8) ----
+
+  // The last comparison asked for in the window (U48 or U49), shown under its button while the same clip is on
+  struct GameCompareShown
+  {
+    int HeldId = 0;
+    void const* Clip = nullptr;              // the clip it was made with (only compared with, never read through)
+    std::string Text;
+  };
+  GameCompareShown g_GameCompare;
+
+  // Degrees between two turns (x y z w), the shorter way
+  float TurnsApart(float const* a, float const* b)
+  {
+    double w = (double)a[0] * b[0] + (double)a[1] * b[1] + (double)a[2] * b[2] + (double)a[3] * b[3];
+    double x = (double)a[3] * b[0] - (double)a[0] * b[3] - (double)a[1] * b[2] + (double)a[2] * b[1];
+    double y = (double)a[3] * b[1] - (double)a[1] * b[3] - (double)a[2] * b[0] + (double)a[0] * b[2];
+    double z = (double)a[3] * b[2] - (double)a[2] * b[3] - (double)a[0] * b[1] + (double)a[1] * b[0];
+    return (float)(2.0 * atan2(sqrt(x * x + y * y + z * z), fabs(w)) * 57.29577951308232);
+  }
+
+  double MedianOf(std::vector<float> v)
+  {
+    if (v.empty())
+      return 0.0;
+    size_t half = v.size() / 2;
+    std::nth_element(v.begin(), v.begin() + half, v.end());
+    double upper = v[half];
+    if (v.size() % 2)
+      return upper;
+    double lower = *std::max_element(v.begin(), v.begin() + half);
+    return 0.5 * (lower + upper);
+  }
+
+  // The clip's frame nearest to the game's own pose of this character now: the idle movement's capture of the
+  // game's animation under the pose (g_IdleCaptures, its seqlock copy as UpdateIdle takes it; no new game reads),
+  // at most 0.5 s old and made for this pose's wanting. Compared: the bones the clip turns that the game wrote
+  // (Kept bit 1 clear), not the root, not the face; their turns' differences at each of the clip's frames (at most
+  // GameCompareFramesMost + 1 looked at, evenly spread: one in Step of a longer clip, whose best frame is then the best
+  // of those; it runs under g_Mutex, at a clip's load too), the frame with the smallest median kept. At that frame
+  // also the moves the game wrote (Kept bit 2 clear) against the clip's own as stored, and the root's heading: the
+  // tools' (Facing x the clip's root, as MakeGameClipPose makes it) less the game's, about up, along the root's +Z or
+  // +X, whichever the game's turn lays flatter. False: no such capture. Under g_Mutex (the menu's thread or the
+  // game's).
+  const int GameCompareFramesMost = 500;   // CompareWithGame: a clip's frames looked at, 501 at most (0 to 500 whole)
+  bool CompareWithGame(Held const& h, game_anims_texts::Compared& r)
+  {
+    r = game_anims_texts::Compared();
+    ClipPlay const& c = h.Clip;
+    if (!c.Clip || !c.Clip->FromGame || !c.Clip->Game || !c.Fit.Local)
+      return false;
+    pose_game_clips::Data const& d = *c.Clip->Game;
+    int index = (int)(&h - g_Held);
+    if (index < 0 || index >= MaxHeld)
+      return false;
+    IdleCapture& cap = g_IdleCaptures[index];
+    static float records[MaxBones][12];
+    static unsigned char kept[MaxBones];
+    bool copied = false;
+    unsigned int capturedGen = 0;
+    double stamp = 0.0;
+    for (int attempt = 0; attempt < 4 && !copied; ++attempt)
+    {
+      if (cap.Count.load(std::memory_order_acquire) == 0)
+        return false;
+      unsigned int before = cap.Seq.load(std::memory_order_acquire);
+      if (before & 1u)
+        continue;
+      for (int n = 0; n < h.Count; ++n)
+      {
+        int i = (int)h.List[n];
+        memcpy(records[i], cap.Records[i], sizeof(records[i]));
+        kept[i] = cap.Kept[i];
+      }
+      capturedGen = cap.CapturedGen;
+      stamp = cap.At;
+      std::atomic_thread_fence(std::memory_order_acquire);
+      copied = cap.Seq.load(std::memory_order_relaxed) == before;
+    }
+    if (!copied || capturedGen == 0 || capturedGen != h.IdleGen || !(stamp > 0.0))
+      return false;
+    double ago = CounterSeconds() - stamp;
+    if (!(ago >= -0.5 && ago <= 0.5))
+      return false;
+    r.Ago = ago < 0.0 ? 0.0 : ago;
+    pose_skeletons::Skeleton const& s = pose_skeleton_live::At(h.Skeleton);
+    static float game[MaxBones][4];
+    std::vector<int> turned, moved;
+    for (int n = 0; n < h.Count; ++n)
+    {
+      int i = (int)h.List[n];
+      if (i == h.Root || h.Face[i])
+        continue;
+      float const* rec = records[i];
+      float q[4] = { rec[4], rec[5], rec[6], rec[7] };
+      float length = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+      bool turnOk = length > 0.9f && length < 1.1f;
+      if (turnOk)
+      {
+        QNorm(q);
+        memcpy(game[i], q, sizeof(q));
+      }
+      short t = c.Fit.TurnChannel[i], m = c.Fit.MoveChannel[i];
+      if (turnOk && t >= 0 && t < (int)d.Turns.size() && !(kept[i] & 1))
+        turned.push_back(i);
+      if (m >= 0 && m < (int)d.Moves.size() && !(kept[i] & 2) && std::isfinite(rec[8]) && std::isfinite(rec[9]) &&
+          std::isfinite(rec[10]))
+        moved.push_back(i);
+    }
+    int last = d.Keys > 1 ? (int)d.EndFrame : 0;
+    // (every frame of a clip whose last is 500 or under, as before; a longer one's evenly, 501 frames at most:
+    // last / step + 1 with step = ceil(last / 500))
+    int step = last > GameCompareFramesMost ? (last + GameCompareFramesMost - 1) / GameCompareFramesMost : 1;
+    std::vector<float> apart(turned.size());
+    int best = 0;
+    double bestMedian = 1e30;
+    r.Step = step;
+    r.Looked = 0;                           // (counted as looked at: last / step + 1, or 0 with no bone to compare)
+    for (int f = 0; f <= last && !turned.empty(); f += step)
+    {
+      ++r.Looked;
+      uint32_t a = 0, b = 0;
+      float frac = 0.f;
+      pose_game_clips::KeysAt(d, (double)f, a, b, frac);
+      for (size_t k = 0; k < turned.size(); ++k)
+      {
+        int i = turned[k];
+        float q[4];
+        pose_game_clips::Turn(d, d.Turns[c.Fit.TurnChannel[i]], a, b, frac, q);
+        apart[k] = TurnsApart(q, game[i]);
+      }
+      double median = MedianOf(apart);
+      if (median < bestMedian)
+      {
+        bestMedian = median;
+        best = f;
+      }
+    }
+    uint32_t a = 0, b = 0;
+    float frac = 0.f;
+    pose_game_clips::KeysAt(d, (double)best, a, b, frac);
+    std::vector<float> conjugated(turned.size()), legs;
+    float worst = -1.f;
+    int worstBone = -1;
+    for (size_t k = 0; k < turned.size(); ++k)
+    {
+      int i = turned[k];
+      float q[4], back[4];
+      pose_game_clips::Turn(d, d.Turns[c.Fit.TurnChannel[i]], a, b, frac, q);
+      apart[k] = TurnsApart(q, game[i]);
+      QConj(q, back);
+      conjugated[k] = TurnsApart(back, game[i]);
+      char const* name = s.Names[i];
+      if (strstr(name, "Leg") || strstr(name, "Foot") || strstr(name, "Toe") || strstr(name, "Spine"))
+        legs.push_back(apart[k]);
+      if (apart[k] > worst)
+      {
+        worst = apart[k];
+        worstBone = i;
+      }
+    }
+    std::vector<float> sorted = apart;
+    std::sort(sorted.begin(), sorted.end());
+    std::vector<float> mm;
+    for (int i : moved)
+    {
+      float t[3];
+      pose_game_clips::Move(d, d.Moves[c.Fit.MoveChannel[i]], a, b, frac, t);
+      float dx = t[0] - records[i][8], dy = t[1] - records[i][9], dz = t[2] - records[i][10];
+      mm.push_back(sqrtf(dx * dx + dy * dy + dz * dz) * 1000.f);
+    }
+    // The root's heading: the tools' root at that frame (as MakeGameClipPose makes it) against the game's
+    if (h.Root >= 0)
+    {
+      float const* rec = records[h.Root];
+      float gameRoot[4] = { rec[4], rec[5], rec[6], rec[7] };
+      float length = gameRoot[0] * gameRoot[0] + gameRoot[1] * gameRoot[1] + gameRoot[2] * gameRoot[2] +
+        gameRoot[3] * gameRoot[3];
+      if (length > 0.9f && length < 1.1f)
+      {
+        QNorm(gameRoot);
+        static float local[MaxBones][FloatsPerBone];
+        float hipsMove[3];
+        pose_game_clips::SampleLocal(d, c.Fit, d.Fps > 0.f ? best / (double)d.Fps : 0.0, c.Lengths, c.FaceFromClip,
+          h.Count, h.List, h.Root, h.Face, h.Base, local, hipsMove);
+        float tools[4];
+        memcpy(tools, local[h.Root] + 4, sizeof(tools));
+        if (c.Fit.TargetHips == h.Root)
+          QMul(c.Facing, local[h.Root] + 4, tools);
+        QNorm(tools);
+        float axes[2][3] = { { 0.f, 0.f, 1.f }, { 1.f, 0.f, 0.f } }, flattest = -1.f;
+        int axis = 0;
+        for (int k = 0; k < 2; ++k)
+        {
+          float w[3];
+          QRot(gameRoot, axes[k], w);
+          float flat = w[0] * w[0] + w[2] * w[2];
+          if (flat > flattest)
+          {
+            flattest = flat;
+            axis = k;
+          }
+        }
+        float wg[3], wt[3];
+        QRot(gameRoot, axes[axis], wg);
+        QRot(tools, axes[axis], wt);
+        double off = (atan2((double)wt[0], (double)wt[2]) - atan2((double)wg[0], (double)wg[2])) * 57.29577951308232;
+        while (off > 180.0)
+          off -= 360.0;
+        while (off <= -180.0)
+          off += 360.0;
+        r.Heading = off;
+      }
+    }
+    r.Frame = best;
+    r.Seconds = d.Fps > 0.f ? best / (double)d.Fps : 0.0;
+    r.Bones = (int)turned.size();
+    r.Median = MedianOf(apart);
+    r.P90 = sorted.empty() ? 0.0 : sorted[(size_t)ceil(0.9 * (double)sorted.size()) - 1];
+    r.Worst = worstBone >= 0 ? s.Names[worstBone] : "";
+    r.WorstDeg = worst > 0.f ? worst : 0.f;
+    r.LegsMedian = MedianOf(legs);
+    r.ConjugatedMedian = MedianOf(conjugated);
+    r.MovesMm = MedianOf(mm);
+    r.Moves = (int)mm.size();
+    return true;
+  }
+
+  // The comparison now: L8 to CT.log (with or without a capture); shown: kept for the window (U48 / U49)
+  void CompareAndLog(Held const& h, bool shown)
+  {
+    game_anims_texts::Compared r;
+    bool ok = CompareWithGame(h, r);
+    if (ok)
+      util::log::Write("%s", game_anims_texts::CompareLog(h.Label, (unsigned long long)h.Entity, h.Clip.Clip ?
+        h.Clip.Clip->Take.c_str() : "", r).c_str());
+    else
+      util::log::Write("%s", game_anims_texts::CompareNoneLog(h.Label, (unsigned long long)h.Entity).c_str());
+    if (shown)
+    {
+      g_GameCompare.HeldId = h.Id;
+      g_GameCompare.Clip = h.Clip.Clip.get();
+      g_GameCompare.Text = ok ? game_anims_texts::CompareLine(r) : std::string(game_anims_texts::CompareNone);
+    }
+  }
+
+  // A game clip that is a single pose (FRAM's one key, EndFrame 0 or 1: Frames 1): no time to play (the Game
+  // animations tab hides its time controls; KeepGameClipLoad puts it on paused)
+  bool GameClipSingle(pose_clips::Clip const& c)
+  {
+    return c.Frames <= 1 || (c.Game && c.Game->Keys <= 1);
+  }
+
+  // A finished read of one of the game's clips handed to its held pose (KeepClipLoad's, under g_Mutex): fitted by its
+  // bones' names (pose_game_clips::FitLocal, not FitTo), faced as a file clip is (FaceClip, its RestHipsQ the root's
+  // key-0 turn), its Hips across the ground where the pose taken has them. The clip on before (a file's or the
+  // game's) goes; a game clip's bytes come back to the live budget when the last holder of its Data lets it go
+  // (pose_game_clips::OnFree). L6, L7 and with Diagnostics L8 to CT.log.
+  void KeepGameClipLoad(std::shared_ptr<pose_clips::Clip const> const& clip, std::string const& error,
+    std::string const& label, int heldId, int readMs, std::shared_ptr<game_anims::Index const> const& list, uint32_t row)
+  {
+    if (!clip || !clip->Game)
+    {
+      // (its whole message, U52 or U53, as game_anims::ReadClip made it)
+      _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "%s", error.c_str());
+      util::log::Warning("Pose: game clip: %s", error.c_str());
+      return;
+    }
+    pose_game_clips::Data const& d = *clip->Game;
+    int movingTurns = 0, movingMoves = 0;
+    for (pose_game_clips::Data::Channel const& t : d.Turns)
+      movingTurns += t.Moving ? 1 : 0;
+    for (pose_game_clips::Data::Channel const& m : d.Moves)
+      movingMoves += m.Moving ? 1 : 0;
+    uint32_t codec = 0, animId = 0;
+    if (list && row < list->File.RowCount())
+    {
+      codec = list->File.Row(row).Codec;
+      animId = list->File.Row(row).AnimId;
+    }
+    util::log::Write("%s", game_anims_texts::ReadLog(label.c_str(), clip->GameBank.c_str(), codec, animId, d.Keys,
+      clip->Frames, clip->Fps, (int)d.Turns.size(), movingTurns, (int)d.Moves.size(), movingMoves, d.Counted, readMs,
+      game_anims::LiveBytes()).c_str());
+    Held* held = nullptr;
+    for (int i = 0; i < MaxHeld && !held; ++i)
+      if (g_Held[i].Used && !g_Held[i].Restoring && g_Held[i].Id == heldId)
+        held = &g_Held[i];
+    if (!held)
+    {
+      // (the clip goes with the last copy of it here: its bytes back to the budget)
+      _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "%s", game_anims_texts::LetGo(label.c_str()).c_str());
+      return;
+    }
+    Held& h = *held;
+    ClipPlay& c = h.Clip;
+    pose_skeletons::Skeleton const& s = pose_skeleton_live::At(h.Skeleton);
+    c.Clip = clip;
+    pose_game_clips::FitLocal(d, h.Bones, s.Names, s.Parents, h.Root, h.InHeld, h.Face, c.Fit, h.Label, h.Base);
+    c.Time = 0.0;
+    c.TrackStart = 0.0;
+    c.LocalOk = false;
+    c.On = c.Fit.Ok;
+    // (a single pose is put on paused: it has no time to play, and a clip playing stops the bones' grab in the view
+    // and the idle movement, with no Pause shown for a single pose; paused, it is as after Use this frame + Use the clip)
+    c.Playing = c.Fit.Ok && !GameClipSingle(*clip);
+    FaceClip(h);
+    if (h.Root >= 0)
+    {
+      c.Anchor[0] = h.Base[h.Root][0];
+      c.Anchor[1] = h.Base[h.Root][2];
+    }
+    c.TravelYawOk = false;
+    c.TravelShift[0] = c.TravelShift[1] = 0.f;
+    c.Lengths = pose_game_clips::LengthsBodyFaceClip;
+    c.FaceFromClip = c.Fit.FaceMoves;
+    util::log::Write("%s", game_anims_texts::OnLog(label.c_str(), h.Label, (unsigned long long)h.Entity,
+      c.Fit.Report).c_str());
+    // (a comparison shown for this pose was the clip's before: gone, also if the new clip got its address)
+    if (g_GameCompare.HeldId == h.Id)
+      g_GameCompare = GameCompareShown();
+    if (util::DiagnosticsOn())
+      CompareAndLog(h, false);
+    g_ClipMessage[0] = 0;
+  }
+
   // The clip's pose at its time, as locals (h.Clip.Local), each held bone as
   // the Fit has it (pose_clips::BoneUse): a bone the clip turns gets its world
   // rotation (faced) as a local under its parent as made, and the game rest's
@@ -4022,9 +6667,18 @@ namespace
   // at the game rest's height, moved as the clip's (only up and down unless
   // it follows the clip's travel), the travel along the way the body faces
   // (the clip's facing and the Hips' own turn's heading).
-  void MakeClipPose(Held& h)
+  // (2c.1: these three work on any ClipPlay of h's: its clip's, or an Animation row's slot; MakeClipPose(h) is
+  // h.Clip's)
+  void MakeGameClipPose(Held& h, ClipPlay& c);
+  void PlaceClipRoot(Held& h, ClipPlay& c, float const move[3]);
+  void KeepGripInClip(Held const& h, ClipPlay& c);
+  void MakeClipPose(Held& h, ClipPlay& c)
   {
-    ClipPlay& c = h.Clip;
+    if (c.Clip->FromGame)
+    {
+      MakeGameClipPose(h, c);
+      return;
+    }
     static float world[MaxBones][4], rotation[MaxBones][4];
     float move[3];
     pose_clips::Sample(*c.Clip, c.Fit, c.Time, c.Loop, world, move);
@@ -4090,6 +6744,22 @@ namespace
       QMul(c.Fit.RestLocalQ[i], turn, c.Local[i] + 4);
       QNorm(c.Local[i] + 4);
     }
+    PlaceClipRoot(h, c, move);
+    KeepGripInClip(h, c);
+    c.LocalOk = true;
+  }
+
+  void MakeClipPose(Held& h)
+  {
+    MakeClipPose(h, h.Clip);
+  }
+
+  // The Hips' place of a clip's pose (MakeClipPose's root block until 2026-11-29, moved here unchanged; a game clip's
+  // too, MakeGameClipPose): across the ground where the pose taken has them (Anchor), at the rest's height (RestHipsY:
+  // 0 for a game clip, whose move[1] is then the clip's own height) plus move[1], moved across the ground by the
+  // clip's move only when it follows the clip's travel, along the way the body faces
+  void PlaceClipRoot(Held& h, ClipPlay& c, float const move[3])
+  {
     if (h.Root >= 0 && c.Fit.TargetHips == h.Root)
     {
       float faced[4], front[3] = { 0.f, 0.f, 1.f }, ahead[3], heading[4];
@@ -4122,7 +6792,91 @@ namespace
       t[1] = c.Fit.RestHipsY + move[1];
       t[2] = c.Anchor[1] + c.TravelShift[1] + turned[2];
     }
+  }
+
+  // A game clip's pose at its time, as locals (h.Clip.Local; pose_game_clips::SampleLocal): each held bone the clip has
+  // its turn and move by the bone's name (the moves as Bone lengths says, the face's only with Face from the clip),
+  // the others the pose taken's; the root, when the clip drives it, turned as the clip's root relative to its
+  // trajectory's key 0 and faced (Facing x that, as FaceClip has it), placed by PlaceClipRoot (RestHipsY 0: its height
+  // the clip's). No roll, twist or rest rules: the clip has those bones' own channels.
+  void MakeGameClipPose(Held& h, ClipPlay& c)
+  {
+    if (!c.Clip || !c.Clip->Game || !c.Fit.Local)
+    {
+      c.LocalOk = false;
+      return;
+    }
+    float hipsMove[3];
+    pose_game_clips::SampleLocal(*c.Clip->Game, c.Fit, c.Time, c.Lengths, c.FaceFromClip, h.Count, h.List, h.Root,
+      h.Face, h.Base, c.Local, hipsMove);
+    if (h.Root >= 0 && c.Fit.TargetHips == h.Root)
+    {
+      float faced[4];
+      QMul(c.Facing, c.Local[h.Root] + 4, faced);
+      QNorm(faced);
+      memcpy(c.Local[h.Root] + 4, faced, sizeof(faced));
+    }
+    PlaceClipRoot(h, c, hipsMove);
+    KeepGripInClip(h, c);
     c.LocalOk = true;
+  }
+
+  // Whether a game clip holds that kind of weapon: at 2 of its first, middle and last key Wep_Root is at one of its holds
+  bool ClipHolds(pose_game_clips::Data const& d, pose_game_clips::Data::Channel const& turn,
+    pose_game_clips::Data::Channel const& move, weapon_grip::Grip const& g)
+  {
+    uint32_t keys[3] = { 0, d.Keys / 2, d.Keys ? d.Keys - 1 : 0 };
+    int holds = 0;
+    for (uint32_t key : keys)
+    {
+      float q[4], t[3];
+      pose_game_clips::Turn(d, turn, key, key, 0.f, q);
+      pose_game_clips::Move(d, move, key, key, 0.f, t);
+      holds += weapon_grip::Holds(g, t, q);
+    }
+    return holds >= 2;
+  }
+
+  // A clip on one with a known weapon in its right hand (on Wep_Root or RightHand): a game clip that holds such a one plays
+  // its own Wep_Root, turn and move, whatever Bone lengths says; any other has Wep_Root and the right fingers as taken
+  void KeepGripInClip(Held const& h, ClipPlay& c)
+  {
+    int grip = h.GripBone, hand = h.WeaponCount && g_WeaponsFollow ? BoneByName(h.Skeleton, "RightHand") : -1, which = 0;
+    weapon_grip::Grip const* g = nullptr;
+    for (int k = 0; k < h.WeaponCount && hand >= 0 && !g; ++k)
+      if (h.Weapons[k].Bone >= 0 && (h.Weapons[k].Bone == grip || h.Weapons[k].Bone == hand))
+      {
+        g = weapon_grip::Of(h.Weapons[k].Name);
+        which = k;
+      }
+    c.GripKept = -1;
+    if (!g)
+      return;
+    if (c.Clip->FromGame && grip >= 0 && c.Fit.TurnChannel[grip] >= 0 && c.Fit.MoveChannel[grip] >= 0)
+    {
+      pose_game_clips::Data const& d = *c.Clip->Game;
+      pose_game_clips::Data::Channel const& turn = d.Turns[c.Fit.TurnChannel[grip]];
+      pose_game_clips::Data::Channel const& move = d.Moves[c.Fit.MoveChannel[grip]];
+      if (ClipHolds(d, turn, move, *g))
+      {
+        uint32_t a = 0, b = 0;
+        float frac = 0.f;
+        pose_game_clips::KeysAt(d, c.Time * (double)d.Fps, a, b, frac);
+        pose_game_clips::Move(d, move, a, b, frac, c.Local[grip]);   // (its turn is the clip's already)
+        return;
+      }
+    }
+    c.GripKept = which;
+    if (grip >= 0)
+      memcpy(c.Local[grip], h.Base[grip], sizeof(h.Base[grip]));
+    static bool onHand[MaxBones];
+    for (int i = 0; i < h.Bones; ++i)
+    {
+      int p = h.Parents[i];
+      onHand[i] = i != grip && p >= 0 && p < i && (p == hand || onHand[p]);
+      if (onHand[i] && h.InHeld[i])
+        memcpy(c.Local[i], h.Base[i], sizeof(h.Base[i]));
+    }
   }
 
   // Each frame for a held pose (KeepHeld, before its locals are handed): its
@@ -4214,8 +6968,9 @@ namespace
     "of its lip closures and lip shapes, and a whisper opens the jaw about half as far, with weaker and partly wrong "
     "lip shapes.\n\nThe "
     "movements lie on top of the pose: the jaw, the lips and the mouth's corners keep your own edits and keyframes "
-    "underneath. Works on Faith, KrugerSec and people with a full skeleton (on a character without those mouth bones "
-    "only the sound plays). While a replay records or plays, every held pose steps aside and its mouth with it; the "
+    "underneath. Works on Faith, KrugerSec and people with a full skeleton (on a character without those mouth bones, "
+    "the low-detail people among them, no mouth moves: the sound plays, and with A living face their head moves). While "
+    "a replay records or plays, every held pose steps aside and its mouth with it; the "
     "voice's sound still plays.\n\nThe "
     "sound is played by Windows beside the game's own, in step with the voice's time: it isn't placed in the world, "
     "the game's volume settings don't change it, and it's heard only while the game's window is in front.";
@@ -4247,8 +7002,8 @@ namespace
     "The numbers come from studies of people talking and from the game's own animation, and were checked on "
     "computer-made voices and one recording of a person.\n\n"
     "Your own edits and keyframes of the eyes, the eyelids, the eyebrows, the head and the neck stay underneath. "
-    "Works on Faith, KrugerSec and people with full face bones. Like the mouth, it steps aside while a replay records "
-    "or plays.";
+    "Works on Faith, KrugerSec and people with full face bones; on the low-detail people (no face bones) only the head "
+    "moves. Like the mouth, it steps aside while a replay records or plays.";
 
   // The (?) text of "Feeling"
   // (VoiceFeel.h / .cpp, VoiceFeelFace.h, VoiceFeelTables.h; Research_Pose_Editor section 31)
@@ -4339,15 +7094,16 @@ namespace
     std::string Error;
     int HeldId = 0;                          // the held pose it's for (Held::Id)
     std::string File;                        // its file's name (UTF-8)
+    unsigned Section = 0;                    // for a Timeline voice section of it (its Id; 0: the Voice tab's)
   };
   std::shared_ptr<VoiceLoad> g_VoiceLoad;
   std::vector<std::wstring> g_VoiceFiles;    // the folder's sound files
   ULONGLONG g_VoiceFilesListedAt = 0;
   char g_VoiceMessage[400] = "";
 
-  void ListVoiceFiles()
+  void ListVoiceFilesInto(std::vector<std::wstring>& files)
   {
-    g_VoiceFiles.clear();
+    files.clear();
     CreateDirectoryW(L"Cinematic Tools", nullptr);
     CreateDirectoryW(VoiceFolderW, nullptr);
     WIN32_FIND_DATAW data;
@@ -4360,27 +7116,48 @@ namespace
         do
         {
           if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-            g_VoiceFiles.push_back(data.cFileName);
+            files.push_back(data.cFileName);
         } while (FindNextFileW(find, &data));
         FindClose(find);
       }
     }
-    std::sort(g_VoiceFiles.begin(), g_VoiceFiles.end());
+    std::sort(files.begin(), files.end());
     // (a pattern of three letters also finds longer endings that begin with them: each file once)
-    g_VoiceFiles.erase(std::unique(g_VoiceFiles.begin(), g_VoiceFiles.end()), g_VoiceFiles.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+  }
+
+  void ListVoiceFiles()
+  {
+    ListVoiceFilesInto(g_VoiceFiles);
+  }
+
+  pose_rest::Rest const* RestOf(Held const& h);   // (PoseKinematics.inl)
+
+  // [HEAD ONLY] The Head bone's rest rotation in the model for a body with no face bones (the game's low-detail people:
+  // the voice's head-only rig takes the head's directions from it); null: no rest pose of its skeleton, or a skeleton made
+  // from the game's names (its bone order may not be the rest's)
+  float const* HeadRestQOf(Held const& h)
+  {
+    if (h.Skeleton < 0 || h.Skeleton >= pose_skeleton_live::Count() || pose_skeleton_live::IsMade(h.Skeleton))
+      return nullptr;
+    pose_rest::Rest const* rest = RestOf(h);
+    int head = BoneByName(h.Skeleton, "Head");
+    return rest && head >= 0 && head < rest->Bones ? rest->ModelQ[head] : nullptr;
   }
 
   // A file read on a thread of its own (the menu and the game go on), handed over by KeepVoiceLoad
-  void StartVoiceLoad(Held const& h, std::wstring const& file)
+  void StartVoiceLoad(Held const& h, std::wstring const& file, unsigned section = 0)
   {
     if (g_VoiceLoad)
       return;
     auto job = std::make_shared<VoiceLoad>();
     job->HeldId = h.Id;
     job->File = Utf8Of(file);
+    job->Section = section;
     std::wstring path = std::wstring(VoiceFolderW) + L"\\" + file;
     g_VoiceLoad = job;
-    _snprintf_s(g_VoiceMessage, sizeof(g_VoiceMessage), _TRUNCATE, "Reading %s...", job->File.c_str());
+    if (section == 0)
+      _snprintf_s(g_VoiceMessage, sizeof(g_VoiceMessage), _TRUNCATE, "Reading %s...", job->File.c_str());
     std::thread([job, path]
     {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -4417,45 +7194,10 @@ namespace
     h.Voice = VoicePlay();
   }
 
-  // A finished read handed to its held pose (under g_Mutex)
-  void KeepVoiceLoad()
+  // A sound read put on a held pose's voice (Held::Voice). openPlayer false: its player left closed (a Timeline
+  // voice section's, opened while it plays).
+  void PutVoice(Held& h, std::shared_ptr<voice::Sound const> const& sound, std::string const& file, bool openPlayer)
   {
-    if (!g_VoiceLoad)
-      return;
-    std::shared_ptr<voice::Sound const> sound;
-    std::string error, file;
-    int heldId = 0;
-    {
-      std::lock_guard<std::mutex> lock(g_VoiceLoad->Mutex);
-      if (!g_VoiceLoad->Done)
-        return;
-      sound = g_VoiceLoad->Sound;
-      error = g_VoiceLoad->Error;
-      file = g_VoiceLoad->File;
-      heldId = g_VoiceLoad->HeldId;
-    }
-    g_VoiceLoad.reset();
-    if (!sound)
-    {
-      _snprintf_s(g_VoiceMessage, sizeof(g_VoiceMessage), _TRUNCATE, "%s: %s", file.c_str(), error.c_str());
-      util::log::Warning("Pose: the voice %s: %s", file.c_str(), error.c_str());
-      return;
-    }
-    util::log::Write("Pose: voice read: %s%s%s", sound->Report.c_str(), sound->Warning.empty() ? "" : "; check: ",
-      sound->Warning.c_str());
-    if (util::DiagnosticsOn() && !sound->MouthNotes.empty())
-      util::log::Write("Pose: voice %s: its mouth analysis: %.900s", file.c_str(), sound->MouthNotes.c_str());
-    Held* held = nullptr;
-    for (int i = 0; i < MaxHeld && !held; ++i)
-      if (g_Held[i].Used && !g_Held[i].Restoring && g_Held[i].Id == heldId)
-        held = &g_Held[i];
-    if (!held)
-    {
-      _snprintf_s(g_VoiceMessage, sizeof(g_VoiceMessage), _TRUNCATE, "%s was read, but its pose was let go meanwhile",
-        file.c_str());
-      return;
-    }
-    Held& h = *held;
     // The new voice keeps the old one's settings (its clock, its amounts): another take of the same line
     VoicePlay keep = h.Voice;
     bool had = keep.Sound != nullptr;
@@ -4569,6 +7311,13 @@ namespace
     // wink, with five brow bones of six a lopsided raise). The fold bones and Neck1 are extras: left out one by one.
     voice_face::LifeRig& r = v.LifeRig;
     bool life = voice_face::FindLifeRig(h.Bones, s.Names, h.Parents, &h.Base[0][0], r);
+    // [HEAD ONLY] No Face bone (the game's low-detail people): the head alone, its directions from its rest pose
+    if (!life && BoneByName(h.Skeleton, "Face") < 0)
+    {
+      float const* headRest = HeadRestQOf(h);
+      if (headRest)
+        life = voice_face::FindHeadRig(h.Bones, s.Names, h.Parents, &h.Base[0][0], headRest, r);
+    }
     if (life)
     {
       auto held = [&](int bone) { return bone >= 0 && bone < h.Bones && h.InHeld[bone]; };
@@ -4606,14 +7355,19 @@ namespace
       voice_player::SetLog(&VoicePlayerLog);
       voice_player::SetFocusWindow((void*)g_gameHwnd);
     }
-    if (sound->Pcm && !sound->Pcm->empty())
+    if (openPlayer && sound->Pcm && !sound->Pcm->empty())
       v.Player = voice_player::Open(sound->Pcm, sound->Rate, sound->Channels);
     // (the lids' arrangement: the game keeps the lid bones on the lid's edge or at the eye's middle, and the blink
     // is made for each; which one this body had when its pose was taken is worth knowing when a blink looks wrong)
     // (the face's own directions are taken from the Face bone, both eye bones and HeadEnd: without them, Face stays
     // -1 and none of the three parts can be made, the head included)
     // (the rig's details are research: only with [Debug] Diagnostics on; a body with no Face bone is always told)
-    if (r.Face < 0)
+    if (r.HeadOnly)
+      util::log::Write("Pose: voice %s on %s 0x%I64X: no face bones (the game's low-detail rig): %s%s", file.c_str(), h.Label,
+        h.Entity, r.Ok ? "with A living face only its head moves (nods, the chin's dip at phrase ends, a slow drift, a lift "
+        "with each breath in, a share of each look away)" : "its Head bone isn't held in this pose: nothing moves",
+        !r.Ok ? "" : r.Neck1 >= 0 ? " (a part of it on Neck1)" : " (without Neck1)");
+    else if (r.Face < 0)
       util::log::Write("Pose: voice %s on %s 0x%I64X: for blinks, brow raises and head movement: no Face bone with both "
         "eye bones and HeadEnd that the tools can use: none of them", file.c_str(), h.Label, h.Entity);
     else if (util::DiagnosticsOn())
@@ -4653,10 +7407,64 @@ namespace
     else if (!sound->LifeNote.empty())
       util::log::Write("Pose: voice %s: %.300s", file.c_str(), sound->LifeNote.c_str());
     util::log::Write("Pose: voice %s on %s 0x%I64X: %s; the sound %s", file.c_str(), h.Label, h.Entity,
-      rig ? "its mouth's bones found (the jaw, six lip bones, two corners)" :
+      rig ? "its mouth's bones found (the jaw, six lip bones, two corners)" : r.HeadOnly ?
+      "it has no mouth bones (the game's low-detail rig): no mouth moves" :
       "this character has no mouth bones the tools know: no mouth moves",
-      v.Player >= 0 ? "has a place in the player" :
+      v.Player >= 0 ? "has a place in the player" : !openPlayer ? "is played from the Timeline's Voices row" :
       "has no place in the player (all its places are taken, or it is of a kind the player doesn't take): no sound is heard");
+  }
+
+  // A finished read handed to its held pose (under g_Mutex)
+  void KeepVoiceLoad()
+  {
+    if (!g_VoiceLoad)
+      return;
+    std::shared_ptr<voice::Sound const> sound;
+    std::string error, file;
+    int heldId = 0;
+    unsigned section = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_VoiceLoad->Mutex);
+      if (!g_VoiceLoad->Done)
+        return;
+      sound = g_VoiceLoad->Sound;
+      error = g_VoiceLoad->Error;
+      file = g_VoiceLoad->File;
+      heldId = g_VoiceLoad->HeldId;
+      section = g_VoiceLoad->Section;
+    }
+    g_VoiceLoad.reset();
+    Held* held = nullptr;
+    for (int i = 0; i < MaxHeld && !held; ++i)
+      if (g_Held[i].Used && !g_Held[i].Restoring && g_Held[i].Id == heldId)
+        held = &g_Held[i];
+    if (!sound)
+    {
+      if (section == 0)
+        _snprintf_s(g_VoiceMessage, sizeof(g_VoiceMessage), _TRUNCATE, "%s: %s", file.c_str(), error.c_str());
+      util::log::Warning("Pose: the voice %s: %s", file.c_str(), error.c_str());
+      if (section != 0 && held)
+        VoiceSectionRead(*held, section, sound, error, file);
+      return;
+    }
+    util::log::Write("Pose: voice read: %s%s%s", sound->Report.c_str(), sound->Warning.empty() ? "" : "; check: ",
+      sound->Warning.c_str());
+    if (util::DiagnosticsOn() && !sound->MouthNotes.empty())
+      util::log::Write("Pose: voice %s: its mouth analysis: %.900s", file.c_str(), sound->MouthNotes.c_str());
+    if (section != 0)
+    {
+      if (held)
+        VoiceSectionRead(*held, section, sound, error, file);
+      return;
+    }
+    if (!held)
+    {
+      _snprintf_s(g_VoiceMessage, sizeof(g_VoiceMessage), _TRUNCATE, "%s was read, but its pose was let go meanwhile",
+        file.c_str());
+      return;
+    }
+    ParkVoices(*held);   // the tab's own voice in Held::Voice
+    PutVoice(*held, sound, file, true);
     g_VoiceMessage[0] = 0;
   }
 
@@ -4666,8 +7474,10 @@ namespace
     VoicePlay const& v = h.Voice;
     if (!v.Sound || !v.On)
       return false;
+    // (the Timeline window's playhead dragged: the mouth follows it, no sound: a drag would play bursts, and play
+    // forwards while dragged back; 2026-11-30)
     if (v.Clock == VoiceTrackTime)
-      return h.KeyTrackMoving;
+      return h.KeyTrackMoving && !g_TrackPreview;
     if (v.Clock != VoiceKeysTime)
       return v.Playing;
     // The keyframes' playhead: moved on by its own clock only while there are keyframes (KeepKeys), whether or not
@@ -4675,9 +7485,10 @@ namespace
     if (h.Keys.Channels.empty() || !h.Keys.Playing)
       return false;
     if (h.Keys.Clock == pose_keys::Clock_Track)
-      return h.KeyTrackMoving;
+      return h.KeyTrackMoving && !g_TrackPreview;
     if (h.Keys.Clock == pose_keys::Clock_Clip)
-      return ClipUsable(h) && h.Clip.Playing;
+      return ClipUsable(h) && h.Clip.Playing && !AnimRowOn(h) &&
+        !(h.Clip.Clock == ClipTrackTime && g_TrackPreview);
     return true;
   }
 
@@ -5088,11 +7899,18 @@ namespace
     // The sound, where the voice's time is at this frame's reading of the clock (before its start and after its end
     // the player is silent by itself: a voice whose time runs in from before 0 is heard from its first sample)
     if (v.Player >= 0)
-      voice_player::Want(v.Player, v.On && v.Heard && moves, v.Time, v.Rate, v.Volume, g_ClipCounterSeconds);
+      voice_player::Want(v.Player, v.On && v.Heard && moves, v.Time - v.From, v.Rate, v.Volume, g_ClipCounterSeconds);
     if (!v.On)
       return;
     // (the face ahead of the sound only while it plays: paused, it shows the time it stands at)
     double at = v.Time + (moves ? (double)v.Lead * (double)v.Rate : 0.0);
+    // a trimmed section's face only within its trim
+    if (v.To >= 0.0)
+    {
+      if (v.Time < v.From || v.Time >= v.To)
+        return;
+      at = (std::max)(v.From, (std::min)(at, v.To - 1e-6));
+    }
     // [ALIVE] The settings within their ranges (one that isn't a number would never equal the take's and make it
     // again every AliveSettleMs)
     // (and the others too, so that no value typed into a slider that isn't a number stays in one: 0 for those)
@@ -5203,7 +8021,8 @@ namespace
       if (v.Life && v.LifeRig.Ok)
       {
         v.LifeTried = true;
-        nowOk = voice_face::FindLifeRig(h.Bones, names, h.Parents, &pose[0][0], now);
+        nowOk = v.LifeRig.HeadOnly ? voice_face::FindHeadRig(h.Bones, names, h.Parents, &pose[0][0], v.LifeRig.HeadRestQ,
+          now) : voice_face::FindLifeRig(h.Bones, names, h.Parents, &pose[0][0], now);
       }
       if (nowOk)
       {
@@ -5261,7 +8080,8 @@ namespace
         v.LifeHeadNow = now.Head;
       }
       float const* headQ = nowOk ? pose[now.HeadBone] + 4 : nullptr;
-      float const* faceQ = nowOk ? pose[now.Face] + 4 : nullptr;
+      // ([HEAD ONLY] no Face bone: its axes are the Head's own, and none is handed)
+      float const* faceQ = nowOk && now.Face >= 0 && now.Face < h.Bones ? pose[now.Face] + 4 : nullptr;
       float const* neck1Q = nowOk && now.Neck1 >= 0 ? pose[now.Neck1] + 4 : nullptr;
       // 1. The brows and the head
       if (nowOk)
@@ -5488,9 +8308,37 @@ namespace
     // (not while a clip, the keyframes or a voice change the pose every frame: the game can be a frame behind a
     // changing pose, and a jaw that opens fast would count as "not taken"; Voice.Moving is still the frame
     // before's here, the frame whose hand-over is checked)
-    if (liveOk && h.HandedOk && h.BodyTable && !(h.Clip.On && h.Clip.Playing) && !PlayingKeys(h) &&
-        !(h.Voice.Sound && h.Voice.On && (h.Voice.Rig.Ok || (h.Voice.Life && h.Voice.LifeRig.Ok) ||
-          (h.Voice.FeelRig.Ok && (h.Voice.Life || h.Voice.Feel >= 0))) && h.Voice.Moving))
+    bool poseMoves = ClipLive(h) || (AnimRowOn(h) && h.Anim.Moving) || PlayingKeys(h) || h.MotionWeight > 0.f ||
+      h.FootWeight > 0.f || h.FootBlend[0] < 1.f || h.FootBlend[1] < 1.f || (h.Voice.Sound && h.Voice.On &&
+      (h.Voice.Rig.Ok || (h.Voice.Life && h.Voice.LifeRig.Ok) || (h.Voice.FeelRig.Ok && (h.Voice.Life || h.Voice.Feel >= 0))) &&
+      h.Voice.Moving);
+    // [FLICKER] While it moves: whether the game's local pose changed since the frame before, for its held bones in the
+    // game's reduced list and for the others (with the full frame blend every bone changes every frame; with the
+    // reduced one the others only at the game's 30 Hz steps)
+    if (liveOk && h.HandedOk && h.BodyTable && poseMoves && !timeFrozen)
+    {
+      bool listed = false, other = false;
+      if (h.MovePrevOk)
+        for (int n = 0; n < h.Count; ++n)
+        {
+          int i = (int)h.List[n];
+          bool changed = false;
+          for (int k = 0; k < FloatsPerBone && !changed; ++k)
+            changed = !(fabsf(liveLocal[i][k] - h.MovePrev[i][k]) <= 1e-6f);
+          if (changed && h.InReduced[i])
+            listed = true;
+          else if (changed)
+            other = true;
+        }
+      ++h.MoveFrames;
+      h.MoveListed += listed;
+      h.MoveOther += other;
+      memcpy(h.MovePrev, liveLocal, (size_t)h.Bones * sizeof(liveLocal[0]));
+      h.MovePrevOk = true;
+    }
+    else
+      h.MovePrevOk = false;
+    if (liveOk && h.HandedOk && h.BodyTable && !poseMoves)
     {
       float worst = 0.f;
       bool taken = true;
@@ -5531,6 +8379,27 @@ namespace
         util::log::Write("Pose: %s 0x%I64X: the game took the pose in %d of %d frames with time running, %d of %d with "
           "time frozen; the most a held bone was off its parent times the pose: %.1f cm", h.Label, h.Entity, h.Taken,
           h.Frames, h.FrozenTaken, h.FrozenFrames, h.Worst * 100.f);
+      }
+      {
+        // [FLICKER] (while its pose moved; the passes, 2026-11-23, the review's F5: every pass of its body's slot with our
+        // override in the window, its pose moving or not, time running or frozen)
+        int index = (int)(&h - g_Held);
+        int passes = g_Watches[index].OurPasses.exchange(0, std::memory_order_relaxed);
+        if (h.MoveFrames > 0)
+        {
+          double seconds = (now - h.CheckSince) / 1000.0;
+          char blended[160];
+          if (g_IdleHooked)
+            sprintf_s(blended, "in the whole %.0f s (its pose moving or not, time running or frozen) the game blended the "
+              "tools' pose in %d passes", seconds, passes);
+          else
+            strcpy_s(blended, "its pose blend isn't hooked: passes not counted");
+          util::log::Write("Pose: %s 0x%I64X: while its pose moved with time running (last %.0f s): %d frames; its local "
+            "pose changed from the frame before in %d of them for its held bones in the game's reduced list (%s), in %d for "
+            "its other held bones; %s", h.Label, h.Entity, seconds, h.MoveFrames, h.MoveListed,
+            h.ReducedCount >= 0 ? "as read" : "not read: all counted as others", h.MoveOther, blended);
+        }
+        h.MoveFrames = h.MoveListed = h.MoveOther = 0;
       }
       if (g_IdleOn)
       {
@@ -5586,10 +8455,14 @@ namespace
     if (liveOk)
       memcpy(h.World, chain, (size_t)h.Bones * FloatsPerBone * sizeof(float));
     UpdateIdle(h, (int)(&h - g_Held), now);
-    bool clipPose = AdvanceClip(h);
+    // (2c.1) its Timeline's Animation row: while it drives, its pose is the base (BaseOf) and the clip waits (not
+    // advanced); made after the keyframes, as the clip's pose is (its Hips' heading reads their turn)
+    bool clipPose = !AnimRowOn(h) && AdvanceClip(h);
     KeepKeys(h);
+    KeepAnimRow(h);
     if (clipPose)
       MakeClipPose(h);
+    KeepVoiceRow(h);   // the Voices row's section under the track's time in Held::Voice
     KeepVoice(h);
     // (EditedLocal, AddIdle, AddVoice per bone as before 2026-11-16, then the kinematics' layers: PoseMotion.inl)
     MakeHandedPose(h, buffer, liveOk);
@@ -5618,7 +8491,7 @@ namespace
     h.Aside = false;
 
     int k = h.Next;
-    h.Body[k] = { buffer, &h.ListVector, &h.MapVector, 1.f, (unsigned int)h.Count, (int)body.Handle, 0 };
+    h.Body[k] = { buffer, &h.ListVector, &h.MapVector, HeldWeight, (unsigned int)h.Count, (int)body.Handle, 0 };
     bool bodyIn = HandTo(h.Body, k, body, h.BodyTable, h.BodyTableHandle);
     if (!bodyIn)
     {
@@ -5636,7 +8509,7 @@ namespace
     bool boxIn = false;
     if (boxSame)
     {
-      h.Box[k] = { buffer, &h.ListVector, &h.MapVector, 1.f, (unsigned int)h.Count, (int)box.Handle, 0 };
+      h.Box[k] = { buffer, &h.ListVector, &h.MapVector, HeldWeight, (unsigned int)h.Count, (int)box.Handle, 0 };
       boxIn = HandTo(h.Box, k, box, h.BoxTable, h.BoxTableHandle);
       if (!boxIn && !h.BoxRefused)
         util::log::Warning("Pose: %s 0x%I64X: its box pose's slot 0x%X holds another override", h.Label, h.Entity,
@@ -5651,6 +8524,8 @@ namespace
     }
     h.Next ^= 1;
     h.HandedOk = true;
+    // [FLICKER] once a hold, after its first hand-over (2026-11-23, the review's F6)
+    SayReducedList(h);
     SetPutBack(index, 0, false);
     SetPutBack(index, 1, !boxIn);
     // Its weapons with the posed bones
@@ -5711,14 +8586,24 @@ namespace
               continue;
             if (k == 0 && !withBody++)
               firstBones = slot.Bones;
-            if (count < max)
+            // (full: in place of the farthest one not held, if nearer or held)
+            float distance = Distance3(place, camera);
+            int at = count;
+            if (count >= max)
             {
-              out[count] = Candidate{};
-              out[count].Entity = entity;
-              out[count].Animatable = animatable;
-              out[count].Distance = Distance3(place, camera);
-              ++count;
+              at = -1;
+              for (int i = 0; i < max; ++i)
+                if ((at < 0 || out[i].Distance > out[at].Distance) && !HeldEntity(out[i].Entity, true))
+                  at = i;
+              if (at < 0 || (distance >= out[at].Distance && !HeldEntity(entity, true)))
+                continue;
             }
+            else
+              ++count;
+            out[at] = Candidate{};
+            out[at].Entity = entity;
+            out[at].Animatable = animatable;
+            out[at].Distance = distance;
           }
         }
       }
@@ -5729,18 +8614,31 @@ namespace
     return count;
   }
 
+  // Faith first, then the nearest: the farthest left out over MaxCandidates, but not Faith and the held ones
+  void KeepNearest(std::vector<Candidate>& found)
+  {
+    std::stable_sort(found.begin(), found.end(), [](Candidate const& a, Candidate const& b)
+    {
+      if ((a.Kind == Kind_Faith) != (b.Kind == Kind_Faith))
+        return a.Kind == Kind_Faith;
+      return a.Distance < b.Distance;
+    });
+    for (size_t i = found.size(); i-- > 0 && (int)found.size() > MaxCandidates;)
+      if (!found[i].Held && found[i].Kind != Kind_Faith)
+        found.erase(found.begin() + i);
+  }
+
   // People, drones and Faith that can be posed, nearest first. Game thread.
   void ScanCandidates(__int64 soldier, ULONGLONG now)
   {
     std::vector<Candidate> found;
-    float camera[3] = { 0.f, 0.f, 0.f }, look[3] = { 0.f, 0.f, 1.f };
+    float camera[3] = { 0.f, 0.f, 0.f };
     bool haveCamera = false;
     {
       std::lock_guard<std::mutex> lock(g_ViewMutex);
       if (g_View.Ok)
       {
         camera[0] = g_View.T[12]; camera[1] = g_View.T[13]; camera[2] = g_View.T[14];
-        look[0] = -g_View.T[8]; look[1] = -g_View.T[9]; look[2] = -g_View.T[10];
         haveCamera = true;
       }
     }
@@ -5785,43 +8683,24 @@ namespace
         addOne(Kind_Faith, soldier, animatable, body, faithThere && haveCamera ? Distance3(faithPlace, camera) : 0.f);
     }
 
-    // People: the attach scan's characters (not swarm members)
+    // People: the attach scan's characters (not swarm members), the nearest ones with a body and all held ones
     if (haveCamera)
     {
-      if (!g_ClassesFound)
+      std::vector<__int64> people;
+      std::vector<DirectX::XMFLOAT3> places;
+      ClientCharactersNear(soldier, camera, ScanRadius, people, &places);
+      std::vector<std::pair<float, __int64>> byDistance;
+      for (size_t i = 0; i < people.size(); ++i)
+        byDistance.push_back({ Distance3(&places[i].x, camera), people[i] });
+      std::sort(byDistance.begin(), byDistance.end());
+      for (size_t i = 0; i < byDistance.size(); ++i)
       {
-        bool fromFaith = false;
-        g_ClassesFound = attach::FindClasses(soldier, fromFaith);
-        if (!g_ClassesFound && !g_ClassesLogged)
-        {
-          util::log::Warning("Pose: the game's entity classes weren't found: only Faith and drones are listed");
-          g_ClassesLogged = true;
-        }
-      }
-      if (g_ClassesFound)
-      {
-        if (!g_Scan)
-          g_Scan = std::make_unique<attach::Scan>();
-        g_Found.resize(256);
-        attach::View view{};
-        view.Camera = DirectX::XMFLOAT3(camera[0], camera[1], camera[2]);
-        Normalize3(look);
-        view.Look = DirectX::XMFLOAT3(look[0], look[1], look[2]);
-        view.Skip = soldier;
-        int count = attach::ScanNearby(view, ScanRadius, g_Found.data(), (int)g_Found.size(), *g_Scan);
-        for (int n = 0; n < count && (int)found.size() < MaxCandidates; ++n)
-        {
-          attach::Target const& target = g_Found[n];
-          if (target.Agent >= 0 || target.Entity == soldier || strcmp(attach::KindOf(target), "character") != 0)
-            continue;
-          __int64 animatable = 0;
-          LiveSlot slot{};
-          if (!BodySlot(target.Entity, CharacterBodyOffset, animatable, slot))
-            continue;
-          float place[3];
-          float distance = EntityPlace(target.Entity, place) ? Distance3(place, camera) : target.Distance;
-          addOne(Kind_Person, target.Entity, animatable, slot, distance);
-        }
+        if ((int)found.size() >= MaxCandidates && !HeldEntity(byDistance[i].second, true))
+          continue;
+        __int64 animatable = 0;
+        LiveSlot slot{};
+        if (BodySlot(byDistance[i].second, CharacterBodyOffset, animatable, slot))
+          addOne(Kind_Person, byDistance[i].second, animatable, slot, byDistance[i].first);
       }
 
       // Drones: whether they have a body of their own wasn't known (the log
@@ -5829,7 +8708,7 @@ namespace
       int drones = 0, withBody = 0, firstBones = 0;
       static Candidate droneFound[MaxCandidates];
       int droneCount = WalkDrones(camera, droneFound, MaxCandidates, drones, withBody, firstBones);
-      for (int n = 0; n < droneCount && (int)found.size() < MaxCandidates; ++n)
+      for (int n = 0; n < droneCount; ++n)
       {
         Candidate& c = droneFound[n];
         LiveSlot slot{};
@@ -5847,12 +8726,7 @@ namespace
         g_DronesLogged = true;
       }
     }
-    std::stable_sort(found.begin(), found.end(), [](Candidate const& a, Candidate const& b)
-    {
-      if ((a.Kind == Kind_Faith) != (b.Kind == Kind_Faith))
-        return a.Kind == Kind_Faith;
-      return a.Distance < b.Distance;
-    });
+    KeepNearest(found);
     g_Candidates.swap(found);
     g_ScannedAt = now;
   }
@@ -6155,7 +9029,7 @@ namespace
       return g_ClipTrackTime >= 0.0;
     if (h.Keys.Clock == pose_keys::Clock_Clip)
       return !h.Keys.Channels.empty() && ClipUsable(h) && h.Clip.Clock == ClipTrackTime && h.Clip.Playing &&
-        h.Keys.Playing;
+        h.Keys.Playing && !AnimRowOn(h);
     return false;
   }
 
@@ -6168,7 +9042,7 @@ namespace
     if (h.Keys.Clock == pose_keys::Clock_Track)
       return h.Keys.Playing && h.KeyTrackMoving;
     if (h.Keys.Clock == pose_keys::Clock_Clip)
-      return h.Keys.Playing && ClipUsable(h) && h.Clip.Playing;
+      return h.Keys.Playing && ClipUsable(h) && h.Clip.Playing && !AnimRowOn(h);
     return false;
   }
 
@@ -6274,6 +9148,7 @@ namespace
     if (count <= 0)
       return 0;
     PushKeyUndo(h, merge);
+    StopLayersFor(h, bones, count, -1.0, true);
     int holds = 0;
     for (int k = 0; k < count; ++k)
       holds += KeyBone(h, bones[k]);
@@ -6412,6 +9287,7 @@ namespace
     if (found == 0)
       return 0;
     PushKeyUndo(h);
+    StopLayersFor(h, bones, count, h.Keys.Time);
     int removed = 0;
     for (int k = 0; k < count; ++k)
     {
@@ -6441,6 +9317,7 @@ namespace
     ForgetStash(h);
     HistoryStep step = std::move(from.back());
     from.pop_back();
+    StopLayersForKeys(h, step.Keys);
     HistoryStep now = StepOf(h, SnapshotOf(h));
     now.Settings = step.Settings;   // (Redo of a load puts the file's settings back)
     to.push_back(std::move(now));
@@ -6485,14 +9362,117 @@ namespace
     return true;
   }
 
+  // The playing layers stopped in the middle of a play (keys off, keyframes changed): they fade from a copy of the
+  // keys where they are to the pose as it is, as a play's end does once stopped
+  void StopLayers(Held& h, double at)
+  {
+    if (h.KeysTailOn || !(h.MotionWeight > 0.f) || h.Keys.Channels.empty())
+      return;
+    h.TailKeys = h.Keys;
+    h.KeysTailOn = h.KeysTailFrozen = true;
+    h.KeysTail = 0.0;
+    h.KeysTailAt = at;
+    h.KeysTailRevision = h.Keys.Revision;
+  }
+
+  // Whether a playing layer reads this bone's keyframes (Soft stops, Loose timing, Drift: the upper body but the face):
+  // a change to them mid-play would show at once (Foot lock eases a foot's stand itself: FootLock)
+  bool LayersReadKeys(Held const& h, int bone)
+  {
+    return bone >= 0 && bone < h.Bones && !h.Face[bone] && (g_SoftStops > 0.f || g_LooseTiming > 0.f || g_Drift > 0.f) &&
+      h.Kin.Steps[bone] > 0;
+  }
+
+  // Whether a playing layer loops with the keyframes' Length (Soft stops, Loose timing, Breathing, Drift; Loop on or
+  // easing off): a new Length mid-play would show at once
+  bool LayersReadLength(Held const& h)
+  {
+    return h.MotionWeight > 0.f && (h.Keys.Loop || h.LoopLifeWeight > 0.f) &&
+      (g_SoftStops > 0.f || g_LooseTiming > 0.f || g_Breathing > 0.f || g_Drift > 0.f);
+  }
+
+  // Keyframes about to change under the playing layers: they stop (StopLayers) if a layer reads the keys of one of
+  // these bones that has keys (at >= 0: a key at that time; firstKeys: one with none yet too, its first keyframe)
+  void StopLayersFor(Held& h, int const* bones, int count, double at, bool firstKeys)
+  {
+    for (int n = 0; n < count; ++n)
+    {
+      if (!LayersReadKeys(h, bones[n]))
+        continue;
+      pose_keys::Channel const* c = pose_keys::Find(h.Keys, bones[n]);
+      if (c != nullptr ? at < 0.0 || pose_keys::KeyAt(*c, at) >= 0 : firstKeys)
+      {
+        StopLayers(h, h.Keys.Time);
+        return;
+      }
+    }
+  }
+
+  // (every bone with a key at this time)
+  void StopLayersAt(Held& h, double at)
+  {
+    for (pose_keys::Channel const& c : h.Keys.Channels)
+      if (LayersReadKeys(h, c.Bone) && pose_keys::KeyAt(c, at) >= 0)
+      {
+        StopLayers(h, h.Keys.Time);
+        return;
+      }
+  }
+
+  // (Undo, Redo: the bones whose keys differ from these)
+  void StopLayersForKeys(Held& h, std::vector<pose_keys::Channel> const& keys)
+  {
+    auto other = [&](int bone) -> pose_keys::Channel const*
+    {
+      for (pose_keys::Channel const& c : keys)
+        if (c.Bone == bone)
+          return &c;
+      return nullptr;
+    };
+    auto same = [](pose_keys::Channel const& a, pose_keys::Channel const* b)
+    {
+      if (b == nullptr || a.Keys.size() != b->Keys.size())
+        return false;
+      for (size_t n = 0; n < a.Keys.size(); ++n)
+      {
+        pose_keys::Key const& x = a.Keys[n];
+        pose_keys::Key const& y = b->Keys[n];
+        if (x.Time != y.Time || x.Ease != y.Ease || memcmp(x.Turn, y.Turn, sizeof(x.Turn)) != 0 ||
+            memcmp(x.Move, y.Move, sizeof(x.Move)) != 0)
+          return false;
+      }
+      return true;
+    };
+    bool changed = false;
+    for (pose_keys::Channel const& c : h.Keys.Channels)
+      changed = changed || (LayersReadKeys(h, c.Bone) && !same(c, other(c.Bone)));
+    for (pose_keys::Channel const& c : keys)
+      changed = changed || (LayersReadKeys(h, c.Bone) && pose_keys::Find(h.Keys, c.Bone) == nullptr);
+    if (changed)
+      StopLayers(h, h.Keys.Time);
+  }
+
   void RemoveAllKeys(Held& h)
   {
     if (h.Keys.Channels.empty())
       return;
     PushKeyUndo(h);
+    StopLayers(h, h.Keys.Time);
     h.Keys.Channels.clear();
     ++h.Keys.Revision;
     h.Keys.Playing = false;
+  }
+
+  // A bone's keyframes all taken away (the key menu)
+  void RemoveBoneKeys(Held& h, int bone)
+  {
+    if (pose_keys::Find(h.Keys, bone) == nullptr)
+      return;
+    PushKeyUndo(h);
+    StopLayersFor(h, &bone, 1);
+    pose_keys::RemoveChannel(h.Keys, bone);
+    if (h.Keys.Channels.empty())
+      h.Keys.Playing = false;
   }
 
   void SetPlayhead(Held& h, double t)
@@ -6527,12 +9507,21 @@ namespace
     }
   }
 
+  // Keyframes on the clip's clock with a single pose of the game's on: no time to play (the keyframes' Play is greyed
+  // out and its hotkey does nothing: KeepGameClipLoad puts the clip on paused, and playing would stop the idle
+  // movement and the bones' grab). The keyframes can play on another clock
+  bool NoTimeToPlay(Held const& h)
+  {
+    return h.Keys.Clock == pose_keys::Clock_Clip && ClipUsable(h) && h.Clip.Clip->FromGame &&
+      GameClipSingle(*h.Clip.Clip);
+  }
+
   // Play / Pause, as the Pose window's button and its hotkey do it (on the clip's clock the clip with them)
   void TogglePlay(Held& h)
   {
-    if (pose_keys::KeyCount(h.Keys) == 0 || h.Keys.Clock == pose_keys::Clock_Track)
+    if (pose_keys::KeyCount(h.Keys) == 0 || h.Keys.Clock == pose_keys::Clock_Track || NoTimeToPlay(h))
       return;
-    bool clipClock = h.Keys.Clock == pose_keys::Clock_Clip && ClipUsable(h);
+    bool clipClock = h.Keys.Clock == pose_keys::Clock_Clip && ClipUsable(h) && !AnimRowOn(h);   // (2c.1)
     bool shownPlaying = clipClock ? (h.Keys.Playing && h.Clip.Playing) : h.Keys.Playing;
     bool wasOn = h.Keys.On;
     CommitAutoKey(h);
@@ -6547,6 +9536,7 @@ namespace
       SetPlayhead(h, 0.0);
     if (clipClock)
     {
+      // (a single pose of the game's never gets here, NoTimeToPlay: it stays paused. A file clip plays)
       ClipPlay& c = h.Clip;
       c.Playing = h.Keys.Playing;
       if (c.Playing && !c.Loop && c.Clock != ClipTrackTime && c.Time >= c.Clip->Length())
@@ -6697,22 +9687,82 @@ namespace
     h.KeysTimeMoved = false;
     h.KeysDt = 0.0;
     if (a.Channels.empty())
+    {
+      if (h.KeysTailOn)
+        h.KeysTailFrozen = true;   // (kept till the layers fade: breathing and drift go on from where they were)
       return;
+    }
     if (a.Clock == pose_keys::Clock_Track)
       a.Playing = true;   // the track plays it: this clock has no pause of its own
     ClipPlay const& c = h.Clip;
     double timeBefore = a.Time;
+    h.KeysTimeBefore = timeBefore;
+    if (!h.KeysTailOn && a.Time != h.KeysAppliedTime)
+      h.KeysWrapped = false;   // (set since the pose was made)
+    // A new Length while the layers loop with it (typed, dragged, Undo, a key dragged past the end, the Clip clock):
+    // they stop where they are the same way as keys off, from the keys with the Length they had (before the time moves,
+    // so a wrap into the new Length isn't counted in the layers' time)
+    if (a.Length != h.LayersLength && !h.KeysTailOn && LayersReadLength(h))
+    {
+      StopLayers(h, timeBefore);
+      if (h.KeysTailOn)
+        h.TailKeys.Length = h.LayersLength;
+    }
+    h.LayersLength = a.Length;
+    bool wasPlaying = a.Playing;
     pose_keys::Advance(a, g_ClipRealDt, g_ClipGameScale, g_ClipTrackTime, c.Time, ClipUsable(h));
     h.KeysTimeMoved = a.Time != timeBefore;
     // How far it moved (the follow-through's springs step by it): a loop's wrap is time going on, not back
     double dt = a.Time - timeBefore;
     if (dt < 0.0 && a.Loop && a.Length > 0.0 && timeBefore - a.Time > 0.5 * a.Length)
+    {
       dt += a.Length;
+      if (!h.KeysTailOn && a.On)
+      {
+        h.LifeWrapped += a.Length;   // (the layers' time wraps with it: not stopped or stopping)
+        h.KeysWrapped = true;
+      }
+    }
+    else if (dt < 0.0 && !h.KeysTailOn && a.On)
+      h.KeysWrapped = false;   // (moved back: the Track and Clip clocks set it each frame; keys off: kept for StopLayers)
     h.KeysDt = std::isfinite(dt) && dt > 0.0 ? (dt > 0.25 ? 0.25 : dt) : 0.0;
-    if (!a.On)
-      return;
+    // A play's end settles (with a layer that settles on): the layers' time goes on past it by the keys' own clock
+    // (Game, Real); a play, a new time, a change of the keys, Loop, keys off, a drag or an edit (a slider) stops it
+    // where it is (a play's own layers start afresh once it has faded)
     int index = (int)(&h - g_Held);
-    if ((g_Drag.On && g_Drag.Held == index) || ((g_Move.On || g_Move.Pending) && g_Move.Held == index))
+    bool dragged = (g_Drag.On && g_Drag.Held == index) || ((g_Move.On || g_Move.Pending) && g_Move.Held == index);
+    bool edited = false;
+    if (h.KeysTailOn && !h.KeysTailFrozen)
+      for (int n = 0; n < h.Count && !edited; ++n)
+        edited = KeyRefDiffers(h, (int)h.List[n]);
+    if (h.KeysTailOn && (a.Playing || a.Time != h.KeysTailAt || a.Revision != h.KeysTailRevision || !a.On || a.Loop ||
+        dragged || edited))
+      h.KeysTailFrozen = true;   // (kept in the layers' time as they fade toward the pose as it is: no jump)
+    // Keys off in the middle of a play: the layers stop where they are the same way, from a copy of the keys
+    if (!a.On)
+      StopLayers(h, timeBefore);
+    bool ended = wasPlaying && !a.Playing && !a.Loop && a.Time >= a.Length && (a.Clock == pose_keys::Clock_Game ||
+      a.Clock == pose_keys::Clock_Real);
+    if (ended && a.On && !dragged && h.MotionWeight > 0.f && !h.KeysTailOn && (LayersAsked() || g_FollowThrough > 0.f))
+    {
+      h.TailKeys = a;
+      h.KeysTailOn = true;
+      h.KeysTailFrozen = false;
+      h.KeysTail = 0.0;
+      h.KeysTailAt = a.Time;
+      h.KeysTailRevision = a.Revision;
+    }
+    else if (h.KeysTailOn && !h.KeysTailFrozen && h.KeysTail < KeysTailSeconds)
+    {
+      double step = g_ClipRealDt * (a.Clock == pose_keys::Clock_Game ? (double)g_ClipGameScale : 1.0) * (double)a.Speed;
+      step = std::isfinite(step) && step > 0.0 ? (step > 0.25 ? 0.25 : step) : 0.0;
+      step = (std::min)(step, KeysTailSeconds - h.KeysTail);
+      h.KeysTail += step;
+      h.KeysDt = step;
+    }
+    if (h.KeysTailOn && h.KeysTailFrozen)
+      h.KeysDt = 0.0;   // (the layers' time stays)
+    if (!a.On || dragged)
       return;
     ApplyKeysNow(h);
   }
@@ -6831,6 +9881,11 @@ namespace
       for (int i = 0; i < h.WeaponCount; ++i)
         ResetWeapon(h.Weapons[i]);
     h.HistoryHasKeys = false;   // the step just pushed holds the keyframes as they are: their change is in it
+    int asked[MaxBones], askedCount = 0;
+    for (int b = 0; b < h.Bones; ++b)
+      if (a.Bones[b])
+        asked[askedCount++] = b;
+    StopLayersFor(h, asked, askedCount, -1.0, keyframe);
     if (keyframe)
     {
       int list[MaxBones];
@@ -6992,10 +10047,75 @@ namespace
     g_FilesListedAt = 0;
   }
 
+  // LoadPose's face (f: read again): another face's, told by its eyes' places, gives each bone its change from that face
+  // at rest, put on this one's; its turns alone if it isn't a known face
+  void LoadFace(Held& h, FILE* f, bool sameSkeleton)
+  {
+    static char const* const Lids[4] = { "LeftUpEyelid", "LeftLowEyelid", "RightUpEyelid", "RightLowEyelid" };
+    static float q[MaxBones][4], t[MaxBones][3];
+    static bool has[MaxBones];
+    memset(has, 0, sizeof(has));
+    char line[512], bone[128];
+    rewind(f);
+    while (fgets(line, sizeof(line), f))
+    {
+      float v[7];
+      if (line[0] == '#' || sscanf_s(line, "%127s %f %f %f %f %f %f %f", bone, (unsigned)sizeof(bone), &v[0], &v[1], &v[2],
+          &v[3], &v[4], &v[5], &v[6]) != 8)
+        continue;
+      int i = BoneByName(h.Skeleton, bone);
+      if (i < 0 || !h.InHeld[i] || !h.Face[i])
+        continue;
+      has[i] = true;
+      QNorm(v);
+      memcpy(q[i], v, sizeof(q[i]));
+      memcpy(t[i], v + 4, sizeof(t[i]));
+    }
+    int eye[2] = { BoneByName(h.Skeleton, "LeftEye"), BoneByName(h.Skeleton, "RightEye") };
+    if (eye[0] < 0 || eye[1] < 0 || !has[eye[0]] || !has[eye[1]])
+      return;
+    bool same = pose_game_clips::SameFace(t[eye[0]], t[eye[1]], h.Base[eye[0]], h.Base[eye[1]]);
+    int from = pose_game_clips::RestFace(t[eye[0]], t[eye[1]]);
+    // (Faith's poses are her own face's, her eyes moved by hand too, unless they are another rest pose's)
+    if (sameSkeleton && (same || (from <= 0 && strstr(h.Asset, "skeleton_faith"))))
+      return;
+    int to = pose_game_clips::RestFace(h.Base[eye[0]], h.Base[eye[1]]);
+    auto way = [&](int i, float* out)
+    {
+      float const* there = pose_game_clips::RestPlace(from, BoneName(h, i));
+      float const* here = pose_game_clips::RestPlace(to, BoneName(h, i));
+      for (int k = 0; k < 3; ++k)
+        out[k] = there && !same ? (here ? here : h.Base[i])[k] - there[k] : 0.f;
+    };
+    for (int i = 0; i < h.Bones; ++i)
+    {
+      if (!has[i])
+        continue;
+      h.Move[i][0] = h.Move[i][1] = h.Move[i][2] = 0.f;
+      if (!same && from < 0)
+        continue;
+      float ofBone[3], ofEye[3], arm[3];
+      way(i, ofBone);
+      for (int k = 0; k < 3; ++k)
+        t[i][k] += ofBone[k];
+      for (int n = 0; n < 4; ++n)
+        if (!strcmp(BoneName(h, i), Lids[n]))
+        {
+          way(eye[n / 2], ofEye);
+          for (int k = 0; k < 3; ++k)
+            arm[k] = ofBone[k] - ofEye[k];
+          pose_game_clips::TurnLid(q[i], arm, t[i]);
+        }
+      for (int k = 0; k < 3; ++k)
+        h.Move[i][k] = t[i][k] - BaseOf(h, i)[k];
+      ClampMove(h, i);
+    }
+  }
+
   // Each saved bone with the same name in the held skeleton gets the saved
   // rotation; the held root its translation, and every bone its translation
   // when the pose was saved from the same skeleton (another skeleton's bones
-  // are other lengths)
+  // are other lengths; another face's: LoadFace)
   void LoadPose(Held& h, char const* name)
   {
     char path[MAX_PATH];
@@ -7032,6 +10152,11 @@ namespace
         ++notHere;
         continue;
       }
+      // (the weapon on Wep_Root stays in the hand)
+      float apart = sqrtf(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+      if (i == h.GripBone && g_WeaponsFollow && std::any_of(h.Weapons, h.Weapons + h.WeaponCount, [=](HeldWeapon const& w) {
+          return w.Bone == i && (!sameSkeleton || !weapon_grip::MayHold(w.Name, apart)); }))
+        continue;
       QNorm(q);
       // local = turn * base, so turn = saved * base^-1 (the base shown: a
       // clip's frame while one is on)
@@ -7049,6 +10174,7 @@ namespace
         h.Move[i][0] = h.Move[i][1] = h.Move[i][2] = 0.f;
       ++set;
     }
+    LoadFace(h, f, sameSkeleton);
     fclose(f);
     if (set > 0)
       PushUndo(h, before);
@@ -7087,6 +10213,16 @@ namespace
     std::sort(g_KeyFiles.begin(), g_KeyFiles.end());
   }
 
+  // A keyframe file's bones with keyframes or a pose (its eyes may be there for their places alone)
+  bool FileBoneUsed(pose_keys::FileBone const& b)
+  {
+    return b.HasStatic || !b.Keys.empty();
+  }
+  int FileBonesUsed(pose_keys::File const& file)
+  {
+    return (int)std::count_if(file.Bones.begin(), file.Bones.end(), FileBoneUsed);
+  }
+
   bool SaveKeys(Held const& h, char const* name, bool quiet)
   {
     char clean[64];
@@ -7111,7 +10247,7 @@ namespace
     char path[MAX_PATH];
     _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s.posekeys", PoseFolder, clean);
     pose_keys::File file;
-    int keys = KeysFileOf(h, file);
+    int keys = KeysFileOf(h, file, quiet);
     std::string error;
     if (!pose_keys::SaveFile(path, file, error))
     {
@@ -7130,35 +10266,42 @@ namespace
     }
     if (!quiet)
     {
-      _snprintf_s(g_FileMessage, sizeof(g_FileMessage), _TRUNCATE, "Saved %s (%d bones, %d keyframes)", path,
-        (int)file.Bones.size(), keys);
+      _snprintf_s(g_FileMessage, sizeof(g_FileMessage), _TRUNCATE, "Saved %s (%d bones, %d keyframes%s)", path,
+        FileBonesUsed(file), keys, RowSavedWords(file, (int)h.Anim.Sections.size(), (int)h.Voices.Sections.size()).c_str());
       util::log::Write("Pose: %s saved from %s 0x%I64X (%d bones, %d keyframes)", path, h.Label, h.Entity,
-        (int)file.Bones.size(), keys);
+        FileBonesUsed(file), keys);
     }
     g_KeyFilesListedAt = 0;
     return true;
   }
 
   // The keyframes as a file holds them (and the bones posed without keyframes); returns how many keyframes
-  int KeysFileOf(Held const& h, pose_keys::File& file)
+  int KeysFileOf(Held const& h, pose_keys::File& file, bool quiet)
   {
     file = pose_keys::File();
     file.Label = h.Label;
     file.Skeleton = h.Asset;
-    file.Clip = h.Clip.Clip ? h.Clip.Clip->File : std::string();
-    file.OverClip = h.Clip.On && h.Clip.LocalOk;
+    // (2c.1: over its Timeline's Animation row as over a clip: its bones written with no base; the row on with a
+    // section, so a save or load right after a section is added sees it, the review of 2c.1)
+    file.Clip = AnimRowOn(h) ? std::string(AnimRowClipName) : h.Clip.Clip ? h.Clip.Clip->File : std::string();
+    file.OverClip = (h.Clip.On && h.Clip.LocalOk) || AnimRowOn(h);
     file.Length = h.Keys.Length;
     file.Loop = h.Keys.Loop;
     file.Speed = h.Keys.Speed;
     file.Clock = h.Keys.Clock;
     file.Start = h.Keys.Start;
     int keys = 0;
+    // (a face's: both eyes' places too, which tell whose it is)
+    bool face = false;
+    for (int n = 0; n < h.Count; ++n)
+      face = face || (h.Face[h.List[n]] && (pose_keys::Find(h.Keys, (int)h.List[n]) || IsEdited(h, (int)h.List[n])));
     for (int n = 0; n < h.Count; ++n)
     {
       int bone = (int)h.List[n];
       pose_keys::Channel const* channel = pose_keys::Find(h.Keys, bone);
       bool edited = IsEdited(h, bone);
-      if (channel == nullptr && !edited)
+      bool eye = face && !file.OverClip && (!strcmp(BoneName(h, bone), "LeftEye") || !strcmp(BoneName(h, bone), "RightEye"));
+      if (channel == nullptr && !edited && !eye)
         continue;
       pose_keys::FileBone boneFile;
       boneFile.Name = BoneName(h, bone);
@@ -7181,7 +10324,38 @@ namespace
       }
       file.Bones.push_back(boneFile);
     }
+    int unsaved = AnimRowLines(h, file.Extra);
+    if (unsaved && !quiet)
+      util::log::Warning("Pose: %s 0x%I64X: %d of its Animation row's sections not saved (their clip's name)", h.Label,
+        h.Entity, unsaved);
+    int unsavedVoices = VoiceRowLines(h, file.Extra);
+    if (unsavedVoices && !quiet)
+      util::log::Warning("Pose: %s 0x%I64X: %d of its Voices row's sections not saved (their file's name)", h.Label,
+        h.Entity, unsavedVoices);
     return keys;
+  }
+
+  // A save's words for its Animation and Voices rows ("" with no section): the sections in the file, those left out
+  std::string RowSavedWords(pose_keys::File const& file, int sections, int voiceSections)
+  {
+    int saved = 0, voices = 0;
+    for (std::string const& line : file.Extra)
+    {
+      saved += line.compare(0, 12, "animsection ") == 0 ? 1 : 0;
+      voices += line.compare(0, 10, "animvoice ") == 0 ? 1 : 0;
+    }
+    std::string words;
+    if (saved > 0)
+      words = ", " + std::to_string(saved) + " Animation row section" + (saved == 1 ? "" : "s");
+    if (sections > saved)
+      words += ", " + std::to_string(sections - saved) + " section" + (sections - saved == 1 ? "" : "s") +
+        " left out (a clip name that can't be written)";
+    if (voices > 0)
+      words += ", " + std::to_string(voices) + " Voices row section" + (voices == 1 ? "" : "s");
+    if (voiceSections > voices)
+      words += ", " + std::to_string(voiceSections - voices) + " voice section" + (voiceSections - voices == 1 ? "" :
+        "s") + " left out (a file name that can't be written)";
+    return words;
   }
 
   // ---- The keyframes in a file anywhere (2026-11-16, the user: "also make it possible to save the keyframes to a
@@ -7235,10 +10409,10 @@ namespace
       util::log::Warning("Pose: keyframes couldn't be saved as %s: %s", logged.c_str(), error.c_str());
       return false;
     }
-    _snprintf_s(g_FileMessage, sizeof(g_FileMessage), _TRUNCATE, "Saved %s (%d bones, %d keyframes)", shown.c_str(),
-      (int)file.Bones.size(), keys);
+    _snprintf_s(g_FileMessage, sizeof(g_FileMessage), _TRUNCATE, "Saved %s (%d bones, %d keyframes%s)", shown.c_str(),
+      FileBonesUsed(file), keys, RowSavedWords(file, (int)h.Anim.Sections.size(), (int)h.Voices.Sections.size()).c_str());
     util::log::Write("Pose: %s saved from %s 0x%I64X (%d bones, %d keyframes)", logged.c_str(), h.Label, h.Entity,
-      (int)file.Bones.size(), keys);
+      FileBonesUsed(file), keys);
     g_KeyFilesListedAt = 0;
     return true;
   }
@@ -7296,19 +10470,59 @@ namespace
     return LoadKeysFile(h, file, name.c_str(), name.c_str());   // (CT.log gets the file's name alone)
   }
 
-  // A file's keyframes put on the pose (one Undo step; name: said, path: logged)
+  // Whose face a keyframe file was made on, by its eyes' places: 0 this one's, 1 another's, -1 not told (Faith's: hers)
+  int FaceOfFile(Held const& h, pose_keys::File const& file)
+  {
+    int eye[2] = { BoneByName(h.Skeleton, "LeftEye"), BoneByName(h.Skeleton, "RightEye") };
+    if (eye[0] < 0 || eye[1] < 0)
+      return -1;
+    float const* at[2] = { h.Base[eye[0]], h.Base[eye[1]] };
+    bool told = false;
+    for (pose_keys::FileBone const& b : file.Bones)
+      for (int n = 0; n < 2; ++n)
+        if (b.HasBase && b.Name == (n ? "RightEye" : "LeftEye"))
+        {
+          at[n] = b.BaseT;
+          told = true;
+        }
+    if (told)
+      return pose_game_clips::SameFace(at[0], at[1], h.Base[eye[0]], h.Base[eye[1]]) ? 0 : 1;
+    return file.Skeleton == h.Asset && strstr(h.Asset, "skeleton_faith") ? 0 : -1;
+  }
+
+  // Whether a keyframe file's face bone was another face's (no eyes in the file): at rest it sat elsewhere
+  bool OtherFacePlace(pose_keys::FileBone const& b, float const* base)
+  {
+    float apart = 0.f;
+    for (int k = 0; k < 3; ++k)
+      apart += (b.BaseT[k] - base[k]) * (b.BaseT[k] - base[k]);
+    const float Near = 0.0003f, Unturned = 0.99996f;   // m; the cosine of half a degree (a turn of 1)
+    return apart > Near * Near && fabsf(b.BaseQ[3]) > Unturned && fabsf(base[7]) > Unturned;
+  }
+
+  // A file's keyframes put on the pose (one Undo step; its Animation row's, one of the Timeline's; name: said, path:
+  // logged)
   bool LoadKeysFile(Held& h, pose_keys::File const& file, char const* name, char const* path)
   {
     ++h.KeysLoads;
     Snapshot before = SnapshotOf(h);
     PushUndo(h, before);
     h.History.back().Settings = true;   // the load replaces the keyframes' settings too: Undo puts them back
+    std::string rowSaid, voicesSaid;
+    AnimRowFromLines(h, file.Extra, rowSaid);
+    VoiceRowFromLines(h, file.Extra, voicesSaid);
+    rowSaid += voicesSaid;
+    if (file.ExtraSkipped > 0)
+      rowSaid += ", " + std::to_string(file.ExtraSkipped) + " anim lines past 256 left out (a later build's?)";
     pose_keys::Anim keys;
     keys.Revision = h.Keys.Revision + 1;
     int loadedBones = 0, loadedKeys = 0, notHere = 0, refused = 0;
+    int fileFace = FaceOfFile(h, file);
     for (size_t b = 0; b < file.Bones.size(); ++b)
     {
       pose_keys::FileBone const& boneFile = file.Bones[b];
+      if (!FileBoneUsed(boneFile))
+        continue;
       int bone = BoneByName(h.Skeleton, boneFile.Name.c_str());
       if (bone < 0 || !h.InHeld[bone])
       {
@@ -7316,16 +10530,22 @@ namespace
         continue;
       }
       ++loadedBones;
-      bool rebase = boneFile.HasBase && !file.OverClip && !(h.Clip.On && h.Clip.LocalOk);
+      bool rebase = boneFile.HasBase && !file.OverClip && !(h.Clip.On && h.Clip.LocalOk) && !AnimRowOn(h);
       bool keepMove = bone == h.Root || file.Skeleton == h.Asset;
+      // (another face's: its edits as they were made, not the places they gave that face; an eye looks where it looked)
+      bool eye = boneFile.Name == "LeftEye" || boneFile.Name == "RightEye";
+      bool otherFace = h.Face[bone] && (!keepMove || (rebase && (fileFace > 0 || (fileFace < 0 &&
+        OtherFacePlace(boneFile, h.Base[bone])))));
       auto place = [&](float const* sourceTurn, float const* sourceMove, float* turn, float* move)
       {
         memcpy(turn, sourceTurn, 4 * sizeof(float));
         memcpy(move, sourceMove, 3 * sizeof(float));
-        if (rebase)
+        if (rebase && (!otherFace || eye))
           pose_keys::Rebase(boneFile.BaseQ, boneFile.BaseT, h.Base[bone] + 4, h.Base[bone], keepMove, turn, move);
         else if (!keepMove)
           move[0] = move[1] = move[2] = 0.f;
+        if (otherFace)
+          memcpy(move, sourceMove, 3 * sizeof(float));
         float limit = MoveLimit(h, bone);
         for (int k = 0; k < 3; ++k)
         {
@@ -7371,6 +10591,7 @@ namespace
     keys.Playing = false;
     keys.On = true;
     h.Keys = keys;
+    h.LayersLength = keys.Length;   // (a load isn't a Length change: the layers go on with the keys loaded)
     h.KeysAppliedOk = false;
     for (int bone = 0; bone < h.Bones; ++bone)
     {
@@ -7391,13 +10612,23 @@ namespace
       size_t used = strlen(g_FileMessage);
       _snprintf_s(g_FileMessage + used, sizeof(g_FileMessage) - used, _TRUNCATE, ", %d keyframes refused", refused);
     }
-    std::string currentClip = h.Clip.Clip ? h.Clip.Clip->File : std::string();
-    bool overOtherClip = file.OverClip && (!(h.Clip.On && h.Clip.LocalOk) || file.Clip != currentClip);
+    if (!rowSaid.empty())
+    {
+      size_t used = strlen(g_FileMessage);
+      _snprintf_s(g_FileMessage + used, sizeof(g_FileMessage) - used, _TRUNCATE, "%s", rowSaid.c_str());
+    }
+    std::string currentClip = AnimRowOn(h) ? std::string(AnimRowClipName) : h.Clip.Clip ? h.Clip.Clip->File :
+      std::string();
+    bool overOtherClip = file.OverClip && (!((h.Clip.On && h.Clip.LocalOk) || AnimRowOn(h)) ||
+      file.Clip != currentClip);
     if (overOtherClip)
     {
       size_t used = strlen(g_FileMessage);
+      // (made over the Animation row, its lines not there or not understood: named in words)
+      std::string over = file.Clip == AnimRowClipName ? std::string("the Timeline's Animation row") :
+        "\"" + file.Clip + "\"";
       _snprintf_s(g_FileMessage + used, sizeof(g_FileMessage) - used, _TRUNCATE,
-        ", its edits were made over \"%s\"", file.Clip.c_str());
+        ", its edits were made over %s", over.c_str());
     }
     util::log::Write("Pose: %s loaded onto %s 0x%I64X: %d keyframes on %d bones, %d not in its held bones, "
       "%d keyframes refused%s", path, h.Label, h.Entity, loadedKeys, loadedBones, notHere, refused,
@@ -7421,6 +10652,7 @@ namespace
     std::string Error;
     pose_keys::File Loaded;     // KeyFile_Load: the file as read
     int Bones = 0, Keys = 0;    // a save: what it holds
+    std::string RowWords;       // ... and its Animation row's (RowSavedWords)
     unsigned LoadsAtAsk = 0;    // the pose's KeysLoads when asked
     ULONGLONG QuietUntil = 0;   // the file window closed with a mouse button down: its press isn't taken until then
   };
@@ -7664,11 +10896,13 @@ namespace
     if (kind == KeyFile_Load)
       job.Name.clear();   // (the window's name field empty: a file to pick)
     int bones = 0, keys = 0;
+    std::string rowWords;
     if (kind != KeyFile_Load)
     {
       job.Data = std::make_shared<pose_keys::File>();
       keys = KeysFileOf(h, *job.Data);
-      bones = (int)job.Data->Bones.size();
+      bones = FileBonesUsed(*job.Data);
+      rowWords = RowSavedWords(*job.Data, (int)h.Anim.Sections.size(), (int)h.Voices.Sections.size());
     }
     if (kind == KeyFile_Save)
     {
@@ -7689,6 +10923,7 @@ namespace
       g_KeyFileAsk.Loaded = pose_keys::File();
       g_KeyFileAsk.Bones = bones;
       g_KeyFileAsk.Keys = keys;
+      g_KeyFileAsk.RowWords = rowWords;
       g_KeyFileAsk.LoadsAtAsk = h.KeysLoads;
     }
     try
@@ -7722,7 +10957,7 @@ namespace
     int kind = 0, heldId = 0, bones = 0, keys = 0;
     unsigned loadsAtAsk = 0;
     std::wstring path;
-    std::string error;
+    std::string error, rowWords;
     pose_keys::File loaded;
     {
       std::lock_guard<std::mutex> lock(g_KeyFileAsk.Mutex);
@@ -7738,6 +10973,7 @@ namespace
       error = g_KeyFileAsk.Error;
       bones = g_KeyFileAsk.Bones;
       keys = g_KeyFileAsk.Keys;
+      rowWords = g_KeyFileAsk.RowWords;
       loadsAtAsk = g_KeyFileAsk.LoadsAtAsk;
       loaded = std::move(g_KeyFileAsk.Loaded);
       g_KeyFileAsk.Loaded = pose_keys::File();
@@ -7764,8 +11000,8 @@ namespace
       _snprintf_s(note, sizeof(note), _TRUNCATE, "The file window was closed: nothing %s", save ? "saved" : "loaded");
     else if (save)
     {
-      _snprintf_s(note, sizeof(note), _TRUNCATE, "Saved %s (%d bones, %d keyframes)%s", shown.c_str(), bones, keys,
-        found ? "" : "; the pose was let go meanwhile");
+      _snprintf_s(note, sizeof(note), _TRUNCATE, "Saved %s (%d bones, %d keyframes%s)%s", shown.c_str(), bones, keys,
+        rowWords.c_str(), found ? "" : "; the pose was let go meanwhile");
       util::log::Write("Pose: %s saved (%d bones, %d keyframes)", FileNameOf(path).c_str(), bones, keys);
       g_KeyFilesListedAt = 0;
       // (Save's file only with no load since it was asked: else Save would write the loaded keyframes into it
@@ -8054,6 +11290,8 @@ namespace
   // handed each frame (PoseMotion.inl)
 #include "PoseKinematics.inl"
 #include "PoseMotion.inl"
+  // See through its eyes (2026-12-01): a held pose's head as the game draws it, for the camera (PoseView.h)
+#include "PoseViewEyes.inl"
 
   // Two bones bent so the third's place is the target (as near as they
   // reach): an upper bone (a), its child (b) and its child (c), e.g. a
@@ -8565,12 +11803,2014 @@ namespace
     return clicked;
   }
 
+  bool NameHas(char const* name, char const* part)
+  {
+    size_t length = strlen(part);
+    if (!length)
+      return true;
+    for (; *name; ++name)
+      if (!_strnicmp(name, part, length))
+        return true;
+    return false;
+  }
+
+  // A find box as wide as its pane, its hint inside while it's empty
+  void FindBox(char const* id, char* find, size_t size, char const* hint)
+  {
+    ImGui::PushItemWidth(-1.f);
+    ImGui::InputText(id, find, size);
+    if (!find[0] && !ImGui::IsItemActive())
+    {
+      ImVec2 at = ImGui::GetItemRectMin();
+      at.x += ImGui::GetStyle().FramePadding.x;
+      at.y += ImGui::GetStyle().FramePadding.y;
+      ImGui::GetWindowDrawList()->AddText(at, ImGui::GetColorU32(ImGuiCol_TextDisabled), hint);
+    }
+    ImGui::PopItemWidth();
+  }
+
+  // The width of a tab's list, left of its settings (which need about 24 text lines' width)
+  float TabListWidth()
+  {
+    float fontSize = ImGui::GetFontSize(), width = ImGui::GetContentRegionAvailWidth();
+    return (std::max)(fontSize * 14.f, (std::min)(width - fontSize * 24.5f, width * 0.5f));
+  }
+
+  // A row of a tab's list: its whole name on hover when it's cut
+  bool ListRow(char const* label, char const* name, bool current)
+  {
+    bool cut = ImGui::CalcTextSize(name).x > ImGui::GetContentRegionAvailWidth();
+    bool clicked = ImGui::Selectable(label, current);
+    if (cut)
+      ImGui::ItemTooltip(name);
+    return clicked;
+  }
+
   bool AnyEdited(Held const& h)
   {
     for (int n = 0; n < h.Count; ++n)
       if (IsEdited(h, (int)h.List[n]))
         return true;
     return false;
+  }
+
+  // Something a keyframes file can hold: keyframes, posed bones, or its Animation or Voices row's sections
+  bool KeysToSave(Held const& h)
+  {
+    return pose_keys::KeyCount(h.Keys) > 0 || AnyEdited(h) || RowsHaveSections(h);
+  }
+
+  // ---- The Spawn tab (the menu's thread, under g_Mutex; see "Spawned characters")
+
+  ULONGLONG g_SpawnShownSince = 0;
+
+  char const* SpawnShortName(char const* name)
+  {
+    char const* slash = strrchr(name, '/');
+    char const* s = slash ? slash + 1 : name;
+    return _strnicmp(s, "SpawnTemplate_", 14) == 0 && s[14] ? s + 14 : s;
+  }
+
+  // The Spawn help, a part to a mark (SpawnHelpParts): each short enough to show whole on a 720-line screen at the
+  // largest text size; part 0, with the limits' preface, under SpawnHelpSize
+  const int SpawnHelpParts = 4;
+  const size_t SpawnHelpSize = 4096;
+  char const* SpawnHelpText(int part)
+  {
+    if (part == 1)
+      return
+        "The list has every character spawn template in the game's data but Faith's and the runner projections' "
+        "(characters with no spawn template, such as Dogen or Aurore, aren't in it):\n"
+        "- Can be made now: spawners of it are noted in the level, on with room for one more and with no lifetime "
+        "limit (the only ones a plain Spawn asks; the numbers). Whether one is busy making another, its AutoSpawn, "
+        "its spawn state, its place (free roam, not a mission's world or a story place) and whether its next "
+        "character would repeat a live one's index aren't checked for those numbers: they're read only at the ask, "
+        "and the spawn's words say which stopped it.\n"
+        "- Can be made now as a look-alike: a kind only its missions or cutscenes make, whose template is nearly "
+        "that of a kind that can be made now (the same look; its (?) once picked says what differs in the game's "
+        "data). Spawn makes that kind in its place, and says so.\n"
+        "- Not now: while Faith is in its district, or none of its spawners with no lifetime limit (the only ones "
+        "a plain Spawn asks) has room now; those with a lifetime limit are never asked (a look-alike: while the "
+        "kind it's made as can't be made); the game's own: while its place or set reads off now (or, unticked, is "
+        "on by the tools' switch-on for another take or only by a camera trigger the tools never hold), its camera "
+        "triggers aren't read yet, a mission runs or whether one runs or its world is in can't be read, or the "
+        "story's last reads say its place makes nobody now (its line says which); a mission world's or a bundle's: "
+        "while a mission runs or is being started or stopped (a bundle's also while its bundle is kept: its line says "
+        "till when, or no spawner its template may be lent to has room).\n"
+        "- Not offered: only its missions make them (but those of a mission's world the tools bring in, and the "
+        "kinds whose bundle is loaded by itself: ? 3), or only "
+        "its cutscenes show them (and the game's own ones while taking them isn't available). Once picked, the (?) "
+        "by its name says where it lives and why. A kind only a mission makes is never made by a plain Spawn from that "
+        "mission's spawners: that would use up the mission's own. A kind made elsewhere too comes only from a "
+        "spawner of it with no lifetime limit that's in free roam (in no mission's world and no story place, as "
+        "read at the ask).";
+    if (part == 2)
+      return
+        "The list's kinds whose zone, bundle or mission's world Spawn brings in:\n"
+        "- Its zone is asked for on Spawn: no spawner of it is noted now (its spawners live in zones of the city "
+        "that aren't loaded, it's thought). Spawn asks the zone streaming for the nearest of its zones to the "
+        "camera (that can take a while) and holds it while the spawned one lives (100 zones at most; later spawns of "
+        "the kinds it has share it), but not while Faith is dead or loading, in a district set to Never, or when "
+        "the streaming has no room. Tried in game (2026-11-22, zones 432, 201, 155 and 591): each came in, its "
+        "spawners made the kind, and the spawned one stayed till it was removed.\n"
+        "- Its bundle is loaded on Spawn: 13 kinds no spawner the tools may use makes (Protector without helmet, "
+        "with or without baton; Icarus, with or without glasses; Cat; Low-caste man 02; Construction worker 01; "
+        "Gabriel; Omnistat agent; the Enforcer dummy; three Echoes). This is new: back up your saves first. Icarus to "
+        "Gabriel have their own bodies, passive and unarmed (not tried in game: it may crash). Spawn loads its bundle, "
+        "lends its template to a city-alert heli-drop spawner and lets the bundle go once nothing made from it is left "
+        "(theirs and the Echoes': once the level is reloaded or left); kinds in one bundle share a load. Sentinel is "
+        "listed with them but loads nothing. Not while a mission runs.\n"
+        "- Its mission's world is brought in on Spawn: a kind only one mission's world makes (Drone Works': "
+        "Scientist 01 (woman), the Protector dummy). Spawn has the game stream that world in by its mission's own "
+        "StreamIn, only while no mission runs, its mission isn't available, its world's own flags read 0 and the "
+        "real Faith is well away from its triggers (its (?) once picked lists them all), has the world's own "
+        "spawner make one, and lets the world go again 2 s after the last spawn of it goes. Not tried in game.";
+    if (part == 3)
+      return
+        "The list's kinds that are the game's own (taken, not made):\n"
+        "- The game's own: taken on Take: the game makes only one of these itself, as its zone, its set (an "
+        "open-world character set) or its place (a story person's: the story's own sub-level) loads. Take brings "
+        "the nearest of its places to the camera in, waits for the game's own one, moves it here and poses it; "
+        "Remove gives it back where the game had it. The tools never make or take out one of these. Its set is "
+        "brought in by holding its camera trigger in, as if the camera were there. Tried in game (2026-11-22): a "
+        "set's people (Scientist 02 from Dt_Area07) stayed where they were put and were given back exactly; the "
+        "made-once people of a zone (the Vendor, Runner 05) were taken back by the game within a second each time "
+        "(the tools now hold them in place against that: not tried in game yet). A story person's place is brought "
+        "in as a set is, by holding in the camera trigger the story has on now. The story is read first: not while "
+        "a mission runs or is being started or stopped, nor where its place makes nobody at this point of the "
+        "story, nor where letting the place go would make the game write to the story (the take reads it all again "
+        "when it's asked); the tools write nothing to the save themselves (and as far as read, a save keeps no "
+        "person's place). Some places are off at some points of the story: ticked, \"Also the "
+        "places the story has off\" under the list has Take switch such a place's camera trigger on (story-wrong) "
+        "and off again once no take holds it, unless the story has it on by then, and take from one the tools "
+        "switched on for another take; at Icarus's story states 5-6 his place's trigger #10 is never held by the "
+        "tools (its OnLeave sends an event into Back in the Game's world, read to go on to a story write there), "
+        "so ticked, Take switches his #1 on instead when it reads off. The story people: not tried in game yet.\n"
+        "- The game's own, in its other look: Birdman (sitting) and Icarus (injected, collision), which the game "
+        "shows only on its own hub person, dressed by its own look entity there. Take takes that person as for "
+        "Birdman or Icarus (collision), then has that entity dress him with the game's own Apply (only when it "
+        "reaches him and no mission runs; nothing sent if he wears it already). Remove puts his own look back "
+        "first (while a mission runs, once the missions allow it; Icarus's only by a copy of his own look, see his "
+        "(?) once picked). If the tools go meanwhile, he keeps it until his place loads him again. Not tried in game.";
+    static char text[SpawnHelpSize];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, "%s%s", util::hooks::SpawnerLimitsKnown() ? "" : "(The tools can't read the "
+      "spawners' limits in this game (CT.log says so): none is offered for a plain Spawn, which asks only spawners with no "
+      "lifetime limit; a row whose zone is asked for on Spawn is still offered and brings its zone in, but no spawner "
+      "there is asked either.)\n\n",
+      "Makes one of the game's own characters with the level's own spawners, as the game makes its own, puts it on "
+      "the floor where the camera looks (or next to Faith), facing the camera, and with Take its pose ticked, "
+      "takes its pose.\n"
+      "\n"
+      "Its AI is left as its spawner makes it: the level's monster closets make theirs asleep (in stasis), and "
+      "those stay where they're put; the list below says when one isn't asleep (it may then walk off or fight). "
+      "While it has no enemy, its stance is set relaxed if the game's step for that is as the tools know it, as "
+      "the game does when a KSEC loses its enemy (idle moves are thought to need it: not tested yet). For its idle "
+      "over the pose, tick Idle movement (Options). A taken one's AI is left as the game had it (not relaxed).\n"
+      "\n"
+      "It stays until it's removed here, or the game takes it out (a level unloading, its death). It's made and put "
+      "in place by the game's server update (whether that runs while time is frozen "
+      "isn't known). Any number at once, made one at a time: the others are queued. The game's player cap limits none of "
+      "the kinds read so far: they need no player, so they come with their AI.\n"
+      "\n"
+      "More in the marks next to this one: (? 2) the list's own words (Can be made now, as a look-alike, Not now, "
+      "Not offered); (? 3) the kinds whose zone, bundle or mission's world Spawn brings in; (? 4) the game's own, "
+      "taken on Take.");
+    return text;
+  }
+  // A help part's tooltip: ItemTooltip's, its wrap at most 45% of the screen's width so it fits beside the mouse, unless
+  // that makes it taller than the screen
+  void SpawnHelpTooltip(char const* text)
+  {
+    if (!ImGui::IsItemHovered())
+      return;
+    ImGui::BeginTooltip();
+    ImVec2 screen = ImGui::GetIO().DisplaySize, pad = ImGui::GetStyle().WindowPadding;
+    float wrap = ImGui::GetFontSize() * 28.f, beside = (std::min)(wrap, screen.x * 0.45f);
+    if (ImGui::CalcTextSize(text, nullptr, false, beside - pad.x).y + 2.f * pad.y <= screen.y)
+      wrap = beside;
+    ImGui::PushTextWrapPos(wrap);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+  }
+
+  // ---- The list's takes now (2026-11-23: the story people's places too; Flicker_NotOffered_2026-11-23\design_notoffered.md
+  // section 3). The take decides again itself on the server's thread when it's asked (pose_spawn::Take: StoryPlaceClear,
+  // the place's own test, the rows), from reads of its own: the list's are the last ones (up to about 2 s old), so it may
+  // offer one whose take is then refused, with the take's reason.
+
+  // The progression flags the list reads (by their NameHash, as Camera\StoryReads.cpp's table has them [read in code])
+  const unsigned SpawnActiveMissionHash = 627307765u;    // Generated_ActiveMission (the running mission's index, 0 none)
+  const unsigned SpawnBirdmanStateHash = 1057270219u;    // CharacterState_Birdman
+  const unsigned SpawnBirdmanRouteHash = 1225801413u;    // GoldCompleted_Birdman's Route
+  const unsigned SpawnBirdmanSceneHash = 353198070u;     // Birdman's Route_SceneDone
+  const unsigned SpawnIcarusStateHash = 3236233931u;     // CharacterState_Icarus
+  // Story reads older than this refuse nothing in the list (story_reads reads about once a second while the list is
+  // watched; older ones are from before it was, or from before a loading screen): the take reads again and decides
+  const ULONGLONG SpawnStoryFreshMs = 5000;
+
+  // Why a story place's line is a switch-on or a Not now by a row passed over (SpawnGroupVerdict; 2026-11-24, the fix
+  // check's P7, P12, P13), for its tooltip
+  enum { Switch_None, Switch_Off, Switch_Guard, Switch_Unread, Switch_Unheld };
+  struct SpawnSwitch
+  {
+    int Why;          // Switch_Off: every row the tools may hold in reads off; Switch_Guard: one on is passed over for
+                      // its guard (Passed); Switch_Unread: none on, some not read yet; Switch_Unheld: the one on is a row
+                      // the tools never hold (Passed: Icarus's #10, SpawnNeverHeld); Switch_None: neither
+    int Row;          // a switch-on: the row the take switches on (SpawnEnableRow)
+    int Story;        // ... the story's word on that row (SpawnStoryRowOn: 0 off, story-wrong; 1 on; -1 not read)
+    int Place;        // the story's word on the place, its rows together (SpawnStoryPlaceOn), as the take's failure
+                      // text reads it (PoseSpawn.cpp's StoryHasGroupOn)
+    int Passed;       // Switch_Guard, Switch_Unheld: the row passed over
+    int Value;        // ... its guard's value; Switch_Unheld: his story state as read (-1 not read)
+    bool Hint;        // a Not now: its note points to the tick (ticking would switch Row on, or take from it)
+  };
+  const unsigned SpawnIcarus10Flags = 1899901463u;   // Icarus (layer56 #10), never held (its OnLeave: see SpawnUnheldWhy)
+
+  // Why a row isn't held by the tools (SpawnNeverHeld), for the tooltips: Icarus's #10's OnLeave sends an event into
+  // Back in the Game's world, which the design read to go on to a story write there (design_notoffered.md; the
+  // catalog's LetGoMission names the world); as PoseSpawn.cpp's ChooseTrigger says it
+  void SpawnUnheldWhy(int row, char* out, size_t size)
+  {
+    pose_spawn_catalog::CharacterSet const& set = pose_spawn_catalog::Sets[row];
+    if (set.LetGoMission && set.Flags == SpawnIcarus10Flags)
+      _snprintf_s(out, size, _TRUNCATE, "its OnLeave sends an event into %s's world, read to go on to a story write there, "
+        "and letting it go, or the story's Disable while it's held in, could send it", set.LetGoMission);
+    else if (set.LetGoMission)
+      _snprintf_s(out, size, _TRUNCATE, "its OnLeave sends an event into %s's world", set.LetGoMission);
+    else
+      _snprintf_s(out, size, _TRUNCATE, "Mode 0 in both of the tools' tables");
+  }
+
+  // Each set group's verdict now (pose_spawn_catalog::Groups), from the rows' camera triggers as last read
+  // (pose_spawn::SetTriggerState, every 2 s while the list is watched) and the story as last read (story_reads::Cached)
+  struct SpawnGroupNow
+  {
+    bool Checked;     // a story place: no mission runs, whether one runs or its world is in can be read, and its own
+                      // test (SetGroup::Check) isn't false (true for a set)
+    bool Hold;        // the row the take would choose (PoseSpawn.cpp's ChooseTrigger, in its order) is on by the game,
+                      // can be held in, its guard not reading bad
+    bool Enable;      // ticked, none on by the game: that row is on by the tools' switch-on for another take (ToolsRow),
+                      // or its Set_Enable row reads off, its guard not reading bad: switched on by the take (Switch:
+                      // why, and whether that's story-wrong)
+    int ToolsRow;     // Enable by a row on by the tools' switch-on for another take: that row; -1 else
+    int ToolsStory;   // ... the story's word on that row by the last reads (SpawnStoryRowOn: 1 on, 0 off, -1 not read)
+    SpawnSwitch Switch;   // Enable by a switch-on, or a Not now by a row passed over: why (Why Switch_None else)
+    char Why[96];     // neither: the line's note
+  };
+  struct SpawnTakeNow
+  {
+    bool Sets;        // pose_spawn::TakeSetsAvailable()
+    bool StoryOff;    // the tick
+    bool StoryOk;     // story_reads::Cached answered, and not older than SpawnStoryFreshMs
+    story_reads::Summary Story;
+    SpawnGroupNow Groups[pose_spawn_catalog::GroupCount];
+  };
+  SpawnTakeNow g_SpawnTakeNow;   // (the menu's thread: as DrawSpawn last read it)
+
+  // A row's Mode as the takes use it: the catalog's, when util::hooks' table (Hooks.cpp) has the same for its Flags;
+  // 0 else (the take refuses it then too, and pose_spawn's start says so in CT.log)
+  int SpawnSetMode(int row)
+  {
+    int mode = pose_spawn_catalog::Sets[row].Mode;
+    return mode == util::hooks::CharacterSetMode(pose_spawn_catalog::Sets[row].Flags) ? mode : 0;
+  }
+
+  bool SpawnStoryGroup(int row)
+  {
+    int g = row >= 0 && row < pose_spawn_catalog::SetCount ? pose_spawn_catalog::Sets[row].Group : -1;
+    return g >= 0 && g < pose_spawn_catalog::GroupCount && pose_spawn_catalog::Groups[g].Story;
+  }
+
+  // A group's row the tools may switch on: its first with Mode_Enable and Mode_Hold in both tables, as the take picks
+  // it (PoseSpawn.cpp's Take keeps the tick, and its ChooseTrigger switches a row on, only for such a row); -1 none
+  int SpawnEnableRow(int g)
+  {
+    using namespace pose_spawn_catalog;
+    for (int k = 0; k < SetCount; ++k)
+      if (Sets[k].Group == g && (SpawnSetMode(k) & Mode_Enable) && (SpawnSetMode(k) & Mode_Hold))
+        return k;
+    return -1;
+  }
+
+  // A row's camera trigger switched on by the tools (util::hooks::CharacterSetEnabled 1: for a take, this one's or
+  // another's; it stays 1 till a switch-off asked is done)
+  bool SpawnOnByTools(int row)
+  {
+    return util::hooks::CharacterSetEnabled(pose_spawn_catalog::Sets[row].Flags) == 1;
+  }
+
+  // A row the tools never hold in nor switch on: Mode 0 in the catalog and in util::hooks' table alike (2026-11-24: Icarus's
+  // #10, its trigger's OnLeave going into Back in the Game's world, read to go on to a story write; the take passes it
+  // over, PoseSpawn.cpp's ChooseTrigger, as agreed by both tables). A 0 by the two tables disagreeing isn't one
+  bool SpawnNeverHeld(int row)
+  {
+    pose_spawn_catalog::CharacterSet const& set = pose_spawn_catalog::Sets[row];
+    return set.Mode == 0 && util::hooks::CharacterSetMode(set.Flags) == 0;
+  }
+
+  // A row's number in the data ("#10", from its name "Icarus (layer56 #10)"); its label when its name has none
+  void SpawnRowNumber(int row, char* out, size_t size)
+  {
+    char const* name = pose_spawn_catalog::Sets[row].Name;
+    char const* number = strchr(name, '#');
+    if (!number)
+    {
+      _snprintf_s(out, size, _TRUNCATE, "%s", pose_spawn_catalog::Sets[row].Label);
+      return;
+    }
+    size_t n = 0;
+    while (number[n] && number[n] != ')')
+      ++n;
+    _snprintf_s(out, size, _TRUNCATE, "%.*s", (int)n, number);
+  }
+
+  // How many rows (camera triggers) a group has in the catalog
+  int SpawnGroupRows(int g)
+  {
+    int n = 0;
+    for (int k = 0; k < pose_spawn_catalog::SetCount; ++k)
+      n += pose_spawn_catalog::Sets[k].Group == g;
+    return n;
+  }
+
+  // A progression flag as last read, by its NameHash: true with the value the game reads (a read value, or 0 for an
+  // absent flag, as the game reads one [read in code: StoryReads.h]); false not read (busy, not loaded, the code not as
+  // known, not a flag the tools read, or the reads too old)
+  bool SpawnStoryValue(SpawnTakeNow const& now, unsigned hash, int& value)
+  {
+    int i = hash ? story_reads::StoryFlagIndex(hash) : -1;
+    if (!now.StoryOk || i < 0 || i >= story_reads::StoryFlagCount)
+      return false;
+    if (now.Story.FlagStatus[i] == story_reads::Read_Value)
+      value = now.Story.FlagValue[i];
+    else if (now.Story.FlagStatus[i] == story_reads::Read_Absent)
+      value = 0;
+    else
+      return false;
+    return true;
+  }
+
+  // The story's word on a story place's row by the last reads, as PoseSpawn.cpp's StoryHasOn reads it on the server's
+  // thread: 1 on, 0 off (the data's formula, Sets[].State*, at its flag's value), -1 its flag not read; a row with no
+  // flag the tools read: 1 (the data has it on once installed)
+  int SpawnStoryRowOn(SpawnTakeNow const& now, int row)
+  {
+    pose_spawn_catalog::CharacterSet const& set = pose_spawn_catalog::Sets[row];
+    if (!set.StateHash)
+      return 1;
+    int value = 0;
+    if (!SpawnStoryValue(now, set.StateHash, value))
+      return -1;
+    return (value >= set.StateMin && value <= set.StateMax) != set.StateNot ? 1 : 0;
+  }
+
+  // The same for a place, its rows together (every row of its group, Icarus's #10 among his), as PoseSpawn.cpp's
+  // StoryHasGroupOn reads it for the take's failure text: 1 one of them on, 0 every one off, -1 else
+  int SpawnStoryPlaceOn(SpawnTakeNow const& now, int g)
+  {
+    bool any = false, unknown = false;
+    for (int k = 0; k < pose_spawn_catalog::SetCount; ++k)
+      if (pose_spawn_catalog::Sets[k].Group == g)
+      {
+        int on = SpawnStoryRowOn(now, k);
+        if (on == 1)
+          return 1;
+        any = true;
+        unknown = unknown || on < 0;
+      }
+    return !any || unknown ? -1 : 0;
+  }
+
+  // A row's guard by the last reads: true when it reads its bad value (letting the place go would make the game write
+  // the story); not read: false (the take reads it again)
+  bool SpawnGuardBad(SpawnTakeNow const& now, int row, int* value = nullptr)
+  {
+    pose_spawn_catalog::CharacterSet const& set = pose_spawn_catalog::Sets[row];
+    int read = 0;
+    bool bad = set.GuardHash && SpawnStoryValue(now, set.GuardHash, read) && read == set.GuardBad;
+    if (value)
+      *value = read;
+    return bad;
+  }
+
+  // A story place's own test (SetGroup::Check) by the last reads: false only when they say its place makes nobody now
+  // (a flag not read passes: the take reads it again). Birdman's makes him once Birdman's Route is done (its
+  // GoldCompleted or its SceneDone flag > 0) while his state isn't 3; Icarus's makes him only at his states 1-17 [read in
+  // data: the hubs' logic, as Camera\PoseSpawnCatalog.h has it]
+  bool SpawnCheckPasses(SpawnTakeNow const& now, int check)
+  {
+    int state = 0, route = 0, scene = 0;
+    if (check == pose_spawn_catalog::Check_Birdman)
+    {
+      if (SpawnStoryValue(now, SpawnBirdmanStateHash, state) && state == 3)
+        return false;
+      bool routeRead = SpawnStoryValue(now, SpawnBirdmanRouteHash, route);
+      bool sceneRead = SpawnStoryValue(now, SpawnBirdmanSceneHash, scene);
+      return !(routeRead && sceneRead && route <= 0 && scene <= 0);
+    }
+    if (check == pose_spawn_catalog::Check_IcarusMade)
+      return !(SpawnStoryValue(now, SpawnIcarusStateHash, state) && (state < 1 || state > 17));
+    return true;
+  }
+
+  void SpawnGroupVerdict(SpawnTakeNow& now, int g)
+  {
+    using namespace pose_spawn_catalog;
+    SpawnGroupNow& v = now.Groups[g];
+    v.Checked = true;
+    v.Hold = v.Enable = false;
+    v.ToolsRow = -1;
+    v.ToolsStory = -1;
+    v.Switch = SpawnSwitch{ Switch_None, -1, -1, -1, -1, -1, false };
+    v.Why[0] = 0;
+    SetGroup const& group = Groups[g];
+    // Its rows as the take goes through them (PoseSpawn.cpp's ChooseTrigger, in their order): chosen, the first on one
+    // whose guard doesn't read bad (on by the game, or, ticked, by the tools' switch-on for another take); toolsRow,
+    // unticked, the first on only by such a switch-on (passed over by the take then); guardRow, the first on one whose
+    // guard reads bad (letting it go would make the game write the story: passed over); unheldRow, the first on one the
+    // tools never hold (SpawnNeverHeld: Icarus's #10, passed over; off or not read it doesn't count, as the take goes by
+    // the others then); the rows off and not read
+    int off = 0, unread = 0, usable = 0, chosen = -1, toolsRow = -1, guardRow = -1, guardValue = 0, unheldRow = -1;
+    bool chosenByTools = false;
+    for (int k = 0; k < SetCount; ++k)
+    {
+      if (Sets[k].Group != g)
+        continue;
+      int mode = SpawnSetMode(k);
+      bool never = !mode && SpawnNeverHeld(k);
+      if (!mode && !never)
+        continue;
+      ++usable;
+      if (!(mode & Mode_Hold))
+      {
+        if (never && unheldRow < 0 && pose_spawn::SetTriggerState(k) == 1)
+          unheldRow = k;
+        continue;
+      }
+      int state = pose_spawn::SetTriggerState(k);
+      if (state == 0)
+      {
+        ++off;
+        continue;
+      }
+      if (state != 1)
+      {
+        ++unread;
+        continue;
+      }
+      bool byTools = SpawnOnByTools(k);
+      if (byTools && !now.StoryOff)
+      {
+        if (toolsRow < 0)
+          toolsRow = k;
+        continue;
+      }
+      int value = 0;
+      if (SpawnGuardBad(now, k, &value))
+      {
+        if (guardRow < 0)
+        {
+          guardRow = k;
+          guardValue = value;
+        }
+        continue;
+      }
+      if (chosen < 0)
+      {
+        chosen = k;
+        chosenByTools = byTools;
+      }
+    }
+    if (!usable)
+    {
+      strcpy_s(v.Why, "  (its place isn't in the tools' sets table as the catalog has it: see CT.log)");
+      return;
+    }
+    if (!group.Story)
+    {
+      // (an open-world set, or Dt_OM_Characters_Trainstation, whose trigger the story's missions switch: held in at
+      // Take as before; only one whose trigger reads off now isn't offered, as its take would be refused at once. The
+      // tools switch none of these on, and none has a guard)
+      if (chosen < 0 && toolsRow < 0 && guardRow < 0 && !unread)
+        strcpy_s(v.Why, "  (its set's camera trigger is off now)");
+      else
+        v.Hold = true;
+      return;
+    }
+    // (whether a mission or its world is in: StoryPlaceClear's "not readable" cases, from fresh reads only: the take
+    // waits ChooseWaitMs on them, then fails)
+    int active = 0, activeIndex = story_reads::StoryFlagIndex(SpawnActiveMissionHash);
+    bool activeRead = activeIndex >= 0 && activeIndex < story_reads::StoryFlagCount &&
+      now.Story.FlagStatus[activeIndex] == story_reads::Read_Value;
+    if (now.StoryOk && (now.Story.Running == 1 || (SpawnStoryValue(now, SpawnActiveMissionHash, active) && active != 0)))
+      strcpy_s(v.Why, "  (not while a mission runs)");
+    else if (now.StoryOk && now.Story.Stepping > 0)
+      strcpy_s(v.Why, "  (not while a mission is being started or stopped)");
+    else if (now.StoryOk && (!activeRead || now.Story.WorldsIn == -1 || now.Story.Missions <= 0))
+      strcpy_s(v.Why, "  (whether a mission or its world is in isn't readable now)");
+    else if (!SpawnCheckPasses(now, group.Check))
+      strcpy_s(v.Why, "  (his place makes nobody at this point of the story)");
+    if (v.Why[0])
+    {
+      v.Checked = false;
+      return;
+    }
+    // The row the tools may switch on: ticked, only when it reads off and its guard doesn't read bad (the take switches
+    // on no other: one not read yet, or not set up, gets the not-read note)
+    int enableRow = SpawnEnableRow(g);
+    int enableState = enableRow >= 0 ? pose_spawn::SetTriggerState(enableRow) : -1;
+    bool enableOff = enableRow >= 0 && enableState == 0 && !SpawnGuardBad(now, enableRow);
+    // (the notes' "see the tick below", unticked only, and only where ticking would switch that row on or take from it,
+    // as the take's failure points to the tick: it reads off, or on by the tools' switch-on for another take; not read
+    // or not set up: no pointer, 2026-11-24, the fix check's P14)
+    bool tickHelps = enableRow >= 0 && !now.StoryOff && (enableOff || (enableState == 1 && SpawnOnByTools(enableRow)));
+    char const* tickText = tickHelps ? ": see the tick below" : "";
+    // (the row passed over that isn't held: his story state as read, for its note)
+    int unheldValue = -1;
+    if (unheldRow >= 0 && Sets[unheldRow].StateHash && !SpawnStoryValue(now, Sets[unheldRow].StateHash, unheldValue))
+      unheldValue = -1;
+    // (the switch-on's or the Not now's why, for the line's tooltip: the row passed over first, as the take's failure
+    // names it; the row the take switches on, the story's word on it - story-wrong only when its formula reads off at
+    // its flag's value, as the take's choice line has it - and on the place)
+    v.Switch.Passed = guardRow >= 0 ? guardRow : unheldRow;
+    v.Switch.Value = guardRow >= 0 ? guardValue : unheldValue;
+    v.Switch.Row = enableRow;
+    v.Switch.Story = enableRow >= 0 ? SpawnStoryRowOn(now, enableRow) : -1;
+    v.Switch.Place = SpawnStoryPlaceOn(now, g);
+    v.Switch.Hint = tickHelps;
+    if (chosen < 0 && now.StoryOff && enableOff)
+      v.Switch.Why = guardRow >= 0 ? Switch_Guard : unheldRow >= 0 ? Switch_Unheld : unread ? Switch_Unread : Switch_Off;
+    else if (chosen < 0)
+      v.Switch.Why = guardRow >= 0 ? Switch_Guard : unheldRow >= 0 ? Switch_Unheld : Switch_None;
+    if (chosen >= 0 && !chosenByTools)
+      v.Hold = true;
+    else if (chosen >= 0)
+    {
+      v.Enable = true;
+      v.ToolsRow = chosen;
+      v.ToolsStory = SpawnStoryRowOn(now, chosen);
+    }
+    else if (now.StoryOff && enableOff)
+      v.Enable = true;
+    else if (guardRow >= 0)
+      _snprintf_s(v.Why, sizeof(v.Why), _TRUNCATE, enableRow < 0 ? "  (%s's story state is %d now)" : "  (at %s's story "
+        "state %d its place isn't used%s)", group.Name, guardValue, tickText);
+    else if (unheldRow >= 0)
+    {
+      // (2026-11-24, the fix check's P7: Icarus's #10 at his states 5-6, never held; the take's failure says the same.
+      // The longest, his state 17 with the tick's pointer, is 92 characters: Why holds 95)
+      char number[24];
+      SpawnRowNumber(unheldRow, number, sizeof(number));
+      if (group.Check == Check_IcarusMade && unheldValue >= 0)
+        _snprintf_s(v.Why, sizeof(v.Why), _TRUNCATE, "  (at %s's state %d his place's trigger %s isn't held by the "
+          "tools%s)", group.Name, unheldValue, number, tickText);
+      else
+        _snprintf_s(v.Why, sizeof(v.Why), _TRUNCATE, "  (%s isn't held by the tools%s)", Sets[unheldRow].Label, tickText);
+    }
+    else if (toolsRow >= 0)
+      strcpy_s(v.Why, SpawnStoryRowOn(now, toolsRow) == 0 ? "  (on only by the tools for another take: see the tick "
+        "below)" : "  (on by the tools for another take: see the tick below)");
+    else if (unread)
+      strcpy_s(v.Why, "  (its place's camera trigger isn't read yet, or isn't set up here)");
+    else if (off && enableRow < 0)
+      strcpy_s(v.Why, "  (its place's camera trigger is off now)");
+    else if (off)
+    {
+      // ("the story has its place off" only when every row's formula reads off at its flag's value now, as the take's
+      // failure says it: StoryHasGroupOn; 2026-11-24, the fix check's P12)
+      int place = v.Switch.Place;
+      _snprintf_s(v.Why, sizeof(v.Why), _TRUNCATE, "  (%s%s)", place == 0 ? "the story has its place off now" :
+        place == 1 ? "its place's camera trigger reads off now, not as the data says" : "its place's camera trigger "
+        "reads off now", tickText);
+    }
+    else
+      strcpy_s(v.Why, "  (its place's camera trigger isn't read yet, or isn't set up here)");
+  }
+
+  // Once a frame, before the lines are made
+  void SpawnReadTakeNow(SpawnTakeNow& now, bool storyOff)
+  {
+    now.Sets = pose_spawn::TakeSetsAvailable();
+    now.StoryOff = storyOff;
+    ULONGLONG tick = GetTickCount64();
+    now.StoryOk = story_reads::Cached(now.Story) && now.Story.At && now.Story.At <= tick &&
+      tick - now.Story.At <= SpawnStoryFreshMs;
+    for (int g = 0; g < pose_spawn_catalog::GroupCount; ++g)
+      SpawnGroupVerdict(now, g);
+  }
+
+  // A kind that comes only once a progression flag reads NeedMin or more (Entry::NeedHash: Aline): true, its note
+  // written, when the last reads say it doesn't come now (not read: false, the take decides)
+  bool SpawnNeedRefuses(SpawnTakeNow const& now, pose_spawn_catalog::Entry const& entry, char* note, size_t size)
+  {
+    int value = 0;
+    if (!entry.NeedHash || !SpawnStoryValue(now, entry.NeedHash, value) || value >= entry.NeedMin)
+      return false;
+    char const* flag = story_reads::StoryFlagName(story_reads::StoryFlagIndex(entry.NeedHash));
+    if (flag && !strncmp(flag, "GoldCompleted_", 14) && entry.NeedMin == 1)
+      _snprintf_s(note, size, _TRUNCATE, "  (%s comes only after %s)", entry.Label, flag + 14);
+    else
+      _snprintf_s(note, size, _TRUNCATE, "  (%s comes only once %s reads %d or more)", entry.Label, flag ? flag : "a flag",
+        entry.NeedMin);
+    return true;
+  }
+
+  // A made-once, open-world or story kind's take home nearest the camera (pose_spawn_catalog::Homes index): one of its
+  // zones, a set that can be held in, or a story place by its group's verdict (SpawnTakeNow). A home only the tick makes
+  // takeable (viaEnable: its place's trigger switched on by the tools, story-wrong, or on by the tools' switch-on for
+  // another take: SpawnGroupNow::ToolsRow) is used only when no other home of the kind can be (the story's own way
+  // first). -1 not taken (whyNot: a note, or ""); -2 not now (whyNot: the nearest such home's reason; refusedSwitch, if
+  // given: its group's row passed over, SpawnGroupNow::Switch, Why Switch_None for any other reason)
+  int NearestTakeHome(pose_spawn_catalog::Entry const& entry, float const* camera, bool haveCamera, SpawnTakeNow const& now,
+    bool* viaEnable, char* whyNot, size_t whyNotSize, SpawnSwitch* refusedSwitch = nullptr)
+  {
+    using namespace pose_spawn_catalog;
+    *viaEnable = false;
+    if (whyNot && whyNotSize)
+      whyNot[0] = 0;
+    SpawnSwitch none{ Switch_None, -1, -1, -1, -1, -1, false }, refusedBy = none;
+    if (refusedSwitch)
+      *refusedSwitch = none;
+    if (entry.NoTake || (entry.Group != Group_ZoneOnce && entry.Group != Group_OpenWorld && entry.Group != Group_Story))
+      return -1;
+    char needWhy[96] = "", refusedWhy[96] = "";
+    bool needRefuses = SpawnNeedRefuses(now, entry, needWhy, sizeof(needWhy));
+    bool noSets = false;
+    int best = -1, bestEnable = -1, refused = -1;
+    float bestDistance = FLT_MAX, bestEnableDistance = FLT_MAX, refusedDistance = FLT_MAX;
+    for (int i = 0; i < HomeCount; ++i)
+    {
+      TakeHome const& home = Homes[i];
+      if (_stricmp(home.Template, entry.Name))
+        continue;
+      char const* why = nullptr;
+      SpawnSwitch const* whySwitch = &none;
+      bool enable = false;
+      if (home.Kind == Home_Zone && home.Zone)
+        why = needRefuses ? needWhy : nullptr;
+      else if (home.Kind == Home_Set && home.Set >= 0 && home.Set < SetCount && Sets[home.Set].Group >= 0 &&
+               Sets[home.Set].Group < GroupCount)
+      {
+        if (!now.Sets)
+        {
+          noSets = true;
+          continue;
+        }
+        SpawnGroupNow const& v = now.Groups[Sets[home.Set].Group];
+        if (!v.Checked)
+          why = v.Why;
+        else if (needRefuses)
+          why = needWhy;
+        else if (!v.Hold && !v.Enable)
+        {
+          why = v.Why;
+          whySwitch = &v.Switch;
+        }
+        else
+          enable = !v.Hold;
+      }
+      else
+        continue;
+      float dx = home.X - camera[0], dy = home.Y - camera[1], dz = home.Z - camera[2];
+      float d = haveCamera ? dx * dx + dy * dy + dz * dz : (float)i;
+      if (why)
+      {
+        if (d < refusedDistance)
+        {
+          refusedDistance = d;
+          refused = i;
+          strcpy_s(refusedWhy, why);
+          refusedBy = *whySwitch;
+        }
+      }
+      else if (enable)
+      {
+        if (d < bestEnableDistance)
+        {
+          bestEnableDistance = d;
+          bestEnable = i;
+        }
+      }
+      else if (d < bestDistance)
+      {
+        bestDistance = d;
+        best = i;
+      }
+    }
+    if (best >= 0)
+      return best;
+    if (bestEnable >= 0)
+    {
+      *viaEnable = true;
+      return bestEnable;
+    }
+    if (refused >= 0)
+    {
+      if (whyNot && whyNotSize)
+        strncpy_s(whyNot, whyNotSize, refusedWhy, _TRUNCATE);
+      if (refusedSwitch)
+        *refusedSwitch = refusedBy;
+      return -2;
+    }
+    if (noSets && whyNot && whyNotSize)
+      strncpy_s(whyNot, whyNotSize, "  (its sets can't be held in: the camera triggers' code isn't as known)", _TRUNCATE);
+    return -1;
+  }
+
+  // ---- The list's lines (the menu's thread)
+
+  // (Spawn_World, 2026-11-23: a mission kind made by bringing its mission's world in, route W: pose_spawn::Spawn's world;
+  // Spawn_Bundle, 2026-11-29: a kind whose bundle is loaded by itself, route T: pose_spawn::Spawn's lone)
+  enum { Spawn_Now, Spawn_LookAlike, Spawn_Zone, Spawn_Take, Spawn_World, Spawn_Bundle, Spawn_NotNow, Spawn_NotOffered,
+    SpawnStatusCount };
+  struct SpawnRow
+  {
+    char const* Name;
+    char const* Label;
+    int Status;
+    pose_spawn::Kind const* Live;
+    pose_spawn_catalog::Entry const* Entry;
+    int Zone;                 // its zone nearest the camera (Spawn_Zone), index in Entry->Zones
+    int Home;                 // its take home nearest the camera (Spawn_Take), index in pose_spawn_catalog::Homes
+    pose_spawn_catalog::Entry const* As;   // a look-alike's kind made in its place (its AsKind's entry)
+    pose_spawn::Kind const* AsLive;        // ... its spawners noted now
+    bool ViaEnable;           // Spawn_Take: by a story place only the tick makes takeable: switched on by the take
+                              // (Switch says why), or (ViaTools) ...
+    bool ViaTools;            // ... its trigger on by the tools' switch-on for another take (SpawnGroupNow::ToolsRow)
+    int ToolsStory;           // ... the story's word on that trigger by the last reads (1 on, 0 off, -1 not read)
+    char Why[128];            // Spawn_NotNow, Spawn_NotOffered: why it isn't taken now (its line's note; "" none)
+    int Look;                 // a look kind's (2026-11-29, design A): its pose_spawn_catalog::Looks row, its line by its
+                              // person's take (Home, ViaEnable... are his); -1 none
+    SpawnSwitch Switch;       // a switch-on's why (ViaEnable, not ViaTools), or a Not now's row passed over (its
+                              // group's SpawnGroupNow::Switch; Why Switch_None else)
+    int Lone = -1;            // a kind whose bundle is loaded by itself (2026-11-29): its pose_spawn_catalog::Lones row
+                              // (its entry's Lone), -1 none
+  };
+  // The lines as DrawSpawn last made them (the menu's thread; the harness reads them too)
+  SpawnRow g_SpawnRows[128 + pose_spawn_catalog::Count];
+  int g_SpawnRowCount = 0;
+
+  // A story place's size: its group's bundles; a range when the catalog's Extra adds parts ("+0.4 / 17.9 / 33.7 / 17.9 MB
+  // with ...": up to the largest); a home's own when it has more than its group (Aline's: hers with Plastic's place)
+  void SpawnPlaceSize(pose_spawn_catalog::TakeHome const& home, char* text, size_t size, bool* withOwn)
+  {
+    pose_spawn_catalog::SetGroup const& group = pose_spawn_catalog::Groups[pose_spawn_catalog::Sets[home.Set].Group];
+    *withOwn = fabsf(home.MiB - group.MiB) > 0.05f;
+    if (*withOwn)
+    {
+      _snprintf_s(text, size, _TRUNCATE, "%.1f MB", home.MiB);
+      return;
+    }
+    float most = 0.f;
+    bool parsed = false;
+    if (group.Extra && group.Extra[0] == '+')
+    {
+      char const* p = group.Extra + 1;
+      for (;;)
+      {
+        char* end = nullptr;
+        float part = strtof(p, &end);
+        if (end == p)
+          break;
+        parsed = true;
+        most = (std::max)(most, part);
+        p = end;
+        while (*p == ' ')
+          ++p;
+        if (*p != '/')
+          break;
+        ++p;
+        while (*p == ' ')
+          ++p;
+      }
+      parsed = parsed && !strncmp(p, "MB", 2);
+    }
+    if (parsed && most > 0.f)
+      _snprintf_s(text, size, _TRUNCATE, "%.1f-%.1f MB", group.MiB, group.MiB + most);
+    else
+      _snprintf_s(text, size, _TRUNCATE, "%.1f MB", group.MiB);
+  }
+
+  // A noted kind's note when none of the spawners a plain Spawn asks has room: by why the others aren't asked
+  char const* SpawnNoRoomNote(pose_spawn::Kind const& k)
+  {
+    if (!util::hooks::SpawnerLimitsKnown())
+      return "  (their limits can't be read: never asked)";
+    if (k.UnlimitedOff > 0 && k.UnlimitedFull <= 0)
+      return k.Limited <= 0 ? "  (its spawners with no lifetime limit are off now)" : "  (its spawners with no lifetime "
+        "limit are off now; the others are never asked)";
+    if (k.Limited <= 0)
+      return "  (no room now)";
+    if (k.UnlimitedFull > 0)
+      return "  (no room now in those with no lifetime limit; the others are never asked)";
+    if (k.Unsure <= 0)
+      return "  (its spawners here have a lifetime limit: never asked)";
+    return k.Unsure < k.Limited ? "  (its spawners here have a lifetime limit or a linked or unread MaxCount: never asked)" :
+      "  (its spawners here have a linked or unread MaxCount: never asked)";
+  }
+
+  // The bundle its spawn loads (a row with a parent: its other one), in MB; gb: the commit a big one needs left
+  float SpawnLoadMiB(SpawnRow const& r, float* gb = nullptr)
+  {
+    pose_spawn_catalog::LoneKind const& k = pose_spawn_catalog::Lones[pose_lone::LoadRow(r.Lone)];
+    if (gb)
+      *gb = k.MiB > pose_spawn_catalog::BigLoneMiB ? 4.f + 2.f * k.UncMiB / 1024.f : 0.f;
+    return k.MiB;
+  }
+
+  // A line's note, after its label (its numbers, its zone, set or place, or why not)
+  void SpawnRowNote(SpawnRow const& r, int kindsNoted, char* note, size_t size)
+  {
+    if (!size)
+      return;
+    note[0] = 0;
+    if (r.Status == Spawn_Now)
+      _snprintf_s(note, size, _TRUNCATE, "  (%d of %d free)", r.Live->WithRoom, r.Live->Spawners);
+    else if (r.Status == Spawn_LookAlike)
+      _snprintf_s(note, size, _TRUNCATE, "  (made as %s)", r.As->Label);
+    else if (r.Status == Spawn_NotNow && r.Why[0])
+      strncpy_s(note, size, r.Why, _TRUNCATE);
+    else if (r.Status == Spawn_NotNow && r.As)
+      _snprintf_s(note, size, _TRUNCATE, "  (made as %s: it can't be made now)", r.As->Label);
+    else if (r.Status == Spawn_Zone)
+      _snprintf_s(note, size, _TRUNCATE, "  (zone %s)", r.Entry->Zones[r.Zone].Zone);
+    else if (r.Status == Spawn_World)
+    {
+      pose_spawn_catalog::MissionWorld const& w = pose_spawn_catalog::Worlds[r.Entry->World];
+      _snprintf_s(note, size, _TRUNCATE, "  (%s' world, %.1f MB)", w.Mission, w.MiB);
+    }
+    else if (r.Status == Spawn_Bundle && pose_spawn_catalog::Lones[r.Lone].InMemory)
+      strncpy_s(note, size, "  (already in memory)", _TRUNCATE);
+    else if (r.Status == Spawn_Bundle && pose_lone::JoinableNow(r.Lone))
+      strncpy_s(note, size, "  (its bundle is in: nothing to load)", _TRUNCATE);
+    else if (r.Status == Spawn_Bundle)
+    {
+      float gb = 0.f, mib = SpawnLoadMiB(r, &gb);
+      _snprintf_s(note, size, _TRUNCATE, gb > 0.f ? "  (loads %.1f MB; needs %.1f GB of commit left)" : "  (loads %.1f MB)", mib,
+        gb);
+    }
+    else if (r.Status == Spawn_Take)
+    {
+      pose_spawn_catalog::TakeHome const& home = pose_spawn_catalog::Homes[r.Home];
+      if (home.Kind == pose_spawn_catalog::Home_Zone)
+        _snprintf_s(note, size, _TRUNCATE, "  (zone %s, %.0f MB)", home.Zone, home.MiB);
+      else if (!SpawnStoryGroup(home.Set))
+        _snprintf_s(note, size, _TRUNCATE, "  (set %s, %.1f MB)", pose_spawn_catalog::Sets[home.Set].Label, home.MiB);
+      else
+      {
+        char mib[40];
+        bool withOwn = false;
+        SpawnPlaceSize(home, mib, sizeof(mib), &withOwn);
+        // (switched on, or on by the tools for another take: story-wrong only when the last reads say the story has that
+        // trigger off, as the take's choice line says it; a look kind's: its look's note last)
+        bool look = r.Look >= 0 && r.Look < pose_spawn_catalog::LookCount;
+        _snprintf_s(note, size, _TRUNCATE, "  (%s%s, %s%s%s%s)", withOwn ? "with " : "",
+          pose_spawn_catalog::Groups[pose_spawn_catalog::Sets[home.Set].Group].Label, mib,
+          !r.ViaEnable ? "" : !r.ViaTools ? (r.Switch.Story == 0 ? ": switched on, story-wrong" : ": switched on") :
+          r.ToolsStory == 0 ? ": on by the tools for another take, story-wrong" : ": on by the tools for another take",
+          look ? "; " : "", look ? pose_spawn_catalog::Looks[r.Look].Note : "");
+      }
+    }
+    else if (r.Status == Spawn_NotNow)
+      strncpy_s(note, size, r.Live ? SpawnNoRoomNote(*r.Live) : !kindsNoted ? "  (no spawner is noted yet)" :
+        r.Entry->Group == pose_spawn_catalog::Group_District ? "  (while Faith is in its district)" :
+        "  (its spawners aren't noted now)", _TRUNCATE);
+    else if (r.Why[0])
+      strncpy_s(note, size, r.Why, _TRUNCATE);
+    else
+      strncpy_s(note, size, r.Entry->NoTake ? (r.Entry->Group == pose_spawn_catalog::Group_ZoneOnce ?
+        "  (a story person: not taken)" : "  (not taken: pick it, its (?) says why)") :
+        r.Entry->Group == pose_spawn_catalog::Group_Mission ? "  (its mission only)" :
+        r.Entry->Group == pose_spawn_catalog::Group_Proxy ? "  (cutscenes only)" :
+        r.Entry->Group == pose_spawn_catalog::Group_Story && !strstr(r.Entry->Home, "no story flag") ?
+        "  (the story's own)" : "  (the game makes its own)", _TRUNCATE);
+  }
+
+  // A catalog entry by its template's name (case-blind), null none
+  pose_spawn_catalog::Entry const* SpawnEntryOf(char const* name)
+  {
+    for (int e = 0; e < pose_spawn_catalog::Count && name; ++e)
+      if (!_stricmp(pose_spawn_catalog::Entries[e].Name, name))
+        return &pose_spawn_catalog::Entries[e];
+    return nullptr;
+  }
+
+  // A look kind's row in pose_spawn_catalog::Looks (by its Kind, case-blind), -1 none (2026-11-29, design A)
+  int SpawnLookOf(char const* name)
+  {
+    for (int k = 0; k < pose_spawn_catalog::LookCount && name; ++k)
+      if (!_stricmp(pose_spawn_catalog::Looks[k].Kind, name))
+        return k;
+    return -1;
+  }
+
+  // The button for the kind picked (its id the same in every case: ###PoseSpawnGo)
+  void SpawnGoLabel(SpawnRow const* picked, char* label, size_t size)
+  {
+    if (picked && picked->Status == Spawn_Take && picked->Look >= 0 && picked->Look < pose_spawn_catalog::LookCount)
+    {
+      // (a look kind's: its person taken, then dressed; the longest, 119 characters with its id, fits the menu's 160)
+      pose_spawn_catalog::Entry const* take = SpawnEntryOf(pose_spawn_catalog::Looks[picked->Look].TakeKind);
+      char const* who = take ? take->Label : "its person";
+      if (picked->ViaEnable && picked->ViaTools)
+        _snprintf_s(label, size, _TRUNCATE, "Bring his place in (on by the tools%s), take %s and dress him in this "
+          "look###PoseSpawnGo", picked->ToolsStory == 0 ? ": story-wrong" : " for another take", who);
+      else if (picked->ViaEnable)
+        _snprintf_s(label, size, _TRUNCATE, "Switch his place on%s, take %s and dress him in this look###PoseSpawnGo",
+          picked->Switch.Story == 0 ? " (story-wrong)" : "", who);
+      else
+        _snprintf_s(label, size, _TRUNCATE, "Bring his place in, take %s and dress him in this look###PoseSpawnGo", who);
+    }
+    else if (picked && picked->Status == Spawn_Take)
+    {
+      pose_spawn_catalog::TakeHome const& home = pose_spawn_catalog::Homes[picked->Home];
+      strncpy_s(label, size, home.Kind == pose_spawn_catalog::Home_Zone ? "Bring its zone in and take the game's "
+        "own###PoseSpawnGo" : !SpawnStoryGroup(home.Set) ? "Bring its set in and take the game's own###PoseSpawnGo" :
+        picked->ViaEnable && picked->ViaTools ? (picked->ToolsStory == 0 ? "Bring its place in (on by the tools: story-wrong) "
+        "and take the game's own###PoseSpawnGo" : "Bring its place in (on by the tools for another take) and take the game's "
+        "own###PoseSpawnGo") : picked->ViaEnable ? (picked->Switch.Story == 0 ? "Switch its place on (story-wrong) and take "
+        "the game's own###PoseSpawnGo" : "Switch its place on and take the game's own###PoseSpawnGo") :
+        "Bring its place in and take the game's own###PoseSpawnGo", _TRUNCATE);
+    }
+    else if (picked && picked->Status == Spawn_Zone)
+      strncpy_s(label, size, "Bring its zone in and spawn###PoseSpawnGo", _TRUNCATE);
+    else if (picked && picked->Status == Spawn_World)
+      _snprintf_s(label, size, _TRUNCATE, "Bring %s' world in and spawn###PoseSpawnGo",
+        pose_spawn_catalog::Worlds[picked->Entry->World].Mission);
+    else if (picked && picked->Status == Spawn_Bundle && pose_spawn_catalog::Lones[picked->Lone].InMemory)
+      strncpy_s(label, size, "Spawn it from memory###PoseSpawnGo", _TRUNCATE);
+    else if (picked && picked->Status == Spawn_Bundle && pose_lone::JoinableNow(picked->Lone))
+      strncpy_s(label, size, "Spawn (its bundle is in)###PoseSpawnGo", _TRUNCATE);
+    else if (picked && picked->Status == Spawn_Bundle)
+      _snprintf_s(label, size, _TRUNCATE, "Load its bundle (%.1f MB) and spawn###PoseSpawnGo", SpawnLoadMiB(*picked));
+    else if (picked && picked->Status == Spawn_LookAlike)
+      _snprintf_s(label, size, _TRUNCATE, "Spawn %s (its look-alike)###PoseSpawnGo", picked->As->Label);
+    else
+      strncpy_s(label, size, "Spawn###PoseSpawnGo", _TRUNCATE);
+  }
+
+  // A set home's camera triggers as last read, for its tooltip: "Icarus's place (#74) on; 10 off", "LairCharacters on
+  // (switched on by the tools)", "Icarus's place (#10) on (never held by the tools); 10 off" (the rows that can be held
+  // in, and a row the tools never hold, SpawnNeverHeld)
+  void SpawnTriggersText(int row, char* text, size_t size)
+  {
+    using namespace pose_spawn_catalog;
+    text[0] = 0;
+    int g = Sets[row].Group, off = 0, unread = 0, rows = 0;
+    size_t used = 0;
+    for (int k = 0; k < SetCount; ++k)
+    {
+      bool never = SpawnNeverHeld(k);
+      if (Sets[k].Group != g || (!(SpawnSetMode(k) & Mode_Hold) && !never))
+        continue;
+      rows += !never;
+      int state = pose_spawn::SetTriggerState(k);
+      if (state == 1)
+      {
+        _snprintf_s(text + used, size - used, _TRUNCATE, "%s%s on%s", used ? ", " : "", Sets[k].Label, never ? " (never "
+          "held by the tools)" : SpawnOnByTools(k) ? " (switched on by the tools)" : "");
+        used = strlen(text);
+      }
+      off += state == 0;
+      unread += state != 0 && state != 1;
+    }
+    if (off)
+    {
+      _snprintf_s(text + used, size - used, _TRUNCATE, "%s%d off", used ? "; " : "", off);
+      used = strlen(text);
+    }
+    if (unread)
+      _snprintf_s(text + used, size - used, _TRUNCATE, "%s%d not read yet or not set up", used ? "; " : "", unread);
+    if (!rows)
+      strncpy_s(text, size, "none that can be held in", _TRUNCATE);
+  }
+
+  // A line's tooltip
+  void SpawnRowTip(SpawnRow const& r, char* tip, size_t size)
+  {
+    using namespace pose_spawn_catalog;
+    _snprintf_s(tip, size, _TRUNCATE, "%s", r.Name);
+    size_t used = strlen(tip);
+    if (r.Entry)
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\n%s. Where: %s. Used: %s; %s spawners in the "
+        "game's data.\n%s", r.Entry->Kind, r.Entry->Home, r.Entry->Reuse, r.Entry->Spawners, r.Entry->Why);
+    used = strlen(tip);
+    if (r.Entry && r.Entry->NoTake)
+    {
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNot taken: %s", r.Entry->NoTake);
+      used = strlen(tip);
+    }
+    if (r.Live)
+    {
+      if (util::hooks::SpawnerLimitsKnown())
+        _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNow: %d spawners of it noted, %d on, %d on with room "
+          "for one more and no lifetime limit (the only ones a plain Spawn asks); %d more on with room %s a lifetime "
+          "limit or a linked or unread MaxCount (never asked)", r.Live->Spawners, r.Live->On, r.Live->WithRoom, r.Live->Limited,
+          r.Live->Limited == 1 ? "has" : "have");
+      else
+        _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNow: %d spawners of it noted, %d on (their limits "
+          "can't be read: none is asked by a plain Spawn)", r.Live->Spawners, r.Live->On);
+    }
+    if (r.As && (r.Status == Spawn_LookAlike || r.Status == Spawn_NotNow))
+    {
+      // (also when its own spawners are noted, in its mission, with no room: it's then made as its look-alike)
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNow: it isn't made itself here; Spawn makes %s in its "
+        "place (its look-alike: the same look) %s. %s", r.As->Label, r.Status == Spawn_LookAlike ? "now" :
+        "when that can be made (it can't now)", r.Entry->AsKindDiff ? r.Entry->AsKindDiff : "");
+    }
+    else if (r.Status == Spawn_Zone && !r.Live)
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNow: none noted. Spawn asks for its zone %s first (the "
+        "nearest of its zones to the camera) and holds it while the spawned one lives (not while Faith is dead or "
+        "loading). In game (2026-11-22) zones brought in so made their spawners' kinds.", r.Entry->Zones[r.Zone].Zone);
+    else if (r.Entry && r.Entry->World >= 0 && r.Entry->World < WorldCount)
+    {
+      // (a mission kind made by bringing its mission's world in, route W, 2026-11-23)
+      MissionWorld const& w = Worlds[r.Entry->World];
+      int spawner = r.Entry->WorldSpawner >= 0 && r.Entry->WorldSpawner < w.SpawnerCount ?
+        w.Spawners[r.Entry->WorldSpawner].Index : -1;
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\n%s: Spawn brings %s' world in (%.1f MB: its mission's own "
+        "sub-level, by the mission's own StreamIn to it, as the mission sends it when Faith comes near while it's "
+        "available), has its spawner of this kind there (#%d in the data) make one, and puts it here. That world's spawners "
+        "are kept from the replay and plain spawns meanwhile. Remove takes it out; 2 s after the last "
+        "spawn of it goes, the world is streamed out again (the plain StreamOut event alone: no mission field written). "
+        "Asked for only while no mission runs or is being started or stopped, %s isn't available or on the game's mission "
+        "list, its world and approach world are out, the flags its world acts on as it's made read 0 (ForceRestartMission, "
+        "ReplayingMission, AllMissionsDisabled, the out-of-bounds restriction) and its music segment isn't 1, 2 or 6, the "
+        "real Faith is 60 m or more beyond its player triggers and its streaming sphere, no loading screen is up, the "
+        "game's job queue is under half full, and no replay plays; the spawn's line says which one refused. While it's "
+        "asked for or in, it's let go (the spawn taken out with it, or not made) if she comes within 30 m of them, another "
+        "mission runs, a mission is being started or stopped (but %s' own start: below), or Generated_ActiveMission, "
+        "where she is or the world's state can't be read; when %s itself is being started (its step 2) or runs, the "
+        "world is left to the game: nothing sent, the spawn taken out or not made. If the game streams it out itself, the "
+        "spawn goes with it. On the save the routes were read on (2026-11-22/23) %s is done (its SilverCompleted flag 1): "
+        "what its world's own logic does when it's brought in after that isn't known: watch for music, a map marker or the "
+        "HUD. Not tried in game.", r.Status == Spawn_World ? "Now" : "By its mission's world", w.Mission, w.MiB, spawner,
+        w.Mission, w.Mission, w.Mission, w.Mission);
+      if (r.Status == Spawn_NotOffered)
+      {
+        used = strlen(tip);
+        _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNot offered now: the missions', the sub-levels' or the mission "
+          "worlds' code isn't as the tools know it (see CT.log).");
+      }
+    }
+    // (a story person Not now by a row the tools never hold, 2026-11-24, the fix check's P7: why, and what the tick does)
+    if (r.Status == Spawn_NotNow && r.Switch.Why == Switch_Unheld && r.Switch.Passed >= 0 && r.Switch.Passed < SetCount)
+    {
+      char number[24], unheld[300], at[64] = "", tick[200];
+      SpawnRowNumber(r.Switch.Passed, number, sizeof(number));
+      SpawnUnheldWhy(r.Switch.Passed, unheld, sizeof(unheld));
+      if (r.Switch.Value >= 0)
+        _snprintf_s(at, sizeof(at), _TRUNCATE, " at %s's story state %d", Groups[Sets[r.Switch.Passed].Group].Name,
+          r.Switch.Value);
+      if (r.Switch.Row < 0 || r.Switch.Row >= SetCount)
+        strcpy_s(tick, "The tools switch none of its other triggers on.");
+      else
+      {
+        char enable[24];
+        SpawnRowNumber(r.Switch.Row, enable, sizeof(enable));
+        bool from = pose_spawn::SetTriggerState(r.Switch.Row) == 1;
+        if (r.Switch.Hint)
+          _snprintf_s(tick, sizeof(tick), _TRUNCATE, "Ticked \"Also the places the story has off\", Take %s %s%s instead%s.",
+            from ? "takes from" : "switches", enable, from ? "" : " on", r.Switch.Story == 0 ? " (story-wrong)" : "");
+        else
+          _snprintf_s(tick, sizeof(tick), _TRUNCATE, "%s, the one Take may switch on instead (ticked), isn't read yet, or "
+            "isn't set up here.", enable);
+      }
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNot now: its place's camera trigger %s reads on%s, but the tools "
+        "never hold it: %s. %s", number, at, unheld, tick);
+    }
+    // (a look kind's, 2026-11-29: how the game shows it and how Take puts it on; its person's take follows, below)
+    if (r.Look >= 0 && r.Look < LookCount)
+    {
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\n%s", Looks[r.Look].Tip);
+    }
+    // (a kind whose bundle is loaded by itself: how, its donors' part; why not now)
+    if (r.Lone >= 0 && r.Lone < LoneCount)
+    {
+      LoneKind const& k = Lones[r.Lone];
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\n%s%s%s", k.Tip, k.LendTip ? "\n" : "", k.LendTip ? k.LendTip : "");
+      if (k.LendBody > g_OwnBodies)
+      {
+        used = strlen(tip);
+        _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNow made on the %s's body instead, its bones off ([Pose] OwnBodies = %d).",
+          k.DonorWord, g_OwnBodies);
+      }
+      if (!pose_lone::Available())
+      {
+        used = strlen(tip);
+        _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNot offered now: %s.", pose_lone::WhyUnavailable());
+      }
+      else if (k.DonorCount > 0 && pose_lone::WhyNoLend())
+      {
+        // (a spawn's template is lent only with the characters' destructor hooks in)
+        used = strlen(tip);
+        _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNot offered now: %s.", pose_lone::WhyNoLend());
+      }
+    }
+    if (r.Status != Spawn_Take)
+      return;
+    used = strlen(tip);
+    TakeHome const& home = Homes[r.Home];
+    bool story = home.Kind == Home_Set && SpawnStoryGroup(home.Set);
+    SetGroup const* group = home.Kind == Home_Set ? &Groups[Sets[home.Set].Group] : nullptr;
+    // (a switch-on: which trigger, named by its number when the place has several: "its trigger #1")
+    char which[48] = "its camera trigger";
+    bool several = home.Kind == Home_Set && SpawnGroupRows(Sets[home.Set].Group) > 1;
+    if (r.ViaEnable && !r.ViaTools && several && r.Switch.Row >= 0 && r.Switch.Row < SetCount)
+    {
+      char number[24];
+      SpawnRowNumber(r.Switch.Row, number, sizeof(number));
+      _snprintf_s(which, sizeof(which), _TRUNCATE, "its trigger %s", number);
+    }
+    char route[300];
+    if (home.Kind == Home_Zone)
+      _snprintf_s(route, sizeof(route), _TRUNCATE, "its zone %s (%.0f MB) is brought in and held", home.Zone, home.MiB);
+    else if (!story)
+      _snprintf_s(route, sizeof(route), _TRUNCATE, "its set %s (%.1f MB, every character in it) is brought in by "
+        "holding its camera trigger in, as if the camera were there,", Sets[home.Set].Label, home.MiB);
+    else
+    {
+      char mib[40];
+      bool withOwn = false;
+      SpawnPlaceSize(home, mib, sizeof(mib), &withOwn);
+      char sized[96];
+      if (withOwn)
+        _snprintf_s(sized, sizeof(sized), _TRUNCATE, "%s with %s's own, the story's own sub-levels", mib, r.Label);
+      else
+        _snprintf_s(sized, sizeof(sized), _TRUNCATE, "%s, the story's own sub-level", mib);
+      if (r.ViaEnable && r.ViaTools)
+        _snprintf_s(route, sizeof(route), _TRUNCATE, "%s (%s) is brought in by holding in its camera trigger, which the "
+          "tools switched on for another take (%s),", group->Label, sized, r.ToolsStory == 0 ? "the story has it off now: "
+          "story-wrong" : r.ToolsStory > 0 ? "the story has it on too now, by the last reads" : "whether the story has it "
+          "on now isn't read");
+      else if (r.ViaEnable)
+        _snprintf_s(route, sizeof(route), _TRUNCATE, "%s (%s) has %s switched on by the tools (%s) and held in,",
+          group->Label, sized, which, r.Switch.Story == 0 ? "the story has it off now: story-wrong" : r.Switch.Story > 0 ?
+          "it reads off now, not as the data says" : "whether the story has it off now isn't read");
+      else
+        _snprintf_s(route, sizeof(route), _TRUNCATE, "%s (%s) is brought in by holding in its camera trigger that the "
+          "story has on now (chosen when it's asked), as if the camera were there,", group->Label, sized);
+    }
+    char hold[400];
+    if (!place_hold::Available())
+      _snprintf_s(hold, sizeof(hold), _TRUNCATE, "Holding a taken one in place isn't available (%s): the game's own "
+        "idle animation that holds some of them at their spot (the safehouse and Black November people, the story "
+        "people) may take it back there.", place_hold::WhyUnavailable());
+    else if (util::IsMecmpLoaded() || place_hold::KeptOffForMecmp())
+      strcpy_s(hold, "MECMP is or was in the game since the tools started, so a taken one isn't held in place (MECMP "
+        "checks the game's code): the "
+        "game's own idle animation that holds some of them at their spot may take it back there.");
+    else
+      strcpy_s(hold, "While it's taken, the game's own idle animation that holds some of them at their spot (the "
+        "safehouse and Black November people, the story people) is kept from moving it (its moves held back, nothing "
+        "stopped); whether that keeps them in place isn't tested in game yet.");
+    if (!story)
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNow: the game makes only one of these itself, as its zone "
+        "or set loads. Take moves the game's own one here: %s (the nearest of its places to the camera) first. Remove "
+        "gives it back where the game had it: the tools never make or take out one of these. %s Some of these people "
+        "give opportunity missions (those from a set); whether a moved one's offer moves with it isn't known.", route,
+        hold);
+    else
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nNow: the game makes only one of these itself, as its place "
+        "loads. Take moves the game's own one here: %s (the nearest of its places to the camera) first. Remove gives it "
+        "back where the game had it, then lets its place go once no take holds it (or keeps it in a while: below): the "
+        "tools never make or take out one of these. %s\nA story person (not tried in game). Its place is the story's own "
+        "sub-level, brought in by holding its camera trigger in, as a set is. The tools write nothing to the save "
+        "themselves, and as far as read, a save keeps no person's place. The "
+        "game's writes found in the data when a place goes (straight from its trigger's OnLeave or its sub-level's "
+        "stream-out; other paths aren't checked) are guarded: Plastic's place sets her story state to 0 if it's 3 then, "
+        "and Icarus's layer56 #58 sets his to 0 at 8, so neither is used at that value, and if it reads so (or can't be "
+        "read) at the give-back the place is kept in until it reads otherwise. The OnLeave of Plastic's #30 also sends an "
+        "event into Grid Node Anchor's world, so at the give-back her place is kept in while that mission runs or is being "
+        "started or stopped, that mission's world or approach world isn't out, or that can't be read (judged by that "
+        "mission alone; read again every 2 s). The OnLeave of Icarus's #10 sends an event into Back in the Game's world, "
+        "read to go on to a story write there, so the tools never hold #10: at his story states 5-6, where it's his "
+        "place's trigger, Take passes it over (ticked \"Also the places the story has off\", it switches his #1 on "
+        "instead when that reads off). Kept in only while the tools can hold it: not through a loading screen, Faith's "
+        "death or respawn, or the game's exit, when the place may stream out and the game may then make that write or "
+        "send that event. Refused "
+        "while a mission runs, a mission world that uses this person is in, or that can't be read; given back if one "
+        "comes in. Its place's own animation may take it back there (as above). Its missions' map markers follow its "
+        "head; whether they follow the moved one isn't known.", route, hold);
+    if (group && !strcmp(group->Name, "Lair"))
+    {
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nThe lair: its runners use the Vendor's animation prefabs (she "
+        "went back each time); its logic has on-screen debug texts ('SPAWNING AWAKE!'); whether this game shows them "
+        "isn't known.");
+    }
+    else if (group && !strcmp(group->Name, "Trainstation"))
+    {
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\n%s: its camera trigger is switched by the story (its Enabled "
+        "reads 3 missions' statuses, which the tools don't read), so Take is offered unless it reads off now. Its people "
+        "give opportunity missions; whether a moved one's offer moves isn't known. Not tried in game for its people.",
+        Sets[home.Set].Label);
+    }
+    if (group && story && group->Extra)
+    {
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\n%s: %.1f MB; %s.", group->Label, group->MiB, group->Extra);
+    }
+    if (r.ViaEnable && r.ViaTools)
+    {
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nTicked \"Also the places the story has off\": its camera trigger "
+        "was switched on by the tools (the game's own Enable) for another take, so Take holds it in too and takes from it "
+        "(unticked, it doesn't). It's switched off again once no take holds it, unless the story has it on by then (kept "
+        "in while that can't be read). %s",
+        r.ToolsStory == 0 ? "The story has it off now: story-wrong, it stands where the story had it at another point of "
+        "it." : r.ToolsStory > 0 ? "By the last reads the story has it on too now." : "Whether the story has it on now "
+        "isn't read.");
+    }
+    else if (r.ViaEnable)
+    {
+      // (why the take switches it on, by the reads (2026-11-24, the fix check's P12, P13): the place off by the story,
+      // or reading off otherwise; a row on passed over for its guard, or never held; rows not read. Story-wrong only
+      // when the story has that trigger off by them)
+      char reason[500], passed[24] = "", at[64] = "";
+      if (r.Switch.Passed >= 0 && r.Switch.Passed < SetCount)
+        SpawnRowNumber(r.Switch.Passed, passed, sizeof(passed));
+      if (r.Switch.Why == Switch_Guard)
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "its place's trigger %s reads on, but isn't used at %s's story "
+          "state %d (letting it go would then make the game write the story)", passed, group->Name, r.Switch.Value);
+      else if (r.Switch.Why == Switch_Unheld && r.Switch.Passed >= 0 && r.Switch.Passed < SetCount)
+      {
+        char unheld[300];
+        SpawnUnheldWhy(r.Switch.Passed, unheld, sizeof(unheld));
+        if (r.Switch.Value >= 0)
+          _snprintf_s(at, sizeof(at), _TRUNCATE, " at %s's story state %d", group->Name, r.Switch.Value);
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "its place's trigger %s reads on%s, but the tools never hold it "
+          "(%s)", passed, at, unheld);
+      }
+      else if (r.Switch.Why == Switch_Unread)
+        strcpy_s(reason, "none of its place's camera triggers that the tools may hold reads on now, and some aren't read "
+          "yet (Take waits up to 5 s for them, and takes one that reads on by then instead)");
+      else if (r.Switch.Place == 0)
+        strcpy_s(reason, "the story has this place off now");
+      else if (r.Switch.Place > 0)
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "its camera trigger%s off now, not as the data says (installing, "
+          "or a wrong read?)", several ? "s read" : " reads");
+      else
+        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "its camera trigger%s off now (whether the story has it off isn't "
+          "read)", several ? "s read" : " reads");
+      char const* wrong = r.Switch.Story == 0 ? (r.Switch.Place == 0 ? "Story-wrong: it stands where the story had it at "
+        "another point of it." : r.Switch.Place > 0 ? "Story-wrong by that trigger: the story has it off now, though by "
+        "the data it has the place on by another of its triggers." : "Story-wrong by that trigger: the story has it off "
+        "now (whether it has the place on by another isn't read).") : r.Switch.Story > 0 ? "By the last reads the story "
+        "has that trigger on (the data's formula), so this isn't story-wrong by them." : "Whether the story has that "
+        "trigger on now isn't read.";
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nTicked \"Also the places the story has off\": %s, so Take "
+        "switches %s on (the game's own Enable), holds it in, and switches it off again once no take holds it, unless "
+        "the story has it on by then (kept on while that can't be read). %s", reason, which, wrong);
+    }
+    if (home.Kind == Home_Set)
+    {
+      char triggers[400];
+      SpawnTriggersText(home.Set, triggers, sizeof(triggers));
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\nIts camera triggers by the last read (every 2 s): %s.", triggers);
+    }
+    if (r.Entry->TakeNote)
+    {
+      used = strlen(tip);
+      _snprintf_s(tip + used, size - used, _TRUNCATE, "\n%s", r.Entry->TakeNote);
+    }
+  }
+
+  // The tick's tooltip: which places it may switch on, and by the last reads which of them are off now (every row that
+  // can be held in read off), on by the tools' switch-on for another take (none on by the game), on only by a row the
+  // tools never hold (Icarus's #10: SpawnNeverHeld), or not read yet (none on, a row not read: not counted as off)
+  const size_t SpawnStoryOffTipSize = 1600;
+  void SpawnStoryOffTip(char* tip, size_t size)
+  {
+    using namespace pose_spawn_catalog;
+    char places[300] = "", offNow[300] = "", byTools[300] = "", unreadNow[300] = "", unheldNow[300] = "";
+    auto add = [](char* list, size_t listSize, char const* label) {
+      size_t used = strlen(list);
+      _snprintf_s(list + used, listSize - used, _TRUNCATE, "%s%s", used ? ", " : "", label);
+    };
+    for (int g = 0; g < GroupCount; ++g)
+    {
+      if (!Groups[g].Story || SpawnEnableRow(g) < 0)
+        continue;
+      add(places, sizeof(places), Groups[g].Label);
+      int on = 0, tools = 0, off = 0, unread = 0, unheld = -1;
+      for (int k = 0; k < SetCount; ++k)
+        if (Sets[k].Group == g && (SpawnSetMode(k) & Mode_Hold))
+        {
+          int state = pose_spawn::SetTriggerState(k);
+          if (state == 1 && SpawnOnByTools(k))
+            ++tools;
+          else if (state == 1)
+            ++on;
+          else if (state == 0)
+            ++off;
+          else
+            ++unread;
+        }
+        else if (Sets[k].Group == g && unheld < 0 && SpawnNeverHeld(k) && pose_spawn::SetTriggerState(k) == 1)
+          unheld = k;
+      if (on)
+        continue;
+      if (tools)
+        add(byTools, sizeof(byTools), Groups[g].Label);
+      else if (unheld >= 0)
+        add(unheldNow, sizeof(unheldNow), Sets[unheld].Label);
+      else if (unread)
+        add(unreadNow, sizeof(unreadNow), Groups[g].Label);
+      else if (off)
+        add(offNow, sizeof(offNow), Groups[g].Label);
+    }
+    char reads[1000] = "";
+    if (places[0])
+    {
+      _snprintf_s(reads, sizeof(reads), _TRUNCATE, "\nOff now, by the last reads: %s.", offNow[0] ? offNow :
+        unreadNow[0] ? "none of those read" : "none of them");
+      size_t used = strlen(reads);
+      if (byTools[0])
+      {
+        _snprintf_s(reads + used, sizeof(reads) - used, _TRUNCATE, "\nOn by the tools' switch-on for another take (ticked, "
+          "Take takes from it too): %s.", byTools);
+        used = strlen(reads);
+      }
+      if (unheldNow[0])
+      {
+        _snprintf_s(reads + used, sizeof(reads) - used, _TRUNCATE, "\nOn only by a camera trigger the tools never hold "
+          "(ticked, Take switches another of its place's triggers on instead, when that one reads off): %s.", unheldNow);
+        used = strlen(reads);
+      }
+      if (unreadNow[0])
+        _snprintf_s(reads + used, sizeof(reads) - used, _TRUNCATE, "\nNot read yet, or not set up here: %s.", unreadNow);
+    }
+    _snprintf_s(tip, size, _TRUNCATE, "Some story people's places are switched off by the story at some points of it. "
+      "Ticked, Take switches such a place's camera trigger on with the game's own Enable (as the Unbroken Shard tick "
+      "does), holds it in, takes its person, and switches the trigger off again once no take holds it, unless the story "
+      "has it on by then (kept on while that can't be read). Story-wrong: they stand where the story had them at another point of it. The tools write "
+      "nothing to the save themselves (a trigger switched on isn't thought to be kept in one: the level's triggers are made "
+      "again from its data at a load; as far as read, a save keeps no person's place). Not tried in game "
+      "yet.\n\nThe places it may switch on: %s.%s", places[0] ? places :
+      "none (the tools' sets table doesn't have them as the catalog does: see CT.log)", reads);
+  }
+
+  // A mission kind's line by its mission's world (route W, 2026-11-23): Spawn_World when the world can be brought in;
+  // not now when the last story reads (not older than SpawnStoryFreshMs) say a mission runs or is being started or
+  // stopped (the server's gates decide the rest when it's asked: its spawn's line then says which refused); not offered
+  // when the code isn't as known
+  void SpawnWorldLine(SpawnRow& r, SpawnTakeNow const& now)
+  {
+    if (!replay_assetlog::PoseWorldsAvailable())
+    {
+      r.Status = Spawn_NotOffered;
+      strcpy_s(r.Why, "  (its mission's world can't be brought in here: pick it, its (?) says why)");
+      return;
+    }
+    if (now.StoryOk && now.Story.Running == 1)
+    {
+      r.Status = Spawn_NotNow;
+      strcpy_s(r.Why, "  (not while a mission runs)");
+      return;
+    }
+    if (now.StoryOk && now.Story.Stepping > 0)
+    {
+      r.Status = Spawn_NotNow;
+      strcpy_s(r.Why, "  (not while a mission is being started or stopped)");
+      return;
+    }
+    r.Status = Spawn_World;
+  }
+
+  // A kind whose bundle is loaded by itself (route T): Spawn_Bundle when it can be asked for; not now when the
+  // last story reads say a mission runs or is being started or stopped, its bundle is kept, no
+  // spawner of its donors' templates with no lifetime limit is on with room and none is lent (any such, not only the
+  // catalog's donor places: the server's gates and donor checks decide the rest when it's asked, its spawn's line then says
+  // which refused, or what it waits for), or its load is of many chunks and the job queue's guard isn't in; not
+  // offered when the code isn't as known or the characters' destructors aren't hooked. kinds / count: the
+  // spawners' templates noted now
+  void SpawnLoneLine(SpawnRow& r, SpawnTakeNow const& now, pose_spawn::Kind const* kinds, int count)
+  {
+    pose_spawn_catalog::LoneKind const& k = pose_spawn_catalog::Lones[r.Lone];
+    if (!pose_lone::Available())
+    {
+      r.Status = Spawn_NotOffered;
+      strcpy_s(r.Why, "  (its bundle can't be loaded here: pick it, its (?) says why)");
+      return;
+    }
+    if (pose_lone::WhyNoLend())
+    {
+      r.Status = Spawn_NotOffered;
+      strcpy_s(r.Why, "  (its template can't be lent here: pick it, its (?) says why)");
+      return;
+    }
+    if (now.StoryOk && now.Story.Running == 1)
+    {
+      r.Status = Spawn_NotNow;
+      strcpy_s(r.Why, "  (not while a mission runs)");
+      return;
+    }
+    if (now.StoryOk && now.Story.Stepping > 0)
+    {
+      r.Status = Spawn_NotNow;
+      strcpy_s(r.Why, "  (not while a mission is being started or stopped)");
+      return;
+    }
+    char const* till = nullptr;
+    if (pose_lone::KeptToUnload(r.Lone, &till))
+    {
+      r.Status = Spawn_NotNow;
+      _snprintf_s(r.Why, sizeof(r.Why), _TRUNCATE, "  (its bundle is kept till %s)", till);
+      return;
+    }
+    int room = 0;
+    for (int i = 0; i < count; ++i)
+    {
+      bool donor = false;
+      for (int d = 0; d < k.DonorCount; ++d)
+        donor = donor || !_stricmp(kinds[i].Name, k.Donors[d].Template);
+      room += donor ? kinds[i].WithRoom : 0;
+    }
+    if (!room && !pose_lone::DonorsLent(r.Lone))
+    {
+      r.Status = Spawn_NotNow;
+      _snprintf_s(r.Why, sizeof(r.Why), _TRUNCATE, "  (no %s spawner with no lifetime limit has room now: a heli-drop one makes "
+        "it)", k.DonorWord);
+      return;
+    }
+    if (!k.InMemory && !pose_lone::JoinableNow(r.Lone) && pose_lone::NoQueueGuard(r.Lone))
+    {
+      r.Status = Spawn_NotNow;
+      strcpy_s(r.Why, "  (the tools' guard for a full job queue isn't in: see CT.log)");
+      return;
+    }
+    r.Status = Spawn_Bundle;
+  }
+
+  // A take's line: by its take home (Spawn_Take), with the tick's way to it (its place switched on by the take, or on by
+  // the tools' switch-on for another take)
+  void SpawnTakeRoute(SpawnRow& r, int takeHome, bool viaEnable)
+  {
+    r.Status = Spawn_Take;
+    r.Home = takeHome;
+    r.ViaEnable = viaEnable;
+    pose_spawn_catalog::TakeHome const& home = pose_spawn_catalog::Homes[takeHome];
+    if (viaEnable && home.Kind == pose_spawn_catalog::Home_Set)
+    {
+      SpawnGroupNow const& v = g_SpawnTakeNow.Groups[pose_spawn_catalog::Sets[home.Set].Group];
+      r.ViaTools = v.ToolsRow >= 0;
+      r.ToolsStory = v.ToolsStory;
+      if (!r.ViaTools)
+        r.Switch = v.Switch;
+    }
+  }
+
+  // A look kind's line (2026-11-29, design A): by its person's take (pose_spawn_catalog::Looks[].TakeKind: his homes and
+  // his place's verdict, as his own line has them); Not offered while the tools can't put the look on
+  void SpawnLookLine(SpawnRow& r, int look, int count, float const* camera, bool haveCamera)
+  {
+    r.Look = look;
+    r.Status = Spawn_NotOffered;
+    if (!pose_spawn::LookAvailable())
+    {
+      strcpy_s(r.Why, "  (re-dressing isn't available: see CT.log)");
+      return;
+    }
+    pose_spawn_catalog::Entry const* take = SpawnEntryOf(pose_spawn_catalog::Looks[look].TakeKind);
+    if (!take)
+    {
+      strcpy_s(r.Why, "  (its person isn't in the catalog)");
+      return;
+    }
+    bool viaEnable = false;
+    char whyNot[96] = "";
+    SpawnSwitch refused{ Switch_None, -1, -1, -1, -1, -1, false };
+    int takeHome = count > 0 && pose_spawn::TakeAvailable() ? NearestTakeHome(*take, camera, haveCamera, g_SpawnTakeNow,
+      &viaEnable, whyNot, sizeof(whyNot), &refused) : -1;
+    if (takeHome >= 0)
+    {
+      SpawnTakeRoute(r, takeHome, viaEnable);
+      return;
+    }
+    if (takeHome == -2)
+    {
+      r.Status = Spawn_NotNow;
+      strcpy_s(r.Why, whyNot);
+      r.Switch = refused;
+      return;
+    }
+    strcpy_s(r.Why, whyNot[0] ? whyNot : !pose_spawn::TakeAvailable() ? "  (taking the game's own isn't available now)" :
+      "  (no spawner is noted yet)");
+  }
+
+  // The lines over the spawned ones' rows: their counts, the game's player cap (near it), the queue, what's being taken out
+  void DrawSpawnLines(pose_spawn::Counts const& c)
+  {
+    pose_limits::Shown ai;
+    pose_limits::ShownNow(ai);
+    char text[512];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, "Spawned: %d in the level", c.InLevel);
+    auto part = [&text](int count, char const* format) {
+      size_t used = strlen(text);
+      if (count)
+        _snprintf_s(text + used, sizeof(text) - used, _TRUNCATE, format, count);
+    };
+    part(c.NoAi, " (%d with no AI)");
+    part(c.Queued, ", %d queued");
+    part(c.OnItsWay, ", %d being made or taken");
+    part(c.TakingOut, ", %d being taken out");
+    part(c.GivingBack, ", %d being given back");
+    part(c.Ended, ", %d ended");
+    ImGui::TextUnformatted(text);
+    // (the last AiReserve players are left to the game's own)
+    bool atCap = ai.Count >= ai.Cap;
+    if (ai.Read && (atCap || (ai.Count + 1 > ai.Cap - pose_limits::AiReserve && util::hooks::AiHooksOn())))
+      ImGui::TextDisabled("%s the game's player cap (%d of %d, Faith counted): %s that needs a player comes with no AI. None of "
+        "the kinds read so far needs one", atCap ? "At" : "Near", ai.Count, ai.Cap, atCap ? "a character" : "one spawned here");
+    if (c.Wait[0])
+      ImGui::TextUnformatted(c.Wait);
+    else if (c.OnItsWay)
+      ImGui::TextDisabled("One is on its way (%d queued after it)...", c.Queued);
+    else if (c.Queued)
+      ImGui::TextDisabled(c.GivingBack ? "The queue goes on once those given back are where the game had them (%d queued)" :
+        "The next one starts once the last one's client copy is found (17 s at most; %d queued)...", c.Queued);
+    if (c.TakingOut)
+      ImGui::TextDisabled("Taking out: %d left (16 a server update); %d being given back", c.TakingOut, c.GivingBack);
+    if (ai.Extras)
+      ImGui::TextDisabled("%d extra characters with no AI were taken out (their spawners kept asking at the player cap; see CT.log)",
+        ai.Extras);
+    if (ai.Characters && ai.Characters + ai.NoAi > 59)
+      ImGui::TextDisabled("%d characters are in the spawners' lists (the game's and the tools', plus %d with no AI): more than "
+        "the game has been seen to carry (59). Past 100 the game animates the extra ones in steps. If it stutters or "
+        "crashes, CT.log has the counts", ai.Characters, ai.NoAi);
+  }
+
+  // The spawned ones: the lines, a row each, the newest first (KeepSpawns' list of the frame), the buttons for all of them
+  void DrawSpawnRows()
+  {
+    int n = (int)g_SpawnRowsNow.size();
+    if (!n)
+      return;
+    pose_spawn::Counts c;
+    pose_spawn::CountsNow(c);
+    ImGui::PushTextWrapPos(0.f);
+    DrawSpawnLines(c);
+    ImGui::PopTextWrapPos();
+    float rowH = ImGui::GetTextLineHeightWithSpacing();
+    float height = rowH * (std::min)((std::max)(n, 3), 12) + 2.f * ImGui::GetStyle().WindowPadding.y;
+    ImGui::BeginChild("##PoseSpawnRows", ImVec2(0.f, height + ImGui::GetStyle().ScrollbarSize), true,
+      ImGuiWindowFlags_AlwaysHorizontalScrollbar);
+    static int s_newest = 0;
+    if (g_SpawnRowsNow.back().Id > s_newest)
+      ImGui::SetScrollY(0.f);
+    s_newest = g_SpawnRowsNow.back().Id;
+    ImGuiListClipper clipper(n, rowH);
+    while (clipper.Step())
+      for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+      {
+        pose_spawn::Info const& info = g_SpawnRowsNow[n - 1 - i];
+        bool ended = info.State == pose_spawn::State_Failed || info.State == pose_spawn::State_Gone;
+        bool going = info.State == pose_spawn::State_GivingBack || info.State == pose_spawn::State_TakingOut;
+        SpawnTrack const* t = TrackOf(info.Id);
+        bool posed = t && t->Client && HeldEntity(t->Client, false);
+        ImGui::PushID(info.Id);
+        if (ended)
+        {
+          if (ImGui::SmallButton("x"))
+            pose_spawn::Forget(info.Id);
+        }
+        else if (!going)
+        {
+          if (ImGui::SmallButton("Remove"))
+            g_SpawnRemoves.push_back(info.Id);
+          if (info.State == pose_spawn::State_Placed && t && !posed)
+          {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Take"))
+              g_SpawnTakes.push_back(info.Id);
+          }
+        }
+        if (!going)
+          ImGui::SameLine();   // (a row being given back or taken out has no button)
+        char noAi[120], line[900];
+        pose_spawn::NoAiText(info.NoAi, noAi, sizeof(noAi));
+        _snprintf_s(line, sizeof(line), _TRUNCATE, "#%d %s%s%s%s: %s%s%s%s%s%s", info.Id, info.Taken ? "taken " : "",
+          SpawnShortName(info.Template), info.Look[0] ? " in " : "", info.Look, noAi, noAi[0] ? "; " : "", info.Message,
+          posed ? " (posed)" : "", t && t->Note[0] ? ". " : "", t && t->Note[0] ? t->Note : "");
+        if (ended)
+          ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextUnformatted(line);
+        if (ended)
+          ImGui::PopStyleColor();
+        ImGui::PopID();
+      }
+    ImGui::EndChild();
+    // (a button that wouldn't fit after the last goes on the next line)
+    bool first = true;
+    auto button = [&first](int count, char const* format) {
+      if (!count)
+        return false;
+      char label[64];
+      _snprintf_s(label, sizeof(label), _TRUNCATE, format, count);
+      if (!first)
+      {
+        ImGui::SameLine();
+        if (ImGui::GetContentRegionAvailWidth() < ImGui::CalcTextSize(label, nullptr, true).x +
+            2.f * ImGui::GetStyle().FramePadding.x)
+          ImGui::NewLine();
+      }
+      first = false;
+      return ImGui::Button(label);
+    };
+    if (button(c.InLevel + c.OnItsWay + c.Queued, "Remove all (%d)###PoseSpawnAll"))
+      g_SpawnRemoves.push_back(-1);
+    if (button(c.Queued, "Cancel queued (%d)###PoseSpawnCancelQueued"))
+      pose_spawn::CancelQueued();
+    if (button(c.Ended, "Clear ended (%d)###PoseSpawnClearEnded"))
+      pose_spawn::ClearEnded();
+  }
+
+  char g_SpawnFind[64] = "";
+
+  // The Spawn tab: the kinds' list, then the ask's row, what it's doing and the spawned ones
+  void DrawSpawn()
+  {
+    float fontSize = ImGui::GetFontSize();
+    // (about 20 text lines under it: the ask's rows and a few spawned ones)
+    float room = ImGui::GetContentRegionAvail().y;
+    float listHeight = (std::max)(fontSize * 8.f, (std::max)(room * 0.42f, room - fontSize * 20.f));
+    ImGui::TextUnformatted("Spawn a character from the game");
+    if (!pose_spawn::IsAvailable())
+    {
+      ImGui::PushTextWrapPos(0.f);
+      ImGui::TextDisabled("Not available: %s", pose_spawn::WhyUnavailable());
+      ImGui::PopTextWrapPos();
+      return;
+    }
+    FindBox("##PoseSpawnFind", g_SpawnFind, sizeof(g_SpawnFind), "Find a character");
+    ULONGLONG now = GetTickCount64();
+    if (!g_SpawnShownAt || now - g_SpawnShownAt > SpawnShownMs)
+      g_SpawnShownSince = now;
+    g_SpawnShownAt = now;
+
+    // The kinds: every character the game's data has (the catalog), and any spawner's kind not in it, each with what
+    // can be done with it now
+    static pose_spawn::Kind kinds[128];
+    int count = pose_spawn::Kinds(kinds, 128);
+    float camera[3] = { 0.f, 0.f, 0.f };
+    bool haveCamera = false;
+    {
+      std::lock_guard<std::mutex> lock(g_ViewMutex);
+      if (g_View.Ok)
+      {
+        camera[0] = g_View.T[12];
+        camera[1] = g_View.T[13];
+        camera[2] = g_View.T[14];
+        haveCamera = true;
+      }
+    }
+    // (the sets' triggers and the story as last read, each group's verdict: once a frame)
+    SpawnReadTakeNow(g_SpawnTakeNow, g_SpawnStoryOff);
+    SpawnRow* rows = g_SpawnRows;
+    int& rowCount = g_SpawnRowCount;
+    rowCount = 0;
+    for (int e = 0; e < pose_spawn_catalog::Count; ++e)
+    {
+      pose_spawn_catalog::Entry const& entry = pose_spawn_catalog::Entries[e];
+      SpawnRow r{ entry.Name, entry.Label, Spawn_NotOffered, nullptr, &entry, -1, -1, nullptr, nullptr, false, false, -1, "",
+        -1 };
+      // (a kind whose bundle is loaded by itself: its row; one with a donor is offered by it below)
+      r.Lone = entry.Lone >= 0 && entry.Lone < pose_spawn_catalog::LoneCount ? entry.Lone : -1;
+      bool viaLone = r.Lone >= 0 && pose_spawn_catalog::Lones[r.Lone].DonorCount > 0;
+      // (a look kind's line: by its person's take, 2026-11-29)
+      int look = SpawnLookOf(entry.Name);
+      if (look >= 0)
+      {
+        SpawnLookLine(r, look, count, camera, haveCamera);
+        rows[rowCount++] = r;
+        continue;
+      }
+      for (int i = 0; i < count && !r.Live; ++i)
+        if (!_stricmp(kinds[i].Name, entry.Name))
+          r.Live = &kinds[i];
+      if (entry.AsKind)
+      {
+        for (int k = 0; k < pose_spawn_catalog::Count && !r.As; ++k)
+          if (!_stricmp(pose_spawn_catalog::Entries[k].Name, entry.AsKind))
+            r.As = &pose_spawn_catalog::Entries[k];
+        for (int i = 0; i < count && !r.AsLive; ++i)
+          if (!_stricmp(kinds[i].Name, entry.AsKind))
+            r.AsLive = &kinds[i];
+      }
+      bool offered = entry.Group == pose_spawn_catalog::Group_Always || entry.Group == pose_spawn_catalog::Group_District ||
+        entry.Group == pose_spawn_catalog::Group_Zone;
+      // (the made-once, open-world and story kinds: never a plain Spawn, which would use up the game's one-shot spawner;
+      // they're taken instead)
+      bool oneShot = entry.Group == pose_spawn_catalog::Group_ZoneOnce || entry.Group == pose_spawn_catalog::Group_OpenWorld ||
+        entry.Group == pose_spawn_catalog::Group_Story;
+      bool viaEnable = false;
+      char whyNot[96] = "";
+      SpawnSwitch refusedSwitch{ Switch_None, -1, -1, -1, -1, -1, false };
+      int takeHome = count > 0 && pose_spawn::TakeAvailable() ? NearestTakeHome(entry, camera, haveCamera, g_SpawnTakeNow,
+        &viaEnable, whyNot, sizeof(whyNot), &refusedSwitch) : -1;
+      // (a mission kind: never a plain Spawn from its mission's spawners, which would use up the mission's own (design
+      // W-b); one its mission's world the tools bring in makes is spawned by that route)
+      bool mission = entry.Group == pose_spawn_catalog::Group_Mission;
+      bool viaWorld = entry.World >= 0 && entry.World < pose_spawn_catalog::WorldCount;
+      if (r.Live && r.Live->WithRoom > 0 && !oneShot && !mission)
+        r.Status = Spawn_Now;
+      else if (entry.Group == pose_spawn_catalog::Group_Zone && !r.Live && entry.ZoneCount > 0 && count > 0)
+      {
+        r.Status = Spawn_Zone;
+        float best = FLT_MAX;
+        for (int z = 0; z < entry.ZoneCount; ++z)
+        {
+          float dx = entry.Zones[z].X - camera[0], dz = entry.Zones[z].Z - camera[2];
+          float d = haveCamera ? dx * dx + dz * dz : (float)z;
+          if (d < best)
+          {
+            best = d;
+            r.Zone = z;
+          }
+        }
+      }
+      else if (takeHome >= 0)
+        SpawnTakeRoute(r, takeHome, viaEnable);
+      else if (viaWorld)
+        SpawnWorldLine(r, g_SpawnTakeNow);
+      else if (viaLone)
+        SpawnLoneLine(r, g_SpawnTakeNow, kinds, count);   // (before the Group_Mission default: offered by its bundle)
+      else if (r.As && r.AsLive && r.AsLive->WithRoom > 0)
+        r.Status = Spawn_LookAlike;
+      else if (takeHome == -2)
+      {
+        // (the game's own, its places off or refused now: not now, with why; a row passed over, for its tooltip)
+        r.Status = Spawn_NotNow;
+        strcpy_s(r.Why, whyNot);
+        r.Switch = refusedSwitch;
+      }
+      else if (offered || (r.Live && !oneShot && !mission) || r.As)
+        r.Status = Spawn_NotNow;
+      else
+        strcpy_s(r.Why, whyNot);
+      rows[rowCount++] = r;
+    }
+    // (a spawner's kind the catalog doesn't have: a mod's, say)
+    for (int i = 0; i < count && rowCount < (int)_countof(g_SpawnRows); ++i)
+    {
+      bool known = false;
+      for (int e = 0; e < pose_spawn_catalog::Count && !known; ++e)
+        known = !_stricmp(kinds[i].Name, pose_spawn_catalog::Entries[e].Name);
+      if (!known)
+        rows[rowCount++] = SpawnRow{ kinds[i].Name, kinds[i].Short, kinds[i].WithRoom > 0 ? Spawn_Now : Spawn_NotNow, &kinds[i],
+          nullptr, -1, -1, nullptr, nullptr, false, false, -1, "", -1 };
+    }
+    SpawnRow const* picked = nullptr;
+    int counts[SpawnStatusCount] = {};
+    for (int i = 0; i < rowCount; ++i)
+    {
+      counts[rows[i].Status] += NameHas(rows[i].Label, g_SpawnFind);
+      if (!strcmp(g_SpawnPicked, rows[i].Name))
+        picked = &rows[i];
+    }
+    char const* const headings[SpawnStatusCount] = { "Can be made now", "Can be made now as a look-alike",
+      "Its zone is asked for on Spawn", "The game's own: taken on Take", "Its mission's world is brought in on Spawn",
+      "Its bundle is loaded on Spawn", "Not now", "Not offered" };
+    ImGui::BeginChild("##PoseSpawnKinds", ImVec2(0.f, listHeight), true);
+    if (now - g_SpawnShownSince < 3000 && !count)
+      ImGui::TextDisabled("Looking at the level's spawners...");
+    static bool s_showNotOffered = false;
+    for (int status = 0; status < SpawnStatusCount; ++status)
+    {
+      if (!counts[status])
+        continue;
+      char heading[96];
+      _snprintf_s(heading, sizeof(heading), _TRUNCATE, "%s (%d)###PoseSpawnHeading%d", headings[status], counts[status], status);
+      if (status == Spawn_NotOffered)
+      {
+        ImGui::Checkbox(heading, &s_showNotOffered);
+        if (!s_showNotOffered)
+          continue;
+      }
+      else
+        ImGui::TextDisabled("%s (%d)", headings[status], counts[status]);
+      for (int i = 0; i < rowCount; ++i)
+      {
+        SpawnRow const& r = rows[i];
+        if (r.Status != status || !NameHas(r.Label, g_SpawnFind))
+          continue;
+        char note[128];   // (a look kind's take note is up to 99 characters, measured by the harness)
+        SpawnRowNote(r, count, note, sizeof(note));
+        char row[220];
+        _snprintf_s(row, sizeof(row), _TRUNCATE, "%s%s###PoseSpawnRow", r.Label, note);
+        ImGui::PushID(r.Name);   // (its id by its template, not by the numbers in its line)
+        bool isPicked = picked == &r;
+        bool can = r.Status == Spawn_Now || r.Status == Spawn_LookAlike || r.Status == Spawn_Zone || r.Status == Spawn_Take ||
+          r.Status == Spawn_World || r.Status == Spawn_Bundle;
+        if (!can)
+          ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
+        if (ImGui::Selectable(row, isPicked))
+        {
+          strncpy_s(g_SpawnPicked, r.Name, _TRUNCATE);
+          picked = &r;
+        }
+        if (!can)
+          ImGui::PopStyleVar();
+        ImGui::PopID();
+      }
+    }
+    if (g_SpawnFind[0] && std::all_of(counts, counts + SpawnStatusCount, [](int n) { return !n; }))
+      ImGui::TextDisabled("None of that name");
+    ImGui::EndChild();
+    // The picked one, and all that's known of it under its mark
+    if (picked)
+    {
+      ImGui::Text("Picked: %s", picked->Label);
+      ImGui::SameLine();
+      ImGui::TextDisabled("(?)");
+      if (ImGui::IsItemHovered())
+      {
+        // (made only under the mouse: a story person's is about 3 KB)
+        char tip[6144];
+        SpawnRowTip(*picked, tip, sizeof(tip));
+        SpawnHelpTooltip(tip);
+      }
+    }
+    else
+      ImGui::TextDisabled(g_SpawnPicked[0] ? "The kind picked isn't in the list now" : "Pick a kind in the list");
+    // The places the story has off: switched on by the tools for a take (this session only)
+    ImGui::Checkbox("Also the places the story has off (story-wrong)###PoseSpawnStoryOff", &g_SpawnStoryOff);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    if (ImGui::IsItemHovered())
+    {
+      char storyOffTip[SpawnStoryOffTipSize];
+      SpawnStoryOffTip(storyOffTip, sizeof(storyOffTip));
+      ImGui::ItemTooltip(storyOffTip);
+    }
+
+    const char* wheres[] = { "where the camera looks", "next to Faith" };
+    ImGui::PushItemWidth(fontSize * 10.f);
+    ImGui::Combo("Put it##PoseSpawnWhere", &g_SpawnWhere, wheres, 2);
+    ImGui::PopItemWidth();
+    ImGui::SameLine();
+    ImGui::Checkbox("Take its pose##PoseSpawnTake", &g_SpawnTake);
+    ImGui::HelpMarker("Its pose is taken once it's there (as Take pose does, 8 held at most), to pose it at once. Unticked, it "
+      "just stands there: its Take button in the list below takes it when you like.");
+    bool busy = pose_spawn::Busy();
+    bool viaZone = picked && picked->Status == Spawn_Zone;
+    bool viaTake = picked && picked->Status == Spawn_Take;
+    bool viaLook = picked && picked->Status == Spawn_LookAlike;
+    bool viaWorld = picked && picked->Status == Spawn_World;
+    bool viaLone = picked && picked->Status == Spawn_Bundle;
+    bool takeByZone = viaTake && pose_spawn_catalog::Homes[picked->Home].Kind == pose_spawn_catalog::Home_Zone;
+    bool canSpawn = picked && (picked->Status == Spawn_Now || viaLook || viaZone || viaTake || viaWorld || viaLone) &&
+      !g_SpawnAsk;
+    if (!canSpawn)
+      ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
+    char goLabel[160];
+    SpawnGoLabel(picked, goLabel, sizeof(goLabel));
+    if (ImGui::Button(goLabel) && canSpawn)
+    {
+      // (a look kind's: its person taken, the look's Kind passed on)
+      bool viaLookTake = viaTake && picked->Look >= 0 && picked->Look < pose_spawn_catalog::LookCount;
+      strncpy_s(g_SpawnAskTemplate, viaLook ? picked->As->Name : viaLookTake ? pose_spawn_catalog::Looks[picked->Look].TakeKind :
+        picked->Name, _TRUNCATE);
+      strncpy_s(g_SpawnAskLook, viaLookTake ? picked->Name : "", _TRUNCATE);
+      g_SpawnAskTakeIt = viaTake;
+      g_SpawnAskSetFlags = 0;
+      g_SpawnAskStoryOff = false;
+      g_SpawnAskLookOf[0] = 0;
+      g_SpawnAskLookDiff = nullptr;
+      g_SpawnAskWorld[0] = 0;
+      g_SpawnAskLone = viaLone ? picked->Lone : -1;
+      if (viaLook)
+      {
+        strncpy_s(g_SpawnAskLookOf, picked->Label, _TRUNCATE);
+        g_SpawnAskLookDiff = picked->Entry->AsKindDiff;
+      }
+      if (viaWorld)
+        strncpy_s(g_SpawnAskWorld, pose_spawn_catalog::Worlds[picked->Entry->World].Mission, _TRUNCATE);
+      if (viaZone)
+        strncpy_s(g_SpawnAskZone, picked->Entry->Zones[picked->Zone].Zone, _TRUNCATE);
+      else if (takeByZone)
+        strncpy_s(g_SpawnAskZone, pose_spawn_catalog::Homes[picked->Home].Zone, _TRUNCATE);
+      else
+      {
+        g_SpawnAskZone[0] = 0;
+        if (viaTake)
+        {
+          // (a story place: its group's first row; the take chooses the trigger, and with the tick may switch one on: the
+          // tick passed only for a group with a row the tools may switch on, as the take keeps it)
+          int set = pose_spawn_catalog::Homes[picked->Home].Set;
+          g_SpawnAskSetFlags = pose_spawn_catalog::Sets[set].Flags;
+          g_SpawnAskStoryOff = g_SpawnStoryOff && SpawnStoryGroup(set) &&
+            SpawnEnableRow(pose_spawn_catalog::Sets[set].Group) >= 0;
+        }
+      }
+      g_SpawnAsk = true;
+      g_SpawnMessage[0] = 0;
+    }
+    if (!canSpawn)
+      ImGui::PopStyleVar();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    SpawnHelpTooltip(SpawnHelpText(0));
+    // (the help's other parts, a mark each; one that wouldn't fit after the last goes on the next line)
+    for (int part = 1; part < SpawnHelpParts; ++part)
+    {
+      char mark[16];
+      _snprintf_s(mark, sizeof(mark), _TRUNCATE, "(? %d)", part + 1);
+      ImGui::SameLine();
+      if (ImGui::GetContentRegionAvailWidth() < ImGui::CalcTextSize(mark).x)
+        ImGui::NewLine();
+      ImGui::TextDisabled("%s", mark);
+      SpawnHelpTooltip(SpawnHelpText(part));
+    }
+    // (a bundle kind's warning)
+    if (viaLone && !pose_spawn_catalog::Lones[picked->Lone].InMemory)
+    {
+      ImGui::PushTextWrapPos(0.f);
+      int lendBody = pose_spawn_catalog::Lones[picked->Lone].LendBody;
+      ImGui::TextUnformatted(lendBody && lendBody <= g_OwnBodies ? "Not tried in game on its own body: it may crash. Back up your "
+        "saves first." : "This way of making them is new: back up your saves first.");
+      ImGui::PopTextWrapPos();
+    }
+    // Diagnostics: a picked kind's own bundle loaded by itself, checked and let go (nothing spawned; none for a kind made
+    // from memory)
+    bool testRow = util::DiagnosticsOn() && picked && picked->Lone >= 0 && picked->Lone < pose_spawn_catalog::LoneCount &&
+      !pose_spawn_catalog::Lones[picked->Lone].InMemory;
+    if (testRow)
+    {
+      pose_spawn_catalog::LoneKind const& k = pose_spawn_catalog::Lones[picked->Lone];
+      int alt = picked->Entry ? picked->Entry->LoneAlt : -1;
+      bool canTest = pose_lone::Available() && !pose_lone::Busy() && !busy;
+      if (!canTest)
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
+      char testLabel[128];
+      if (alt >= 0 && alt < pose_spawn_catalog::LoneCount)
+        _snprintf_s(testLabel, sizeof(testLabel), _TRUNCATE, "Load its bundle (test: %.1f MB, or %.1f MB without its "
+          "parent)###PoseLoneTest", k.MiB, pose_spawn_catalog::Lones[alt].MiB);
+      else
+        _snprintf_s(testLabel, sizeof(testLabel), _TRUNCATE, "Load its bundle (test: %.1f MB)###PoseLoneTest", k.MiB);
+      if (ImGui::Button(testLabel) && canTest)
+      {
+        char why[300] = "";
+        if (!pose_spawn::LoadTest(picked->Lone, alt, why, sizeof(why)))
+          _snprintf_s(g_SpawnMessage, sizeof(g_SpawnMessage), _TRUNCATE, "Its bundle test wasn't asked for: %s", why);
+        else
+          g_SpawnMessage[0] = 0;
+      }
+      if (!canTest)
+        ImGui::PopStyleVar();
+      ImGui::HelpMarker("Diagnostics: loads this kind's bundle by itself, finds its template and look in it, checks that "
+        "the game's network registry and parts list know them, writes it all to CT.log and lets it go 5 s later. Nothing "
+        "is spawned or changed. Tried in game 12-01 on an earlier build: Cat and Icarus's GetRope2 in after 0.1 s and let "
+        "go about 6 s later; Low-caste man 02's test OK. Those over 64 MB: loaded in game by Spawn (12-08), not by this "
+        "test.");
+      char note[300];
+      pose_spawn::LoadTestNote(note, sizeof(note));
+      if (note[0])
+      {
+        ImGui::PushTextWrapPos(0.f);
+        ImGui::TextDisabled("%s", note);
+        ImGui::PopTextWrapPos();
+      }
+    }
+
+    // What it's doing (the whole width)
+    ImGui::PushTextWrapPos(0.f);
+    if (picked && !(picked->Status == Spawn_Now || viaLook || viaZone || viaTake || viaWorld || viaLone))
+      ImGui::TextDisabled("%s can't be made now (its line in the list says why; the (?) by its name says more)",
+        picked->Label);
+    if (busy || std::any_of(g_SpawnRowsNow.begin(), g_SpawnRowsNow.end(), [](pose_spawn::Info const& info) {
+        return info.State == pose_spawn::State_Queued || info.State == pose_spawn::State_TakingOut; }))
+    {
+      ULONGLONG seen = pose_spawn::LastServerUpdate(), tick = GetTickCount64();
+      if (seen && tick > seen && tick - seen > 1000)
+        ImGui::TextDisabled("The game's server update isn't running now (time frozen?): it goes on once it does");
+    }
+    if (g_SpawnMessage[0])
+      ImGui::TextUnformatted(g_SpawnMessage);
+    ImGui::PopTextWrapPos();
+
+    DrawSpawnRows();
+  }
+
+  // Why one near the camera can't be posed, or who holds it ("": nothing to say)
+  char const* CandidateNote(Candidate const& c)
+  {
+    return c.LettingGo ? "  (being let go)" : c.Held ? "  (held)" : c.Skeleton < 0 ?
+      "  (skeleton not known: can't be posed; CT.log says what was read of it)" : c.Cant == Cant_NoRoot ?
+      "  (its bones don't hang on one bone: can't be posed)" : c.Cant == Cant_RootUnanimated ?
+      "  (the game animates no main bone of it: can't be posed)" : c.Animated == 0 && TrackOfClient(c.Entity) ?
+      "  (spawned here; the game doesn't animate it now: Take pose tries to switch it on)" : c.Animated == 0 ?
+      "  (the game doesn't animate it now: can't be posed)" : c.OtherOverride ? "  (a replay or Dash ghost poses it)" : "";
   }
 
   Held* DrawWho()
@@ -8586,19 +13826,16 @@ namespace
     if (ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen))
     {
       ImGui::BeginChild("##PoseWho", ImVec2(fontSize * 18.f, fontSize * 6.5f), true);
-      ImGui::Text("Near the camera (%d):", (int)g_Candidates.size());
+      ImGui::Text((int)g_Candidates.size() < MaxCandidates ? "Near the camera (%d):" : "Near the camera, or held (%d):",
+        (int)g_Candidates.size());
       for (Candidate const& c : g_Candidates)
       {
         char row[200];
-        char const* note = c.LettingGo ? "  (being let go)" : c.Held ? "  (held)" : c.Skeleton < 0 ?
-          "  (skeleton not known: can't be posed; CT.log says what was read of it)" : c.Cant == Cant_NoRoot ?
-          "  (its bones don't hang on one bone: can't be posed)" : c.Cant == Cant_RootUnanimated ?
-          "  (the game animates no main bone of it: can't be posed)" : c.Animated == 0 ?
-          "  (the game doesn't animate it now: can't be posed)" : c.OtherOverride ? "  (a replay or Dash ghost poses it)" : "";
+        char const* note = CandidateNote(c);
         if (c.Kind == Kind_Faith)
-          _snprintf_s(row, sizeof(row), _TRUNCATE, "Faith%s##%I64X", note, c.Entity);
+          _snprintf_s(row, sizeof(row), _TRUNCATE, "Faith%s###%I64X", note, c.Entity);
         else
-          _snprintf_s(row, sizeof(row), _TRUNCATE, "%s, %.1f m%s##%I64X", KindName(c.Kind, c.Skeleton), c.Distance, note,
+          _snprintf_s(row, sizeof(row), _TRUNCATE, "%s, %.1f m%s###%I64X", KindName(c.Kind, c.Skeleton), c.Distance, note,
             c.Entity);
         if (ImGui::Selectable(row, g_Picked == c.Entity))
         {
@@ -8612,8 +13849,6 @@ namespace
               g_SelectedWeapon = -1;
             }
         }
-        if (note[0] && !c.Held)
-          ImGui::ItemTooltip(note + 2);
       }
       if (g_Candidates.empty())
       {
@@ -8635,26 +13870,37 @@ namespace
           picked = &c;
       bool canTake = picked && !picked->Held && picked->Skeleton >= 0 && picked->Cant == Cant_No && picked->Animated != 0 &&
         !picked->OtherOverride;
-      if (!canTake)
+      // (a spawned one the game doesn't animate: through its spawn, which switches its body on first)
+      SpawnTrack const* spawned = picked && !picked->Held && picked->Animated == 0 && picked->Skeleton >= 0 &&
+        picked->Cant == Cant_No && !picked->OtherOverride ? TrackOfClient(picked->Entity) : nullptr;
+      if (!canTake && !spawned)
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
-      if (ImGui::Button("Take pose", ImVec2(fontSize * 7.f, 0.f)) && canTake)
+      if (ImGui::Button("Take pose", ImVec2(fontSize * 7.f, 0.f)) && (canTake || spawned))
       {
-        g_TakeWhat = *picked;
-        g_TakeRequest = true;
+        if (canTake)
+        {
+          g_TakeWhat = *picked;
+          g_TakeRequest = true;
+        }
+        else
+          g_SpawnTakes.push_back(spawned->Id);
       }
-      if (!canTake)
+      if (!canTake && !spawned)
         ImGui::PopStyleVar();
       ImGui::HelpMarker("Holds the picked one's pose as it is now: from then on it's drawn in the pose you make, from its "
         "hips down to its fingers, while it stays where the game has it. Up to 8 at a time.");
-      bool activeHasKeys = active && KeysSpanTime(active->Keys);
+      bool activeHasKeys = active && KeysToKeep(*active);
       bool anyHeldHasKeys = false;
       for (int i = 0; i < MaxHeld; ++i)
-        if (g_Held[i].Used && KeysSpanTime(g_Held[i].Keys))
+        if (g_Held[i].Used && KeysToKeep(g_Held[i]))
           anyHeldHasKeys = true;
       if (activeHasKeys)
       {
         if (ImGui::ConfirmButton("Let go") && active)
           g_ReleaseRequest = g_Active;
+        if (active)
+          ImGui::ItemTooltip(("Saves its " + KeptWords(KeysSpanTime(active->Keys), !active->Anim.Sections.empty(),
+            !active->Voices.Sections.empty()) + " first, as its autosave (Files tab), then lets it go").c_str());
       }
       else if (ImGui::Button("Let go") && active)
         g_ReleaseRequest = g_Active;
@@ -8669,6 +13915,12 @@ namespace
       else if (ImGui::Button(allLabel) && heldCount)
         g_ReleaseRequest = -1;
 
+      if (picked && !picked->Held && CandidateNote(*picked)[0])
+      {
+        ImGui::PushTextWrapPos(0.f);
+        ImGui::TextDisabled("The one picked:%s", CandidateNote(*picked) + 1);
+        ImGui::PopTextWrapPos();
+      }
       if (active)
       {
         ImGui::Text("Editing: %s", active->Label);
@@ -8707,9 +13959,8 @@ namespace
       int heldCount = 0;
       for (int i = 0; i < MaxHeld; ++i)
         heldCount += g_Held[i].Used;
-      ImGui::PushTextWrapPos(0.f);
-      ImGui::TextDisabled("%s", PoseIntroText());
-      ImGui::PopTextWrapPos();
+      // (as high as a held one's See through its eyes row, so the tabs keep their place)
+      ImGui::AlignTextToFramePadding();
       ImGui::TextDisabled(heldCount ? "Pick a held one in the list to edit it" : "No pose held");
       if (g_LetGoMessage[0])
       {
@@ -8790,12 +14041,38 @@ namespace
       "wrapper.");
 
     ImGui::SubHeading("While the keyframes play");
+    configChanged |= ImGui::SliderFloat("Soft stops", &g_SoftStops, 0.f, 1.f, "%.2f");
+    g_SoftStops = !(g_SoftStops > 0.f) ? 0.f : (g_SoftStops > 1.f ? 1.f : g_SoftStops);
+    ImGui::HelpMarker("While the keyframes play, a part of the upper body that comes to a stop goes on a little past "
+      "its keyframe and settles back, so the body doesn't stop all at once: the hands go furthest and settle quickest, "
+      "the back least and slowest, never more than a few degrees. Not with an animation clip or the Animation row on. "
+      "Each keyframe is still reached exactly at its time (one that only holds the same pose may show the settle). "
+      "0: off.\n\nWhen a play on the Game or Real clock ends, everything under this heading goes on for a moment, so the "
+      "parts arrive and settle, then fades.\n\nWith any of Soft stops, Loose timing, Breathing or Drift on, a hand that "
+      "stays in the same place while the body above it moves (on a rail, on a wall) keeps its place.");
     configChanged |= ImGui::SliderFloat("Loose timing", &g_LooseTiming, 0.f, 1.f, "%.2f");
-    ImGui::HelpMarker("While the keyframes play, the head and arms follow the chest a moment later, the hands later still. "
-      "0: off.");
+    g_LooseTiming = !(g_LooseTiming > 0.f) ? 0.f : (g_LooseTiming > 1.f ? 1.f : g_LooseTiming);
+    ImGui::HelpMarker("While the keyframes play, the head and arms follow the chest a moment later, the hands later still, "
+      "so the parts arrive one after another. A hand that stays in the same place while the body above it moves (on a "
+      "rail, on a wall) keeps its time and its place. 0: off.");
+    configChanged |= ImGui::Checkbox("Left and right a little apart", &g_SidesApart);
+    ImGui::HelpMarker("With Loose timing, the right arm comes a moment after the left, so the arms don't move as twins.");
     configChanged |= ImGui::SliderFloat("Follow-through", &g_FollowThrough, 0.f, 1.f, "%.2f");
+    g_FollowThrough = !(g_FollowThrough > 0.f) ? 0.f : (g_FollowThrough > 1.f ? 1.f : g_FollowThrough);
     ImGui::HelpMarker("While the keyframes play, the arms, hands and head lag a little and settle, as if they had weight. "
       "0: off.");
+    configChanged |= ImGui::SliderFloat("Breathing##PoseKeys", &g_Breathing, 0.f, 1.f, "%.2f");
+    g_Breathing = !(g_Breathing > 0.f) ? 0.f : (g_Breathing > 1.f ? 1.f : g_Breathing);
+    ImGui::HelpMarker("While the keyframes play, the chest and shoulders rise and fall with each breath, the head kept "
+      "level; a loop takes a whole number of breaths (weaker when that makes a breath shorter than 3.5 s, none under "
+      "2.5 s). Less as Idle movement fades in and "
+      "none once it's in, none while a voice with A living face plays on the character (its face breathes with the "
+      "voice); not with an animation clip or the Animation row on. 0: off.");
+    configChanged |= ImGui::SliderFloat("Drift##PoseKeys", &g_Drift, 0.f, 1.f, "%.2f");
+    g_Drift = !(g_Drift > 0.f) ? 0.f : (g_Drift > 1.f ? 1.f : g_Drift);
+    ImGui::HelpMarker("While the keyframes play, the upper body moves a little (a degree or so at most at 0.5, twice that "
+      "at 1), most where it holds still, so a held pose isn't a statue. It repeats with a loop. Half once Idle movement "
+      "is in; not with an animation clip or the Animation row on. 0: off.");
     configChanged |= ImGui::Checkbox("Feet stay put between keyframes", &g_FootLock);
     ImGui::HelpMarker("While the keyframes play, a foot that's in the same place at the keyframes either side stays there "
       "instead of sliding. Not with an animation clip on.");
@@ -8857,11 +14134,16 @@ namespace
       RemoveAllKeys(h);
   }
 
-  void DrawFilesTab(Held& h)
+  // The Files tab's poses, left of its keyframes
+  void DrawPoseFiles(Held& h, float height)
   {
-    float fontSize = ImGui::GetFontSize();
-    ImGui::InputText("Pose name", g_SaveName, sizeof(g_SaveName));
-    SameLineIfFits("Save");
+    ImGuiStyle const& style = ImGui::GetStyle();
+    ImGui::BeginChild("##PoseFilesPane", ImVec2(TabListWidth(), height), true);
+    ImGui::SubHeading("Poses");
+    ImGui::PushItemWidth(-(ImGui::CalcTextSize("Save").x + style.FramePadding.x * 2.f + style.ItemSpacing.x));
+    ImGui::InputText("##PoseSaveName", g_SaveName, sizeof(g_SaveName));
+    ImGui::PopItemWidth();
+    ImGui::SameLine();
     if (ImGui::Button("Save"))
       SavePose(h, g_SaveName);
     ULONGLONG now = GetTickCount64();
@@ -8877,25 +14159,25 @@ namespace
       ImGui::HelpMarker("Each saved bone with the same name gets the saved turn, so a pose loads onto any skeleton "
         "with those bones (Faith's onto a KrugerSec's and so on). Where two skeletons' bones are set up differently, "
         "a bone can come out turned another way. Undo takes a load back.");
-      ImGui::BeginChild("##PoseFiles", ImVec2(0.f, fontSize * 5.f), true);
+      ImGui::BeginChild("##PoseFiles", ImVec2(0.f, 0.f), true);
       for (std::string const& file : g_PoseFiles)
       {
         std::string label = file + "##posefile";
-        if (ImGui::Selectable(label.c_str(), false))
+        if (ListRow(label.c_str(), file.c_str(), false))
           LoadPose(h, file.c_str());
       }
       ImGui::EndChild();
     }
-    if (g_FileMessage[0])
-    {
-      ImGui::PushTextWrapPos(0.f);
-      ImGui::TextDisabled("%s", g_FileMessage);
-      ImGui::PopTextWrapPos();
-    }
+    ImGui::EndChild();
+  }
 
+  void DrawFilesTab(Held& h)
+  {
+    float fontSize = ImGui::GetFontSize();
+    ULONGLONG now = GetTickCount64();
     ImGui::SubHeading("Keyframes");
     ImGui::InputText("Keyframes name", g_KeySaveName, sizeof(g_KeySaveName));
-    bool canSaveKeys = pose_keys::KeyCount(h.Keys) > 0 || AnyEdited(h);
+    bool canSaveKeys = KeysToSave(h);
     SameLineIfFits("Save##PoseKeysSave");
     if (!canSaveKeys)
       ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
@@ -8913,7 +14195,9 @@ namespace
       g_KeyFilesListedAt = now;
     }
     ImGui::Text("Load keyframes onto %s:", h.Label);
-    ImGui::BeginChild("##PoseKeyFiles", ImVec2(0.f, fontSize * 5.f), true);
+    // (about 10 lines left under it for what the files say)
+    ImGui::BeginChild("##PoseKeyFiles", ImVec2(0.f, (std::max)(fontSize * 5.f, ImGui::GetContentRegionAvail().y -
+      fontSize * 10.f)), true);
     for (std::wstring const& file : g_KeyFiles)
     {
       std::string label = Utf8Of(file) + "##posekeysfile";
@@ -8950,16 +14234,7 @@ namespace
   {
     float fontSize = ImGui::GetFontSize();
     ImGui::BeginChild("##PoseBonesPane", ImVec2(fontSize * 15.f, height), true);
-    ImGui::PushItemWidth(-1.f);
-    ImGui::InputText("##PoseFind", g_Filter, sizeof(g_Filter));
-    if (!g_Filter[0] && !ImGui::IsItemActive())
-    {
-      ImVec2 at = ImGui::GetItemRectMin();
-      at.x += ImGui::GetStyle().FramePadding.x;
-      at.y += ImGui::GetStyle().FramePadding.y;
-      ImGui::GetWindowDrawList()->AddText(at, ImGui::GetColorU32(ImGuiCol_TextDisabled), "Find a bone");
-    }
-    ImGui::PopItemWidth();
+    FindBox("##PoseFind", g_Filter, sizeof(g_Filter), "Find a bone");
     ImGui::BeginChild("##PoseBones", ImVec2(0.f, 0.f), true);
     bool scrollGroup = g_SelectedGroup != g_BoneListGroup;
     bool scrollBone = g_SelectedBone != g_BoneListBone;
@@ -8970,11 +14245,7 @@ namespace
       char const* name = BoneName(h, i);
       if (g_Filter[0])
       {
-        bool match = false;
-        size_t fl = strlen(g_Filter);
-        for (char const* p = name; *p && !match; ++p)
-          match = _strnicmp(p, g_Filter, fl) == 0;
-        if (!match)
+        if (!NameHas(name, g_Filter))
           continue;
       }
       else
@@ -9205,7 +14476,7 @@ namespace
       else
         _snprintf_s(where, sizeof(where), _TRUNCATE, "%s", w.Gone ? "the game's (dropped or gone)" :
           "the game's (not on a bone when taken)");
-      char const* state = w.Bone == -1 ? "" : (!g_WeaponsFollow ? ", where the game has it (Weapons go with the hands is off)" :
+      char const* state = w.Bone == -1 ? "" : (!g_WeaponsFollow ? ", where the game has it ([Pose] WeaponsFollow is off)" :
         (w.Drawing ? ", drawn by the tools" : (w.Holding ? ", its entity moved (its body not drawn by the tools)" : "")));
       _snprintf_s(row, sizeof(row), _TRUNCATE, "Its %s: %s%s%s##weapon%d", w.Name, where, state,
         i == g_SelectedWeapon ? "  (picked)" : "", i);
@@ -9431,8 +14702,7 @@ namespace
           ResetWeapon(w);
         }
         ImGui::SameLine();
-        ImGui::HelpMarker("Back as it was when the pose was taken: on the bone it was on (or the game's), not moved or "
-          "turned.");
+        ImGui::HelpMarker("Back as it was when the pose was taken (a weapon the tools put in the hand: in the hand).");
       }
     }
     else
@@ -9477,6 +14747,7 @@ namespace
         if (anyChange)
         {
           PushKeyUndo(h);
+          StopLayersFor(h, bones, count, h.Keys.Time);
           for (int k = 0; k < count; ++k)
           {
             pose_keys::Channel* channel = pose_keys::Find(h.Keys, bones[k]);
@@ -9498,12 +14769,13 @@ namespace
     DrawUndoButtons(h, "PoseBone");
   }
 
-  void DrawClipTab(Held& h)
+  char g_ClipFind[64] = "";
+
+  // The Clip tab's heading, help and file list, left of its settings (the files of Cinematic Tools\Animations)
+  void DrawClipFiles(Held& h, float height)
   {
-    float fontSize = ImGui::GetFontSize();
     ULONGLONG now = GetTickCount64();
-    ImGui::PushID("PoseClip");
-    ImGui::Separator();
+    ImGui::BeginChild("##ClipPane", ImVec2(TabListWidth(), height), true);
     ImGui::Text("Animation clip");
     ImGui::SameLine();
     ImGui::HelpMarker("Plays an animation of a human rig on the held character: Mixamo's or any other's (its bones are "
@@ -9512,7 +14784,8 @@ namespace
       "with its mesh, so its rest pose is in the file. Without one (an armature-only export) the rest is worked out "
       "from the motion and the head, thumbs, feet and twists can be off, the more so the further the clip stays from "
       "standing; the clip's check line says so). Its pose takes the place of the pose taken, and your edits stay on top "
-      "of it. Works on Faith, KrugerSec and people with a full skeleton. The elbow and knee rolls follow the forearm "
+      "of it. Works on Faith, KrugerSec and other people, the low-detail ones too (they have no fingertip or toe-tip "
+      "bones: their last finger joints and toes still follow the clip). The elbow and knee rolls follow the forearm "
       "and shin (and Faith's twist bones her own way of twisting); the face and other helper bones keep the pose taken's "
       "turn, and the feet don't stick to the ground. The clip faces the way the character faced when it was put on; turn "
       "the Hips to turn it. Bones can't be dragged while it plays: pause it first. When a clip jumps (its loop, a new "
@@ -9531,24 +14804,67 @@ namespace
     }
     ClipPlay& clip = h.Clip;
     if (g_ClipFiles.empty())
+    {
+      ImGui::PushTextWrapPos(0.f);
       ImGui::TextDisabled("No .fbx or .anim files in Cinematic Tools\\Animations (in the game folder)");
+      ImGui::PopTextWrapPos();
+    }
     else
     {
-      ImGui::BeginChild("##ClipFiles", ImVec2(0.f, fontSize * 4.f), true);
+      FindBox("##ClipFind", g_ClipFind, sizeof(g_ClipFind), "Find a clip");
+      ImGui::BeginChild("##ClipFiles", ImVec2(0.f, 0.f), true);
       for (size_t f = 0; f < g_ClipFiles.size(); ++f)
       {
         std::string name = Utf8Of(g_ClipFiles[f]);
-        bool current = clip.Clip && clip.Clip->File == name;
+        if (!NameHas(name.c_str(), g_ClipFind))
+          continue;
+        bool current = clip.Clip && !clip.Clip->FromGame && clip.Clip->File == name;
         ImGui::PushID((int)f);
-        if (ImGui::Selectable(name.c_str(), current) && !g_ClipLoad)
-          StartClipLoad(h, g_ClipFiles[f]);
+        if (ListRow(name.c_str(), name.c_str(), current))
+          AskFileClip(h, g_ClipFiles[f]);
         ImGui::PopID();
       }
       ImGui::EndChild();
     }
+    ImGui::EndChild();
+  }
+
+  void DrawGameClipControls(Held& h, game_anims::Index const* list);
+  void DrawClipPlayControls(Held& h, bool game, bool single);
+
+  // Why the clip on leaves the right fingers as taken (both tabs; wrapped by the caller)
+  void DrawClipGripLine(Held const& h)
+  {
+    ClipPlay const& c = h.Clip;
+    if (c.LocalOk && c.GripKept >= 0 && c.GripKept < h.WeaponCount)
+      ImGui::TextDisabled("Its right fingers stay as taken: they hold its %s (put it down in the Bone tab to free them)",
+        h.Weapons[c.GripKept].Name);
+  }
+
+  // The clip on (both tabs: the Clip tab's file clips and the Game animations tab's game clips): the clip message,
+  // then the clip's line and its controls. A clip of the other tab's kind on: only which it is (U50 in the Clip tab,
+  // U51 in the Game animations tab). list: the game's list in use (the Game animations tab; null in the Clip tab)
+  void DrawClipControls(Held& h, bool gameTab, game_anims::Index const* list)
+  {
+    ClipPlay& clip = h.Clip;
+    bool game = clip.Clip && clip.Clip->FromGame;
     ImGui::PushTextWrapPos(0.f);
     if (g_ClipMessage[0])
       ImGui::TextDisabled("%s", g_ClipMessage);
+    if (clip.Clip && game != gameTab)
+    {
+      std::string other = game ? game_anims_texts::OnNowGame(clip.Clip->Take.c_str()) :
+        game_anims_texts::OnNowFile(clip.Clip->File.c_str());
+      ImGui::TextDisabled("%s", other.c_str());
+      ImGui::PopTextWrapPos();
+      return;
+    }
+    if (game)
+    {
+      ImGui::PopTextWrapPos();
+      DrawGameClipControls(h, list);
+      return;
+    }
     if (clip.Clip)
     {
       // A short line about the loaded clip (2026-11-16, the user: "a small paragraph about the loaded anim"); the
@@ -9564,9 +14880,10 @@ namespace
       ImGui::ItemTooltip(details.c_str());
       if (!c.Warning.empty())
         ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "Check: %s", c.Warning.c_str());
+      DrawClipGripLine(h);
     }
     ImGui::PopTextWrapPos();
-    if (clip.Clip && !clip.Clip->FromUnity)
+    if (clip.Clip && !clip.Clip->FromUnity && !clip.Clip->FromGame)
     {
       if (ImGui::Button("Save its bone map to edit"))
       {
@@ -9589,8 +14906,30 @@ namespace
       }
     }
     if (clip.Clip && clip.Fit.Ok)
+      DrawClipPlayControls(h, false, false);
+  }
+
+  // The controls of a clip that plays (both kinds): Use the clip, Play / Pause, From the start, Loop, Time / Start,
+  // Speed, Clock, Hips (a file clip's; a game clip has its own, DrawGameClipControls), Use this frame as the pose,
+  // Remove the clip. single: a game clip that is a single pose (no time: Play to Clock left out)
+  void DrawClipPlayControls(Held& h, bool game, bool single)
+  {
+    ClipPlay& clip = h.Clip;
+    // (2c.1) while its Timeline's Animation row drives, this clip waits
+    if (AnimRowOn(h))
     {
-      ImGui::Checkbox("Use the clip", &clip.On);
+      ImGui::PushTextWrapPos(0.f);
+      bool anyClip = std::any_of(h.Anim.Sections.begin(), h.Anim.Sections.end(), [](AnimRun const& run)
+        { return run.Clip != nullptr; });
+      ImGui::TextColored(ImVec4(1.f, 0.8f, 0.2f, 1.f), "This clip waits: the Timeline's Animation row of %s has %d "
+        "section%s and is on, so the row's clips make its pose%s. Delete them there (or turn the row off) to use this "
+        "clip again.", h.Label, (int)h.Anim.Sections.size(), h.Anim.Sections.size() == 1 ? "" : "s", anyClip ? "" :
+        " (none of their clips is read yet, or they couldn't be read: the pose taken shows until one is)");
+      ImGui::PopTextWrapPos();
+    }
+    ImGui::Checkbox("Use the clip", &clip.On);
+    if (!single)
+    {
       SameLineIfFits(clip.Playing ? "Pause" : "Play");
       if (ImGui::Button(clip.Playing ? "Pause" : "Play"))
       {
@@ -9630,26 +14969,613 @@ namespace
       const char* clocks[] = { "Game time (Game speed; stops with Freeze time)", "Real time (plays with time frozen too)",
         "The camera track's time" };
       ImGui::Combo("Clock", &clip.Clock, clocks, 3);
-      const char* hips[] = { "Stay in place (only up and down)", "Follow the clip's travel" };
-      ImGui::Combo("Hips", &clip.Hips, hips, 2);
+      if (!game)
+      {
+        const char* hips[] = { "Stay in place (only up and down)", "Follow the clip's travel" };
+        ImGui::Combo("Hips", &clip.Hips, hips, 2);
+      }
       if (track)
       {
         ImGui::PushTextWrapPos(0.f);
         ImGui::TextDisabled("The clip plays from Start as the camera track plays (a shot sequence's time goes on "
-          "through its cuts), and waits at Start while no track plays.");
+          "through its cuts), and waits at Start while no track plays. While the Timeline window is shown (CAMERA tab "
+          "> Timeline; the camera on, its track two keyframes or more), its playhead holds the clip's time instead; "
+          "closed, a playing clip goes back to Start.");
         ImGui::PopTextWrapPos();
       }
-      if (ImGui::Button("Use this frame as the pose"))
-        BakeClipFrame(h);
+    }
+    // (2c.1: not while it waits for the Timeline's Animation row: its frame isn't the pose shown)
+    bool bakeShown = !AnimRowOn(h);
+    if (bakeShown && ImGui::Button("Use this frame as the pose"))
+      BakeClipFrame(h);
+    if (bakeShown)
       ImGui::HelpMarker("The clip's pose now becomes the held pose (as if taken so): the clip goes off, your edits "
         "stay on it, and Reset goes back to it.");
-      SameLineIfFits("Remove the clip");
+    SameLineIfFits("Remove the clip");
+    if (ImGui::Button("Remove the clip"))
+    {
+      clip.Clip.reset();
+      clip.On = clip.Playing = clip.LocalOk = false;
+    }
+    // This clip as a section of its Animation row at the time given (none: the row's last), at its speed, one run long
+    if (clip.Clip)
+    {
+      SameLineIfFits("Add to the Timeline");
+      if (ImGui::Button("Add to the Timeline"))
+      {
+        bool given = g_ClipTrackTime >= 0.0;
+        double at = given ? g_ClipTrackTime : h.Anim.Time;
+        if (AddAnimRun(h, clip.Clip, at, clip.Hips, (double)clip.Speed, clip.Lengths, clip.FaceFromClip ? 1 : 0, 0))
+          _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "%s is on %s's Animation row on the Timeline, "
+            "at %.2f s (%s; CAMERA tab > Timeline)", (clip.Clip->FromGame ? clip.Clip->Take : clip.Clip->File).c_str(),
+            h.Label, at, !given ? "no Timeline time now: the time the row was given last" : g_TrackPreview ?
+            "the Timeline's time now" : "the playing track's or shot sequence's time now");
+        else
+          _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "%s's Animation row is full", h.Label);
+      }
+      ImGui::HelpMarker("Puts this clip on the Timeline window's Animation row of this character: there it can be "
+        "moved, trimmed, looped, sped up and crossfaded with other clips, as in Unreal's Sequencer. It goes at the "
+        "Timeline's time while the Timeline gives posed characters its time (the camera on, the window open and not "
+        "folded, its track two keyframes or more: its playhead, or the time it keeps for them while it shows \"Kept "
+        "at\"), or at the time of a track or shot sequence playing (the camera on); else at the time the row was given "
+        "last (0 s at first). While that row has a clip, the row makes the pose and this clip waits.");
+    }
+  }
+
+  // The Game animations tab's own controls of a game clip on: its line (U37, its tooltip, the codec's note), Hips
+  // (U38), Bone lengths (U40, when it moves bones other than the root), Face from the clip (U42, when it has face
+  // bones), its bones (U44), then the controls both kinds share (DrawClipPlayControls: the time ones left out for a
+  // single pose), and with Diagnostics the comparison with the game's own pose (U46 - U49). list: the list in use (its
+  // row's texts only while it is the one the clip came from)
+  void DrawGameClipControls(Held& h, game_anims::Index const* list)
+  {
+    namespace txt = game_anims_texts;
+    ClipPlay& clip = h.Clip;
+    pose_clips::Clip const& c = *clip.Clip;
+    bool rowKnown = list && list->BuildId == c.GameBuild && c.GameRow < list->File.RowCount();
+    game_anims_format::RowRec const* row = rowKnown ? &list->File.Row(c.GameRow) : nullptr;
+    bool single = GameClipSingle(c);
+    ImGui::PushTextWrapPos(0.f);
+    std::string info = txt::Info(c, clip.Fit, h.Label);
+    ImGui::TextDisabled("%s", info.c_str());
+    {
+      std::string tip = rowKnown ? txt::InfoTip(*list, c.GameRow, clip.Fit) : clip.Fit.Report;
+      ImGui::ItemTooltip(tip.c_str());
+    }
+    if (row)
+    {
+      std::string note = txt::Note(row->Codec);
+      if (!note.empty())
+        ImGui::TextDisabled("%s", note.c_str());
+    }
+    DrawClipGripLine(h);
+    ImGui::PopTextWrapPos();
+    if (clip.Fit.Ok && clip.Fit.Local && c.Game)
+    {
+      pose_game_clips::Data const& d = *c.Game;
+      char const* hips[] = { txt::HipsStay, txt::HipsFollow };
+      ImGui::Combo(txt::HipsLabel, &clip.Hips, hips, 2);
+      ImGui::HelpMarker(txt::HipsHelp);
+      // Bone lengths: when the clip moves a held bone other than the root (its own moves are its place and height)
+      bool otherMoves = false;
+      for (int n = 0; n < h.Count && !otherMoves; ++n)
+      {
+        int i = (int)h.List[n];
+        otherMoves = i != h.Root && clip.Fit.MoveChannel[i] >= 0;
+      }
+      if (otherMoves)
+      {
+        if (clip.Lengths < 0 || clip.Lengths > 2)
+          clip.Lengths = 0;
+        ImGui::Combo(txt::LengthsLabel, &clip.Lengths, txt::LengthsItems, 3);
+        ImGui::HelpMarker(txt::LengthsHelp);
+      }
+      if (clip.Fit.FaceDriven)
+      {
+        ImGui::Checkbox(txt::FaceLabel, &clip.FaceFromClip);
+        ImGui::HelpMarker(txt::FaceHelp);
+      }
+      if (ImGui::TreeNode(txt::BonesLabel))
+      {
+        // The clip's played bones in its order (turns, then moves of bones it doesn't turn), at most BonesShown lines
+        pose_skeletons::Skeleton const& s = pose_skeleton_live::At(h.Skeleton);
+        auto bodyHas = [&](std::string const& name)
+        {
+          for (int i = 0; i < s.Bones && i < h.Bones; ++i)
+            if (name == s.Names[i])
+              return true;
+          return false;
+        };
+        int shown = 0, more = 0;
+        auto line = [&](std::string const& name, bool turn, bool turnMoving, bool move, bool moveMoving)
+        {
+          if (shown >= txt::BonesShown)
+          {
+            ++more;
+            return;
+          }
+          ++shown;
+          std::string text = txt::BoneLine(name.c_str(), turn, turnMoving, move, moveMoving, !bodyHas(name), h.Label);
+          ImGui::TextDisabled("%s", text.c_str());
+        };
+        for (pose_game_clips::Data::Channel const& t : d.Turns)
+        {
+          pose_game_clips::Data::Channel const* m = nullptr;
+          for (pose_game_clips::Data::Channel const& candidate : d.Moves)
+            if (candidate.Name == t.Name)
+            {
+              m = &candidate;
+              break;
+            }
+          line(t.Name, true, t.Moving, m != nullptr, m && m->Moving);
+        }
+        for (pose_game_clips::Data::Channel const& m : d.Moves)
+        {
+          bool turned = false;
+          for (pose_game_clips::Data::Channel const& t : d.Turns)
+            turned |= t.Name == m.Name;
+          if (!turned)
+            line(m.Name, false, false, true, m.Moving);
+        }
+        if (more > 0)
+          ImGui::TextDisabled("%s", txt::MoreBones(more).c_str());
+        ImGui::TreePop();
+      }
+      DrawClipPlayControls(h, true, single);
+    }
+    else
+    {
+      // (a game clip that can't play on this body still holds its bytes of the live budget: it can be removed)
       if (ImGui::Button("Remove the clip"))
       {
         clip.Clip.reset();
         clip.On = clip.Playing = clip.LocalOk = false;
+        return;
       }
     }
+    if (util::DiagnosticsOn() && clip.Clip)
+    {
+      if (ImGui::Button(txt::CompareButton))
+        CompareAndLog(h, true);
+      ImGui::HelpMarker(txt::CompareHelp);
+      if (g_GameCompare.HeldId == h.Id && g_GameCompare.Clip == clip.Clip.get() && !g_GameCompare.Text.empty())
+      {
+        ImGui::PushTextWrapPos(0.f);
+        ImGui::TextDisabled("%s", g_GameCompare.Text.c_str());
+        ImGui::PopTextWrapPos();
+      }
+    }
+  }
+
+  void DrawClipTab(Held& h)
+  {
+    ImGui::PushID("PoseClip");
+    if (!h.Clip.Clip && !g_ClipFiles.empty())
+      ImGui::TextDisabled("Pick a clip in the list to play it");
+    DrawClipControls(h, false, nullptr);
+    ImGui::PopID();
+  }
+
+  // ---- The Game animations tab (GameAnims.h: the game's own clips, read from its files by GameAnimsHelper.exe) ----
+
+  char g_GameFilter[96] = "";                // U25: words the names must all hold (any case)
+  bool g_GameShowGrey = false;               // U27: the clips that can't play here listed too, greyed out
+  int g_GameGroup = 0;                       // U29: 0 all, else game_anims_format::GroupNames[g_GameGroup - 1]
+  // The list as shown for one held body, worked out again only when the list, the filter, the group, the tick or the
+  // body (its Id, skeleton, asset) changes: about 0.8 M name look-ups at most (under g_Mutex, the menu's thread)
+  struct GameListShown
+  {
+    std::shared_ptr<game_anims::Index const> List;   // the list it was made from
+    uint64_t BuildId = 0;
+    std::string Filter;
+    int Group = -1;
+    bool Grey = false;
+    int HeldId = -1, Skeleton = -2;
+    std::string Asset;
+    std::vector<uint32_t> Rows;              // the rows shown, in order (by name, then #n)
+    std::vector<unsigned char> Greyed;       // per row shown: it can't play on this body (U36)
+    std::vector<uint16_t> Matched;           // per row of the list: how many of its turned bones the body holds
+    std::vector<short> NameBone;             // per name of the list: the body's held bone of that name (-1: none)
+    int GreyedListed = 0, GreyedHidden = 0;  // greyed rows listed (with the tick), and left out (without it)
+    // Per list (its static counts): the Group combo's items (U29), U3's counts, every row by name
+    std::shared_ptr<game_anims::Index const> CountedList;
+    std::vector<std::string> GroupItems;
+    unsigned Curves = 0, Additive = 0;
+    std::vector<uint32_t> Sorted;
+  };
+  GameListShown g_GameList;
+  GameListShown g_TimelineGameList;         // (3a) the Timeline's Add list's own
+
+  void CountGameList(GameListShown& g, std::shared_ptr<game_anims::Index const> const& list)
+  {
+    game_anims::Index const& l = *list;
+    uint32_t rows = l.File.RowCount();
+    int counts[game_anims_format::GroupCount] = {};
+    for (uint32_t r = 0; r < rows; ++r)
+      for (int k = 0; k < game_anims_format::GroupCount; ++k)
+        if (l.File.Row(r).Groups & (1u << k))
+          ++counts[k];
+    g.GroupItems.clear();
+    g.GroupItems.push_back(game_anims_texts::GroupItem(-1, (int)rows));
+    for (int k = 0; k < game_anims_format::GroupCount; ++k)
+      g.GroupItems.push_back(game_anims_texts::GroupItem(k, counts[k]));
+    game_anims_texts::Counts(l, g.Curves, g.Additive);
+    g.Sorted.resize(rows);
+    for (uint32_t r = 0; r < rows; ++r)
+      g.Sorted[r] = r;
+    auto lower = [&](uint32_t r) -> std::string const&
+    {
+      static std::string const none;
+      return r < l.Lower.size() ? l.Lower[r] : none;
+    };
+    std::sort(g.Sorted.begin(), g.Sorted.end(), [&](uint32_t a, uint32_t b)
+    {
+      int order = lower(a).compare(lower(b));
+      if (order != 0)
+        return order < 0;
+      if (l.File.Row(a).Duplicate != l.File.Row(b).Duplicate)
+        return l.File.Row(a).Duplicate < l.File.Row(b).Duplicate;
+      return a < b;
+    });
+    g.CountedList = list;
+  }
+
+  void ShowGameList(GameListShown& g, Held const& h, std::shared_ptr<game_anims::Index const> const& list,
+    char const* filter, int group, bool showGrey)
+  {
+    game_anims::Index const& l = *list;
+    if (g.CountedList != list)
+      CountGameList(g, list);
+    if (g.List == list && g.BuildId == l.BuildId && g.Filter == filter && g.Group == group &&
+        g.Grey == showGrey && g.HeldId == h.Id && g.Skeleton == h.Skeleton && g.Asset == h.Asset)
+      return;
+    g.List = list;
+    g.BuildId = l.BuildId;
+    g.Filter = filter;
+    g.Group = group;
+    g.Grey = showGrey;
+    g.HeldId = h.Id;
+    g.Skeleton = h.Skeleton;
+    g.Asset = h.Asset;
+    // The body's held bones among the list's names (sorted by their bytes)
+    uint32_t names = l.File.NameCount();
+    g.NameBone.assign(names, -1);
+    if (h.Skeleton >= 0 && h.Skeleton < pose_skeleton_live::Count())
+    {
+      pose_skeletons::Skeleton const& s = pose_skeleton_live::At(h.Skeleton);
+      for (int n = 0; n < h.Count; ++n)
+      {
+        int i = (int)h.List[n];
+        if (i < 0 || i >= s.Bones)
+          continue;
+        uint32_t lo = 0, hi = names;
+        while (lo < hi)
+        {
+          uint32_t mid = lo + (hi - lo) / 2;
+          int order = strcmp(l.File.Name((uint16_t)mid), s.Names[i]);
+          if (order == 0)
+          {
+            g.NameBone[mid] = (short)i;
+            break;
+          }
+          if (order < 0)
+            lo = mid + 1;
+          else
+            hi = mid;
+        }
+      }
+    }
+    uint32_t rows = l.File.RowCount();
+    g.Matched.assign(rows, 0);
+    for (uint32_t r = 0; r < rows; ++r)
+    {
+      game_anims_format::RowRec const& row = l.File.Row(r);
+      uint16_t const* entries = l.File.List(row);
+      int matched = 0;
+      for (uint32_t k = 0; entries && k < row.ListCount; ++k)
+      {
+        uint16_t id = entries[k] & game_anims_format::NameMask;
+        if ((entries[k] & game_anims_format::RoleMask) == game_anims_format::RoleTurn && id != game_anims_format::NameUnnamed &&
+            id < names && g.NameBone[id] >= 0)
+          ++matched;
+      }
+      g.Matched[r] = (uint16_t)(matched < 0xFFFF ? matched : 0xFFFF);
+    }
+    // The filter's words, in lower case (as Lower has the names)
+    std::vector<std::string> words;
+    std::string word;
+    for (char const* p = filter;; ++p)
+    {
+      if (*p == 0 || *p == ' ')
+      {
+        if (!word.empty())
+          words.push_back(word);
+        word.clear();
+        if (*p == 0)
+          break;
+      }
+      else
+        word += (*p >= 'A' && *p <= 'Z') ? (char)(*p - 'A' + 'a') : *p;
+    }
+    g.Rows.clear();
+    g.Greyed.clear();
+    g.GreyedListed = g.GreyedHidden = 0;
+    for (uint32_t r : g.Sorted)
+    {
+      game_anims_format::RowRec const& row = l.File.Row(r);
+      if (group > 0 && !(row.Groups & (1u << (group - 1))))
+        continue;
+      std::string const* lower = r < l.Lower.size() ? &l.Lower[r] : nullptr;
+      bool all = true;
+      for (size_t w = 0; w < words.size() && all; ++w)
+        all = lower && lower->find(words[w]) != std::string::npos;
+      if (!all)
+        continue;
+      bool greyed = !game_anims_texts::Grey(l, r, h.Label, g.Matched[r]).empty();
+      if (greyed && !showGrey)
+      {
+        ++g.GreyedHidden;
+        continue;
+      }
+      g.Rows.push_back(r);
+      g.Greyed.push_back(greyed ? 1 : 0);
+      g.GreyedListed += greyed ? 1 : 0;
+    }
+  }
+
+  // U35: what a row's channels are on this body (g: its list as ShowGameList made it for this body)
+  std::string GameRowTip(GameListShown const& g, Held const& h, game_anims::Index const& l, uint32_t r)
+  {
+    game_anims_format::RowRec const& row = l.File.Row(r);
+    uint16_t const* entries = l.File.List(row);
+    int clipTurns = 0, matched = g.Matched[r];
+    bool rootDriven = false, faceOnly = matched > 0;
+    for (uint32_t k = 0; entries && k < row.ListCount; ++k)
+    {
+      uint16_t id = entries[k] & game_anims_format::NameMask, role = entries[k] & game_anims_format::RoleMask;
+      if (id == game_anims_format::NameUnnamed || role == game_anims_format::RoleNotPlayed)
+        continue;
+      int bone = id < g.NameBone.size() ? g.NameBone[id] : -1;
+      if (role == game_anims_format::RoleTurn)
+      {
+        ++clipTurns;
+        if (bone >= 0 && !h.Face[bone])
+          faceOnly = false;
+      }
+      if (bone >= 0 && bone == h.Root)
+        rootDriven = true;
+    }
+    return game_anims_texts::Tooltip(l, r, h.Label, matched, clipTurns, rootDriven, faceOnly,
+      h.Root >= 0 ? BoneName(h, h.Root) : nullptr);
+  }
+
+  // The tab: its heading and help (U2, U3), the state of the game's list (U4 - U24) with its button (Read them from the
+  // game's files / Try again / Read them again: hidden while a reading or check runs, which would ignore it) or Stop,
+  // the list (U25 - U36) and the clip on (DrawClipControls). Locks: under g_Mutex (DrawWindow's); game_anims::Touch,
+  // Get, Busy, StartReading and Stop take its state lock alone inside (pose_editor g_Mutex -> game_anims' g_State,
+  // never the other way).
+  void DrawGameHeading(game_anims::State const& s, std::shared_ptr<game_anims::Index const> const& list)
+  {
+    if (list && g_GameList.CountedList != list)
+      CountGameList(g_GameList, list);
+    ImGui::Text("%s", game_anims_texts::TabLabel);
+    std::string help = game_anims_texts::Help(s, list ? g_GameList.Curves : 0, list ? g_GameList.Additive : 0);
+    ImGui::HelpMarker(help.c_str());
+  }
+
+  // The Game animations tab's list, over its settings: its names are long (false: no list read yet, nothing drawn)
+  bool DrawGameList(Held& h, float height)
+  {
+    namespace txt = game_anims_texts;
+    float fontSize = ImGui::GetFontSize();
+    game_anims::State s = game_anims::Get();
+    std::shared_ptr<game_anims::Index const> listPtr = s.List && s.List->File.Loaded() ? s.List : nullptr;
+    if (!listPtr)
+      return false;
+    ImGui::BeginChild("##GamePane", ImVec2(0.f, height), false);
+    ImGui::PushID("PoseGame");
+    DrawGameHeading(s, listPtr);
+    ImGui::SameLine();
+    game_anims::Index const& l = *listPtr;
+    GameListShown& g = g_GameList;
+    ImGui::PushItemWidth(fontSize * 8.f);
+    ImGui::InputText(txt::FilterLabel, g_GameFilter, sizeof(g_GameFilter));
+    ImGui::ItemTooltip(txt::FilterTip);
+    ImGui::SameLine();
+    std::vector<char const*> items;
+    for (std::string const& item : g.GroupItems)
+      items.push_back(item.c_str());
+    if (g_GameGroup < 0 || g_GameGroup >= (int)items.size())
+      g_GameGroup = 0;
+    int group = g_GameGroup;
+    // (ImGui 1.61's Combo answers true on a click on the item already picked: only a new one counts)
+    if (ImGui::Combo(txt::GroupLabel, &group, items.data(), (int)items.size()) && group != g_GameGroup)
+      g_GameGroup = group;
+    ImGui::ItemTooltip(txt::GroupTip);
+    ImGui::PopItemWidth();
+    SameLineIfFits(txt::ShowGreyLabel, true);
+    ImGui::Checkbox(txt::ShowGreyLabel, &g_GameShowGrey);
+    {
+      std::string tip = txt::ShowGreyTip(h.Label);
+      ImGui::ItemTooltip(tip.c_str());
+    }
+    ShowGameList(g_GameList, h, listPtr, g_GameFilter, g_GameGroup, g_GameShowGrey);
+    int clickedRow = -1, tipRow = -1;
+    bool clickedGrey = false;
+    std::string currentFile = h.Clip.Clip && h.Clip.Clip->FromGame ? h.Clip.Clip->File : std::string();
+    std::string under = g_GameShowGrey ? txt::Under((int)g.Rows.size(), (int)l.File.RowCount(), g.GreyedListed, true,
+      h.Label) : txt::Under((int)g.Rows.size(), (int)l.File.RowCount(), g.GreyedHidden, false, h.Label);
+    float underHeight = ImGui::CalcTextSize(under.c_str(), nullptr, false, ImGui::GetContentRegionAvailWidth()).y;
+    ImGui::BeginChild("##GameClips", ImVec2(0.f, (std::max)(fontSize * 4.f, ImGui::GetContentRegionAvail().y -
+      underHeight - ImGui::GetStyle().ItemSpacing.y)), true);
+    ImGuiListClipper clipper((int)g.Rows.size(), ImGui::GetTextLineHeightWithSpacing());
+    while (clipper.Step())
+      for (int k = clipper.DisplayStart; k < clipper.DisplayEnd; ++k)
+      {
+        uint32_t r = g.Rows[k];
+        bool greyed = g.Greyed[k] != 0;
+        std::string label = txt::Label(l, r);
+        std::string length = txt::Length(l.File.Row(r));
+        bool current = !currentFile.empty() && currentFile == GameClipFile(l, r);
+        ImGui::PushID((int)r);
+        if (greyed)
+          ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        bool clicked = ImGui::Selectable(label.c_str(), current);
+        bool hovered = ImGui::IsItemHovered();
+        if (!length.empty())
+        {
+          ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(length.c_str()).x);
+          ImGui::TextDisabled("%s", length.c_str());
+        }
+        if (greyed)
+          ImGui::PopStyleColor();
+        ImGui::PopID();
+        if (hovered)
+          tipRow = (int)r;
+        if (clicked)
+        {
+          clickedRow = (int)r;
+          clickedGrey = greyed;
+        }
+      }
+    ImGui::EndChild();
+    if (tipRow >= 0)
+    {
+      std::string tip = GameRowTip(g, h, l, (uint32_t)tipRow);
+      ImGui::BeginTooltip();
+      ImGui::PushTextWrapPos(fontSize * 28.f);
+      ImGui::TextUnformatted(tip.c_str());
+      ImGui::PopTextWrapPos();
+      ImGui::EndTooltip();
+    }
+    if (clickedRow >= 0)
+    {
+      if (clickedGrey)
+      {
+        std::string why = txt::Grey(l, (uint32_t)clickedRow, h.Label, g.Matched[clickedRow]);
+        _snprintf_s(g_ClipMessage, sizeof(g_ClipMessage), _TRUNCATE, "%s", why.c_str());
+      }
+      else
+        AskGameClip(h, listPtr, (uint32_t)clickedRow);
+    }
+    ImGui::PushTextWrapPos(0.f);
+    ImGui::TextDisabled("%s", under.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::PopID();
+    ImGui::EndChild();
+    return true;
+  }
+
+  void DrawGameAnimsTab(Held& h)
+  {
+    namespace txt = game_anims_texts;
+    using game_anims::Now;
+    using game_anims::Why;
+    game_anims::Touch();
+    game_anims::State s = game_anims::Get();
+    bool busy = s.Now == Now::Loading || s.Now == Now::Checking || s.Now == Now::Building || game_anims::Busy();
+    std::shared_ptr<game_anims::Index const> listPtr = s.List && s.List->File.Loaded() ? s.List : nullptr;
+    game_anims::Index const* list = listPtr.get();
+    ImGui::PushID("PoseGame");
+    if (!list)
+      DrawGameHeading(s, nullptr);
+    ImVec4 const warning(1.f, 0.75f, 0.3f, 1.f);
+    char const* button = nullptr;
+    std::string line = txt::StateLine(s);
+    ImGui::PushTextWrapPos(0.f);
+    switch (s.Now)
+    {
+    case Now::None:
+      ImGui::TextDisabled("%s", line.c_str());
+      button = txt::ReadButton;
+      break;
+    case Now::Loading:
+    case Now::Checking:
+      ImGui::TextDisabled("%s", line.c_str());
+      break;
+    case Now::Building:
+    {
+      std::string overlay = txt::Overlay(s);
+      ImGui::ProgressBar(txt::Fraction(s), ImVec2(-1.f, 0.f), overlay.c_str());
+      ImGui::TextDisabled("%s", line.c_str());
+      if (ImGui::SmallButton(txt::StopButton))
+      {
+        // (Stop waits up to 1 s for the helper to be gone: on a thread of its own, not here under g_Mutex, which the
+        // game's thread waits on each frame)
+        try
+        {
+          std::thread([] { game_anims::Stop(); }).detach();
+        }
+        catch (...)
+        {
+          game_anims::Stop();
+        }
+      }
+      ImGui::ItemTooltip(txt::StopTip);
+      break;
+    }
+    case Now::Stopped:
+      ImGui::TextDisabled("%s", line.c_str());
+      button = list ? txt::ReadAgain : txt::ReadButton;
+      break;
+    case Now::Failed:
+      if (s.Failure == Why::Generic || s.Failure == Why::None || s.Failure == Why::Sharing)
+        ImGui::TextColored(warning, "%s", line.c_str());
+      else
+        ImGui::TextDisabled("%s", line.c_str());
+      if (s.Failure == Why::Sharing)
+      {
+        std::string byHand = txt::ByHandLine(s);
+        if (!byHand.empty())
+          ImGui::TextDisabled("%s", byHand.c_str());
+      }
+      if (s.Failure == Why::Damaged || s.Failure == Why::OtherFormat)
+        button = txt::ReadAgain;
+      else if (s.CanRetry)
+        button = txt::TryAgain;
+      break;
+    case Now::Ready:
+      break;
+    }
+    // With a list (any state can have one): banks Windows refused while the game ran, banks changed since it was made,
+    // or made by an older helper
+    if (list)
+    {
+      std::string sharing = txt::SharingLine(s);
+      if (!sharing.empty())
+      {
+        ImGui::TextColored(warning, "%s", sharing.c_str());
+        std::string byHand = txt::ByHandLine(s);
+        if (!byHand.empty())
+          ImGui::TextDisabled("%s", byHand.c_str());
+      }
+      std::string stale = txt::StaleLine(s);
+      if (!stale.empty())
+      {
+        ImGui::TextColored(warning, "%s", stale.c_str());
+        if (!button)
+          button = txt::ReadAgain;
+      }
+      std::string older = txt::OlderLine(s);
+      if (!older.empty())
+      {
+        ImGui::TextDisabled("%s", older.c_str());
+        if (!button)
+          button = txt::ReadAgain;
+      }
+    }
+    ImGui::PopTextWrapPos();
+    if (button && !busy)
+    {
+      if (ImGui::Button(button))
+        game_anims::StartReading();
+      std::string tip = txt::ButtonTip(s);
+      ImGui::ItemTooltip(tip.c_str());
+    }
+
+    if (list && !h.Clip.Clip)
+      ImGui::TextDisabled("Pick one in the list to play it");
+    DrawClipControls(h, true, list);
     ImGui::PopID();
   }
 
@@ -10062,6 +15988,16 @@ namespace
     items[2] = "None";
     for (int f = 0; f < voice_feel::FeelingCount; ++f)
       items[3 + f] = voice_feel::Presets[f].Name;
+    // (the widest row seen so far counts while it's scrolled out: the tab's bar across doesn't come and go with it)
+    static void const* s_of = nullptr;
+    static float s_right = 0.f, s_font = 0.f;
+    if (s_of != v.EmotionReadings.get() || s_font != ImGui::GetFontSize())
+      s_right = 0.f;
+    s_of = v.EmotionReadings.get();
+    s_font = ImGui::GetFontSize();
+    float left = ImGui::GetCursorPosX(), at = ImGui::GetWindowPos().x - ImGui::GetScrollX();
+    ImGui::SetCursorPosX((std::max)(left, s_right));
+    ImGui::SetCursorPosX(left);
     ImGuiListClipper clipper((int)n, ImGui::GetFrameHeightWithSpacing());
     while (clipper.Step())
       for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
@@ -10124,6 +16060,7 @@ namespace
           _snprintf_s(what, sizeof(what), _TRUNCATE, "emotion row %d text", i);
           ReportItemForTests(what);
         }
+        s_right = (std::max)(s_right, ImGui::GetItemRectMax().x - at);
         hovered = hovered || ImGui::IsItemHovered();
         if (hovered)
           VoiceStretchTooltip(v, (size_t)i, own);
@@ -10132,12 +16069,13 @@ namespace
     ImGui::TreePop();
   }
 
-  void DrawVoiceTab(Held& h)
+  char g_VoiceFind[64] = "";
+
+  // The Voice tab's heading, help and file list, left of its settings (the files of Cinematic Tools\Voices)
+  void DrawVoiceFiles(Held& h, float height)
   {
-    float fontSize = ImGui::GetFontSize();
     ULONGLONG now = GetTickCount64();
-    ImGui::PushID("PoseVoice");
-    ImGui::Separator();
+    ImGui::BeginChild("##VoicePane", ImVec2(TabListWidth(), height), true);
     ImGui::Text("Voice");
     ImGui::SameLine();
     ImGui::HelpMarker(VoiceHelp);
@@ -10146,23 +16084,51 @@ namespace
       ListVoiceFiles();
       g_VoiceFilesListedAt = now;
     }
-    VoicePlay& v = h.Voice;
-    if (g_VoiceFiles.empty())
-      ImGui::TextDisabled("No sound files in Cinematic Tools\\Voices (in the game folder)");
+    if (g_VoiceFiles.empty() || LiveSection(h))
+    {
+      ImGui::PushTextWrapPos(0.f);
+      ImGui::TextDisabled(g_VoiceFiles.empty() ? "No sound files in Cinematic Tools\\Voices (in the game folder)" :
+        "The Timeline's voice section plays: its file is picked on its Voices row");
+      ImGui::PopTextWrapPos();
+    }
     else
     {
-      ImGui::BeginChild("##VoiceFiles", ImVec2(0.f, fontSize * 4.f), true);
+      FindBox("##VoiceFind", g_VoiceFind, sizeof(g_VoiceFind), "Find a sound");
+      ImGui::BeginChild("##VoiceFiles", ImVec2(0.f, 0.f), true);
       for (size_t f = 0; f < g_VoiceFiles.size(); ++f)
       {
         std::string name = Utf8Of(g_VoiceFiles[f]);
-        bool current = v.Sound && v.Sound->File == name;
+        if (!NameHas(name.c_str(), g_VoiceFind))
+          continue;
+        bool current = h.Voice.Sound && h.Voice.Sound->File == name;
         ImGui::PushID((int)f);
-        if (ImGui::Selectable(name.c_str(), current) && !g_VoiceLoad)
+        if (ListRow(name.c_str(), name.c_str(), current) && !g_VoiceLoad)
           StartVoiceLoad(h, g_VoiceFiles[f]);
         ImGui::PopID();
       }
       ImGui::EndChild();
     }
+    ImGui::EndChild();
+  }
+
+  void DrawVoiceTab(Held& h)
+  {
+    float fontSize = ImGui::GetFontSize();
+    ULONGLONG now = GetTickCount64();
+    ImGui::PushID("PoseVoice");
+    VoicePlay& v = h.Voice;
+    // a Timeline voice section in Held::Voice: its settings edited here; its file, clock and start are the row's
+    VoiceRun const* live = LiveSection(h);
+    if (live)
+    {
+      ImGui::PushTextWrapPos(0.f);
+      ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.f, 1.f), "Playing the Timeline's voice section %s (its Voices row, %.2f - "
+        "%.2f s on the track): the settings below change that section. This tab's own voice waits meanwhile.",
+        live->Spec.File.c_str(), live->Spec.Start, live->Spec.Start + live->Spec.Length);
+      ImGui::PopTextWrapPos();
+    }
+    else if (!v.Sound && !g_VoiceFiles.empty())
+      ImGui::TextDisabled("Pick a sound in the list, then press Play");
     ImGui::PushTextWrapPos(0.f);
     if (g_VoiceMessage[0])
       ImGui::TextDisabled("%s", g_VoiceMessage);
@@ -10171,10 +16137,17 @@ namespace
       ImGui::TextDisabled("%s", v.Sound->Report.c_str());
       if (!v.Sound->Warning.empty())
         ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "Check: %s", v.Sound->Warning.c_str());
-      if (!v.Rig.Ok)
+      if (!v.Rig.Ok && v.LifeRig.HeadOnly)
+        ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "This character has the game's low-detail rig: it has no mouth "
+          "bones, so no mouth moves (with A living face its head moves with the voice).");
+      else if (!v.Rig.Ok)
         ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "This character has no mouth bones the tools know (Faith, "
           "KrugerSec and people with a full skeleton have them): no mouth moves.");
-      if (v.Player < 0)
+      // (a Timeline section's player opens only while the track plays)
+      if (v.Player < 0 && live && !(h.KeyTrackMoving && !g_TrackPreview))
+        ImGui::TextDisabled("%s", v.Heard ? "Its sound is heard while the track plays (its player opens then)." :
+          "Its player opens while the track plays (The sound is heard is off: only the mouth moves).");
+      else if (v.Player < 0)
         ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "The player has no place for this sound (it holds 16 at "
           "most, of up to 200,000 samples a second): no sound is heard.");
       else
@@ -10200,7 +16173,8 @@ namespace
 
     float length = (float)v.Sound->Seconds;
     bool own = v.Clock == VoiceOwnTime;
-    ImGui::Checkbox("Use the voice", &v.On);
+    if (!live)
+      ImGui::Checkbox("Use the voice", &v.On);
     if (own)
     {
       SameLineIfFits(v.Playing ? "Pause" : "Play");
@@ -10231,7 +16205,7 @@ namespace
       if (ImGui::IsItemActive())
         v.SetByHandAt = now;
     }
-    else
+    else if (!live)
     {
       bool keys = v.Clock == VoiceKeysTime;
       float start = (float)v.Start;
@@ -10257,7 +16231,9 @@ namespace
           "them once there are keyframes to play.");
       else if (!keys)
         ImGui::TextDisabled("The voice plays as the camera track plays, and waits at the track's start while no track "
-          "plays.");
+          "plays. While the Timeline window is shown (CAMERA tab > Timeline; the camera on, its track two keyframes or "
+          "more), its playhead holds the voice's time instead, the mouth moving silently with it; closed, it goes back "
+          "to the track's start.");
       ImGui::PopTextWrapPos();
     }
     // [REVIEW 7] The face (the living face, its settings folded, then the feeling) before the sound's and the mouth's
@@ -10348,16 +16324,23 @@ namespace
         if (!found.empty())
           ImGui::TextDisabled("Found in this sound: %s.", found.c_str());
         if (!v.AliveFound.empty())
-          ImGui::TextDisabled("This take: %s.", v.AliveFound.c_str());
+          ImGui::TextDisabled(v.LifeRig.HeadOnly ? "This take (only its head movement is laid on this character): %s." :
+            "This take: %s.", v.AliveFound.c_str());
         if (!v.Sound->LifeNote.empty())
           ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "Check: %s.", v.Sound->LifeNote.c_str());
       }
       // (the face's own directions come from the Face bone, both eye bones and HeadEnd: without them no part can be
       // made, the head included, though the Head bone may be there and held)
-      if (v.LifeRig.Face < 0)
+      if (v.LifeRig.HeadOnly)
+        ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), v.LifeRig.Ok ? "This character has the game's low-detail rig (no "
+          "face bones): only its head moves: nods on stressed syllables, a dip of the chin into the end of a phrase, a slow "
+          "drift, a lift with each breath in and a small share of each look away. No blinks, brow raises or eye movement: "
+          "it has no bones for them." : "This character has the game's low-detail rig (no face bones), and its Head bone "
+          "isn't held in this pose: nothing moves.");
+      else if (v.LifeRig.Face < 0)
         ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "This character has no face bones the tools can use (a Face bone "
-          "with both eye bones and HeadEnd; the low-detail people and the animals have none): no blinks, no brow raises, "
-          "no eye movement, and no head movement either (the head's directions are taken from the eyes).");
+          "with both eye bones and HeadEnd; the animals and the crowd walkers have none, and the tools have no rest pose "
+          "of their skeletons for the head alone): no blinks, no brow raises, no eye movement and no head movement.");
       else if (!v.LifeRig.Ok || !v.LifeRig.Eyes || !v.LifeRig.Brows || !v.LifeRig.Head || v.LifeRig.EyeBone[0] < 0)
       {
         // (the four parts in one text: a comma between two of them)
@@ -10377,7 +16360,10 @@ namespace
       {
         bool eyes = v.LifeRig.Eyes && !v.LifeEyesNow, brows = v.LifeRig.Brows && !v.LifeBrowsNow,
           head = v.LifeRig.Head && !v.LifeHeadNow;
-        if (eyes || brows || head)
+        if (v.LifeRig.HeadOnly && head)
+          ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "Not made as the head is posed now: its head (HeadEnd as edited "
+            "gives no direction).");
+        else if (eyes || brows || head)
           ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "Not made as the face is posed now:%s%s%s%s%s (its eye bones, "
             "HeadEnd or nose tip as edited give no directions).", eyes ? " its eyelids" : "", eyes && (brows || head) ? "," : "",
             brows ? " its eyebrows" : "", brows && head ? "," : "", head ? " its head" : "");
@@ -10385,17 +16371,23 @@ namespace
       ImGui::PopTextWrapPos();
       if (ImGui::TreeNode("Settings of the living face"))
       {
-        ImGui::SliderFloat("Blinks", &v.Blinks, 0.f, 1.f, "%.2f");
-        ImGui::SliderFloat("Brows", &v.Brows, 0.f, 2.f, "%.2f");
+        // ([HEAD ONLY] the low-detail rig: only the head's settings do anything)
+        if (!v.LifeRig.HeadOnly)
+        {
+          ImGui::SliderFloat("Blinks", &v.Blinks, 0.f, 1.f, "%.2f");
+          ImGui::SliderFloat("Brows", &v.Brows, 0.f, 2.f, "%.2f");
+        }
         ImGui::SliderFloat("Head", &v.Head, 0.f, 2.f, "%.2f");
-        ImGui::SliderFloat("Eyes", &v.Eyes, 0.f, 1.f, "%.2f");
+        if (!v.LifeRig.HeadOnly)
+          ImGui::SliderFloat("Eyes", &v.Eyes, 0.f, 1.f, "%.2f");
         float lookAway = v.LookAway;
         if (ImGui::SliderFloat("Looks away", &lookAway, 0.f, 2.f, "%.2f"))
         {
           v.LookAway = !(lookAway > 0.f) ? 0.f : (lookAway > 2.f ? 2.f : lookAway);
           v.AliveWantedAt = now;
         }
-        ImGui::Checkbox("Eyes hold their target", &v.HoldGaze);
+        if (!v.LifeRig.HeadOnly)
+          ImGui::Checkbox("Eyes hold their target", &v.HoldGaze);
         int take = v.Take;
         if (ImGui::SliderInt("Take", &take, 1, 99))
         {
@@ -10409,7 +16401,7 @@ namespace
     const char* clocks[] = { "Its own (real time: plays with time frozen too)", "The keyframes' time",
       "The camera track's time" };
     int clock = v.Clock;
-    if (ImGui::Combo("Clock", &clock, clocks, 3) && clock != v.Clock && clock >= 0 && clock < 3)
+    if (!live && ImGui::Combo("Clock", &clock, clocks, 3) && clock != v.Clock && clock >= 0 && clock < 3)
     {
       v.Clock = clock;
       v.Playing = false;
@@ -10552,74 +16544,173 @@ namespace
       }
       ImGui::TreePop();
     }
-    if (ImGui::Button("Remove the voice"))
+    if (!live && ImGui::Button("Remove the voice"))
       RemoveVoice(h);
     ImGui::PopID();
   }
 
-  void DrawPosePanel(Held& h, float height, bool& configChanged)
+  // The tabs across the window, each its label's width and a share of what is left; when they don't fit, two rows of
+  // the same width
+  void DrawPoseTabs()
   {
-    float fontSize = ImGui::GetFontSize();
-    if (g_PoseTab < 0)
-      g_PoseTab = 0;
-    if (g_PoseTab > 4)
-      g_PoseTab = 4;
-    static char const* tabIds[] = { "##PoseTabBone", "##PoseTabClip", "##PoseTabVoice", "##PoseTabFiles",
-      "##PoseTabOptions" };
-    ImGui::BeginChild("##PosePanel", ImVec2(0.f, height), false);
-    float width = (ImGui::GetContentRegionAvailWidth() - ImGui::GetStyle().ItemSpacing.x * 4.f) / 5.f;
-    if (width < 1.f)
-      width = 1.f;
-    if (TabButton("Bone", g_PoseTab == 0, width))
-      g_PoseTab = 0;
-    ImGui::SameLine();
-    if (TabButton("Clip", g_PoseTab == 1, width))
-      g_PoseTab = 1;
-    ImGui::SameLine();
-    if (TabButton("Voice", g_PoseTab == 2, width))
-      g_PoseTab = 2;
-    ImGui::SameLine();
-    if (TabButton("Files", g_PoseTab == 3, width))
-      g_PoseTab = 3;
-    ImGui::SameLine();
-    if (TabButton("Options", g_PoseTab == 4, width))
-      g_PoseTab = 4;
-
-    Snapshot before = SnapshotOf(h);
-    if (!g_SlidersWereActive || g_SliderPressHeld != h.Id)
+    int const order[Tab_Count] = { Tab_Spawn, Tab_Bone, Tab_Clip, Tab_Game, Tab_Voice, Tab_Files, Tab_Options };
+    char const* const labels[Tab_Count] = { "Spawn", "Bone", "Clip", game_anims_texts::TabLabel, "Voice", "Files",
+      "Options" };
+    int const perRow = (Tab_Count + 1) / 2;
+    ImGuiStyle const& style = ImGui::GetStyle();
+    float avail = ImGui::GetContentRegionAvailWidth(), own[Tab_Count], sum = 0.f;
+    for (int k = 0; k < Tab_Count; ++k)
     {
-      g_SliderPress = before;   // (the frame a slider is taken, this is the pose it's taken in: SliderHold)
-      g_SliderPressHeld = h.Id;
+      own[k] = ImGui::CalcTextSize(labels[k]).x + style.FramePadding.x * 2.f;
+      sum += own[k];
     }
-    bool slidersActive = false;
-    ImGui::BeginChild(tabIds[g_PoseTab], ImVec2(0.f, 0.f), false);
-    ImGui::PushItemWidth(fontSize * 11.f);
-    if (g_PoseTab == 0)
-      DrawBoneTab(h, before, slidersActive);
-    else if (g_PoseTab == 1)
-      DrawClipTab(h);
-    else if (g_PoseTab == 2)
-      DrawVoiceTab(h);
-    else if (g_PoseTab == 3)
-      DrawFilesTab(h);
+    float share = (avail - sum - style.ItemSpacing.x * (Tab_Count - 1)) / Tab_Count;
+    float rowWidth = (std::max)(1.f, (avail - style.ItemSpacing.x * (perRow - 1)) / perRow);
+    ImGui::PushID("PoseTabs");
+    for (int k = 0; k < Tab_Count; ++k)
+    {
+      if (share >= 0.f ? k > 0 : k % perRow != 0)
+        ImGui::SameLine();
+      if (TabButton(labels[k], g_PoseTab == order[k], share >= 0.f ? own[k] + share : rowWidth))
+        g_PoseTab = order[k];
+      ReportItemForTests(labels[k]);
+    }
+    ImGui::PopID();
+  }
+
+  // The open tab's list, left of its settings (false: none there)
+  bool DrawTabList(Held& h, float height)
+  {
+    if (g_PoseTab == Tab_Bone)
+      DrawBonesPane(h, height);
+    else if (g_PoseTab == Tab_Clip)
+      DrawClipFiles(h, height);
+    else if (g_PoseTab == Tab_Voice)
+      DrawVoiceFiles(h, height);
+    else if (g_PoseTab == Tab_Files)
+      DrawPoseFiles(h, height);
     else
-      DrawOptionsTab(h, configChanged);
-    ImGui::PopItemWidth();
-    ImGui::EndChild();
-    if (slidersActive && !g_SlidersWereActive)
-      PushUndo(h, before);
+      return false;
+    return true;
+  }
+
+  // The open tab's settings (h null: nobody's pose is held)
+  void DrawPosePanel(Held* h, float height, bool& configChanged)
+  {
+    static char const* tabIds[Tab_Count] = { "##PoseTabBone", "##PoseTabClip", "##PoseTabVoice", "##PoseTabFiles",
+      "##PoseTabOptions", "##PoseTabGame", "##PoseTabSpawn" };
+    bool slidersActive = false;
+    // A bar across once something is wider than the tab (a frame late: else it shows for one as the bar down comes)
+    static bool s_wider[Tab_Count] = {};
+    bool& wider = s_wider[g_PoseTab];
+    ImGui::BeginChild(tabIds[g_PoseTab], ImVec2(0.f, height), false, wider ? ImGuiWindowFlags_HorizontalScrollbar : 0);
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 11.f);
+    if (g_PoseTab == Tab_Spawn)
+      DrawSpawn();
+    else if (!h)
+    {
+      bool others = std::any_of(g_Held, g_Held + MaxHeld, [](Held const& o) { return o.Used && !o.Restoring; });
+      ImGui::PushTextWrapPos(0.f);
+      if (!others)
+        ImGui::TextDisabled("%s", PoseIntroText());
+      ImGui::TextDisabled(others ? "Pick a held one under Who to edit it" : "Nobody's pose is held: pick someone under Who "
+        "and press Take pose, or spawn a character in the Spawn tab");
+      ImGui::PopTextWrapPos();
+    }
+    else
+    {
+      Snapshot before = SnapshotOf(*h);
+      if (!g_SlidersWereActive || g_SliderPressHeld != h->Id)
+      {
+        g_SliderPress = before;   // (the frame a slider is taken, this is the pose it's taken in: SliderHold)
+        g_SliderPressHeld = h->Id;
+      }
+      if (g_PoseTab == Tab_Bone)
+        DrawBoneTab(*h, before, slidersActive);
+      else if (g_PoseTab == Tab_Clip)
+        DrawClipTab(*h);
+      else if (g_PoseTab == Tab_Voice)
+        DrawVoiceTab(*h);
+      else if (g_PoseTab == Tab_Files)
+        DrawFilesTab(*h);
+      else if (g_PoseTab == Tab_Options)
+        DrawOptionsTab(*h, configChanged);
+      else
+        DrawGameAnimsTab(*h);
+      if (slidersActive && !g_SlidersWereActive)
+        PushUndo(*h, before);
+    }
     g_SlidersWereActive = slidersActive;
+    ImGui::PopItemWidth();
+    wider = ImGui::GetScrollMaxX() > 0.f;
     ImGui::EndChild();
   }
 
-  void DrawPoseMiddle(Held& h, bool& configChanged)
+  // The line between the tabs and the keyframes: dragged, the timeline's height changes; most: the most it can be now
+  void DrawKeyDivider(float most)
+  {
+    float fontSize = ImGui::GetFontSize(), mouse = ImGui::GetMousePos().y;
+    ImGui::InvisibleButton("##PoseDivider", ImVec2((std::max)(1.f, ImGui::GetContentRegionAvailWidth()), fontSize * 0.5f));
+    ReportItemForTests("divider");
+    ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+    static float s_mouse = 0.f, s_room = 0.f;
+    static bool s_dragged = false, s_moved = false;
+    bool active = ImGui::IsItemActive(), hovered = ImGui::IsItemHovered();
+    if (active && ImGui::IsMouseClicked(0))
+    {
+      s_mouse = mouse;
+      s_moved = false;
+      if (ImGui::IsMouseDoubleClicked(0))
+        g_KeyRoom = KeyRoomUsual;
+      s_room = g_KeyRoom;
+    }
+    s_moved |= mouse != s_mouse;
+    if (active && s_moved)
+      g_KeyRoom = (std::min)((std::max)((std::min)(s_room, most) - (mouse - s_mouse) / fontSize, KeyRoomLeast), most);
+    if (s_dragged && !active)
+      g_ConfigWanted = true;
+    s_dragged = active;
+    if (active || hovered)
+      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    float y = (float)(int)((lo.y + hi.y) * 0.5f);
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(lo.x, y), ImVec2(hi.x, y), ImGui::GetColorU32(active ?
+      ImGuiCol_SeparatorActive : hovered ? ImGuiCol_SeparatorHovered : ImGuiCol_Separator), (std::max)(1.f, fontSize * 0.1f));
+    if (!active)
+      ImGui::ItemTooltip("Drag: more or less room for the keyframes (double click: the usual)");
+  }
+
+  // The tabs, the open one's list and settings, in the height the keyframes leave (h null: nobody's pose is held). The
+  // timeline's room is kept once the pose has had keyframes, so an Undo of the first doesn't move the buttons
+  void DrawPoseMiddle(Held* h, bool& configChanged)
   {
     float fontSize = ImGui::GetFontSize();
-    float middleHeight = (std::min)((std::max)(ImGui::GetContentRegionAvail().y - fontSize * 16.5f, fontSize * 10.f),
-      fontSize * 20.f);
-    DrawBonesPane(h, middleHeight);
-    ImGui::SameLine();
-    DrawPosePanel(h, middleHeight, configChanged);
+    g_PoseTab = (std::min)((std::max)(g_PoseTab, 0), Tab_Count - 1);
+    if (g_SpawnListAsked)
+      ImGui::SetScrollHere(0.f);
+    DrawPoseTabs();
+    float lines = ImGui::GetContentRegionAvail().y / fontSize;   // (what's left, in text lines, for the middle and the timeline)
+    Held* keyed = g_PoseTab != Tab_Spawn ? h : nullptr;   // (the Spawn tab has the whole height)
+    if (h && pose_keys::KeyCount(h->Keys) > 0)
+      g_KeyRoomHeld = h->Id;
+    bool room = keyed && g_KeyRoomHeld == h->Id;
+    if (keyed)
+      lines -= (g_KeyLinesHeight > 0.f ? g_KeyLinesHeight / fontSize : 8.f) + 0.5f + (ImGui::GetStyle().ItemSpacing.y * 2.f +
+        ImGui::GetTextLineHeightWithSpacing() * (room ? 1.f : 2.f)) / fontSize;
+    float height = (std::max)(MiddleLeast, lines - (room ? g_KeyRoom : 0.f)) * fontSize;
+    // (a game clip on: about 17 lines for its settings, at least 7 for the list)
+    float list = height * 0.6f;
+    if (h && h->Clip.Clip && h->Clip.Clip->FromGame)
+      list = (std::max)(fontSize * 7.f, (std::min)(list, height - fontSize * 17.5f));
+    list = (float)(int)list;
+    if (h && g_PoseTab == Tab_Game && DrawGameList(*h, list))
+      height -= list + ImGui::GetStyle().ItemSpacing.y;
+    else if (h && DrawTabList(*h, height))
+      ImGui::SameLine();
+    DrawPosePanel(h, height, configChanged);
+    if (room)
+      DrawKeyDivider((std::min)(KeyRoomMost, (std::max)(KeyRoomLeast, lines - MiddleLeast)));
+    else if (keyed)
+      ImGui::Dummy(ImVec2(1.f, fontSize * 0.5f));
   }
 
   char const* KeyEaseLabel(int ease)
@@ -10692,7 +16783,7 @@ namespace
     bool released = !mouseDown;
 
     float fullWidth = ImGui::GetContentRegionAvail().x;
-    float totalHeight = (std::max)(fontSize * 5.f, ImGui::GetContentRegionAvail().y);
+    float totalHeight = (std::max)(fontSize * 4.f, ImGui::GetContentRegionAvail().y);
     ImVec2 headerMin = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##PoseKeyHeader", ImVec2(fullWidth, fontSize * 2.7f));
     bool headerHovered = ImGui::IsItemHovered();
@@ -10716,7 +16807,7 @@ namespace
     float allTop = headerMin.y + rulerHeight;
     float rowHeight = fontSize * 1.3f;
     float half = fontSize * 0.32f;
-    float restHeight = (std::max)(fontSize * 2.3f, totalHeight - headerHeight);
+    float restHeight = (std::max)(fontSize * 1.3f, totalHeight - headerHeight);
 
     auto keyX = [&](double time)
     {
@@ -11000,6 +17091,10 @@ namespace
                h.Keys.On)
       {
         PushKeyUndo(h);
+        if (g_KeyDrag.Bone == -2)
+          StopLayersAt(h, g_KeyDrag.StartTime);
+        else
+          StopLayersFor(h, &g_KeyDrag.Bone, 1);
         g_KeyDrag.Length = h.Keys.Length;
         g_KeyDrag.On = true;
         g_KeyDrag.Pending = false;
@@ -11273,16 +17368,7 @@ namespace
       {
         ImGui::TextDisabled("%s", BoneName(h, g_KeyMenuBone));
         if (ImGui::MenuItem("Remove this bone's keyframes"))
-        {
-          pose_keys::Channel* channel = pose_keys::Find(h.Keys, g_KeyMenuBone);
-          if (channel != nullptr)
-          {
-            PushKeyUndo(h);
-            pose_keys::RemoveChannel(h.Keys, g_KeyMenuBone);
-            if (h.Keys.Channels.empty())
-              h.Keys.Playing = false;
-          }
-        }
+          RemoveBoneKeys(h, g_KeyMenuBone);
       }
       else if (g_KeyMenuBone == -2)
       {
@@ -11290,6 +17376,7 @@ namespace
         if (ImGui::MenuItem("Delete the keyframes at this time"))
         {
           PushKeyUndo(h);
+          StopLayersAt(h, g_KeyMenuTime);
           pose_keys::RemoveKeysAt(h.Keys, g_KeyMenuTime);
           if (h.Keys.Channels.empty())
             h.Keys.Playing = false;
@@ -11311,6 +17398,7 @@ namespace
           if (ImGui::MenuItem(KeyEaseLabel(e), nullptr, allEase[e]) && !allEase[e])
           {
             PushKeyUndo(h);
+            StopLayersAt(h, g_KeyMenuTime);
             for (size_t c = 0; c < h.Keys.Channels.size(); ++c)
             {
               int bone = h.Keys.Channels[c].Bone;
@@ -11352,6 +17440,7 @@ namespace
           if (!copies.empty())
           {
             PushKeyUndo(h);
+            StopLayersAt(h, g_KeyMenuTime);
             for (size_t i = 0; i < copies.size(); ++i)
               pose_keys::SetKey(h.Keys, copies[i].Bone, h.Keys.Time, copies[i].Turn, copies[i].Move, copies[i].Ease);
           }
@@ -11367,6 +17456,7 @@ namespace
           if (key >= 0)
           {
             PushKeyUndo(h);
+            StopLayersFor(h, &g_KeyMenuBone, 1);
             pose_keys::RemoveKey(h.Keys, g_KeyMenuBone, key);
             if (h.Keys.Channels.empty())
               h.Keys.Playing = false;
@@ -11384,6 +17474,7 @@ namespace
             if (key >= 0)
             {
               PushKeyUndo(h);
+              StopLayersFor(h, &g_KeyMenuBone, 1);
               pose_keys::SetEase(h.Keys, g_KeyMenuBone, key, e);
             }
           }
@@ -11403,11 +17494,71 @@ namespace
             memcpy(turn, found->Keys[(size_t)key].Turn, sizeof(turn));
             memcpy(move, found->Keys[(size_t)key].Move, sizeof(move));
             PushKeyUndo(h);
+            StopLayersFor(h, &g_KeyMenuBone, 1);
             pose_keys::SetKey(h.Keys, g_KeyMenuBone, h.Keys.Time, turn, move, ease);
           }
         }
       }
     }
+  }
+
+  // (2a.2) Why the Timeline window keeps posed characters on the camera track's clock at a time its playhead isn't at,
+  // and how to scrub here: for keyframes on that clock (keys), or a clip on it
+  const char* KeptTip(bool keys)
+  {
+    // (a hold lasts while the camera is off: on again, they're kept at this time again)
+    if (g_TrackKept == pose_editor::KeptLaterShot)
+      return keys ? "A shot sequence left them at this time. It counts the shots before the one it stopped on, which "
+        "one track's ruler doesn't have, so the Timeline window's playhead isn't put there: they stay until it's "
+        "moved. Close that window, or turn the camera off, to scrub here: the keyframes stay where they are (the "
+        "camera on again, they're kept at this time again until that playhead moves)." : "A shot sequence left the "
+        "clip at this time. It counts the shots before the one it stopped on, which one track's ruler doesn't have, "
+        "so the Timeline window's playhead isn't put there: the clip stays until that playhead is moved. Pause to "
+        "scrub here.";
+    if (g_TrackKept == pose_editor::KeptOtherTrack)
+      return keys ? "A shot sequence left them at this time, on another track than the one the Timeline window shows: "
+        "showing that track (if it still runs that long) puts its playhead there. They stay until it's moved. Close "
+        "that window, or turn the camera off, to scrub here: the keyframes stay where they are (the camera on again, "
+        "they're kept at this time again until that playhead moves)." : "A shot sequence left the clip at this time, "
+        "on another track than the one the Timeline window shows: showing that track (if it still runs that long) "
+        "puts its playhead there. The clip stays until that playhead is moved. Pause to scrub here.";
+    return keys ? "The track the Timeline window shows ends before this time, so its playhead can't be there: they "
+      "stay until it's moved, or until the track shown can take this time (for a shot sequence's time, only its own "
+      "track; the playhead is put there). Close that window, or turn the camera off, to scrub here: the keyframes stay "
+      "where they are (the camera on again, they're kept at this time again until that playhead moves)." : "The track "
+      "the Timeline window shows ends before this time, so its playhead can't be there: the clip stays until that "
+      "playhead is moved, or until the track shown can take this time (for a shot sequence's time, only its own "
+      "track). Pause to scrub here.";
+  }
+
+  // A pose's keyframes put on another clock: the Pose window's Clock and the Timeline's KeysToTrack (under g_Mutex)
+  void SetKeysClock(Held& h, int clock)
+  {
+    h.Keys.Clock = clock;
+    if (clock == pose_keys::Clock_Track)
+    {
+      h.Keys.Speed = 1.f;
+      h.Keys.Playing = true;
+    }
+    else if (clock == pose_keys::Clock_Clip)
+    {
+      h.Keys.Speed = 1.f;
+      h.Keys.Start = 0.0;
+      h.Keys.Playing = true;
+      if (h.Clip.Clip)
+      {
+        double length = h.Clip.Clip->Length();
+        if (pose_keys::LastKeyTime(h.Keys) <= length)
+        {
+          double lengthBefore = h.Keys.Length;
+          pose_keys::SetLength(h.Keys, length);
+          if (h.Keys.Length != lengthBefore)
+            ++h.Keys.Revision;   // (the loop's curve depends on it)
+        }
+      }
+    }
+    else
+      h.Keys.Playing = false;
   }
 
   void DrawKeyframes(Held& h)
@@ -11419,8 +17570,9 @@ namespace
     bool jumpsLocked = noKeys || timeLocked;
     bool keysOn = h.Keys.On;
     bool playing = PlayingKeys(h);
-    bool clipClock = h.Keys.Clock == pose_keys::Clock_Clip && ClipUsable(h);
+    bool clipClock = h.Keys.Clock == pose_keys::Clock_Clip && ClipUsable(h) && !AnimRowOn(h);   // (2c.1)
     bool shownPlaying = clipClock ? (h.Keys.Playing && h.Clip.Playing) : h.Keys.Playing;
+    float top = ImGui::GetCursorPosY();
     ImGui::SubHeading("KEYFRAMES");
     ImGui::HelpMarker("A keyframe holds a bone's turn and move at a time, over the pose taken or over the animation clip "
       "when one is on. Auto key (red when on): while the keyframes are on and not playing, every change you make is "
@@ -11438,24 +17590,68 @@ namespace
       "camera track's clock gives no time after a track ends, the keyframes hold their place then.");
     char status[256];
     status[0] = '\0';
+    const char* statusTip = nullptr;   // (2a.1) the whole of it, for its tooltip
     if (h.Keys.Clock == pose_keys::Clock_Game && h.Keys.Playing && g_ClipGameScale == 0.f)
       _snprintf_s(status, sizeof(status), _TRUNCATE, "Time is frozen: the keyframes wait (Clock: Real time plays with "
         "time frozen)");
     else if (h.Keys.Clock == pose_keys::Clock_Track && g_ClipTrackTime < 0.0)
-      _snprintf_s(status, sizeof(status), _TRUNCATE, "Waits for the camera track: play it (CAMERA tab)");
+    {
+      _snprintf_s(status, sizeof(status), _TRUNCATE, "Waits for the camera track: play it, or show the Timeline "
+        "window with the camera on (CAMERA tab > Timeline)");
+      statusTip = "With no track playing, the Timeline window gives them its playhead's time (or a time it keeps for "
+        "them, which it says) while it's shown (open, not folded), with the camera on and its track holding two "
+        "keyframes or more. Otherwise they wait where they are, and this playhead moves them.";
+    }
     else if (h.Keys.Clock == pose_keys::Clock_Track && g_ClipTrackTime >= 0.0 && !h.KeyTrackMoving)
-      _snprintf_s(status, sizeof(status), _TRUNCATE, "The camera track is paused at %.2f s and holds the time",
-        g_ClipTrackTime);
+    {
+      // (2a.1, 2a.2: whose time it is, and how to scrub here)
+      if (g_TrackKept != pose_editor::KeptNot)
+      {
+        _snprintf_s(status, sizeof(status), _TRUNCATE, "Kept at %.2f s: the Timeline window keeps them there until "
+          "its playhead moves", g_ClipTrackTime);
+        statusTip = KeptTip(true);
+      }
+      else if (g_TrackPreview)
+      {
+        _snprintf_s(status, sizeof(status), _TRUNCATE, "The Timeline window holds the time (%.2f s): close it, or "
+          "turn the camera off, to scrub here", g_ClipTrackTime);
+        statusTip = "While the Timeline window is shown (CAMERA tab > Timeline; the camera on, its track two keyframes "
+          "or more), its playhead holds the time for everything on the camera track's clock: move it there to move "
+          "them. Close that window, or turn the camera off, to scrub here: the keyframes stay where they are (the "
+          "camera on again, the Timeline window gives them its time again).";
+      }
+      else
+        _snprintf_s(status, sizeof(status), _TRUNCATE, "The camera track is paused at %.2f s and holds the time",
+          g_ClipTrackTime);
+    }
+    else if (h.Keys.Clock == pose_keys::Clock_Clip && ClipUsable(h) && AnimRowOn(h))
+      _snprintf_s(status, sizeof(status), _TRUNCATE, "%s", std::any_of(h.Anim.Sections.begin(), h.Anim.Sections.end(),
+        [](AnimRun const& run) { return run.Clip != nullptr; }) ? "The clip waits: the Timeline's Animation row makes "
+        "the pose" : "The clip waits: the Timeline's Animation row is on (its clips aren't read yet: the pose taken "
+        "shows)");
     else if (h.Keys.Clock == pose_keys::Clock_Clip && !ClipUsable(h))
       _snprintf_s(status, sizeof(status), _TRUNCATE, "No clip is on");
     else if (clipClock && TrackHoldsTime(h))
-      _snprintf_s(status, sizeof(status), _TRUNCATE, "The clip follows the camera track and holds the time: pause to move it");
+    {
+      _snprintf_s(status, sizeof(status), _TRUNCATE, "%s", g_TrackKept != pose_editor::KeptNot ? "The clip is kept at "
+        "its time: the Timeline window keeps it there until its playhead moves (pause to scrub here)" :
+        g_TrackPreview ? "The clip follows the Timeline window's playhead, which holds the time: move it there, or "
+        "pause to scrub here" : "The clip follows the camera track and holds the time: pause to move it");
+      if (g_TrackKept != pose_editor::KeptNot)
+        statusTip = KeptTip(false);
+      else if (g_TrackPreview)
+        statusTip = "The clip is on the camera track's time, and the Timeline window holds that while it's shown "
+          "(CAMERA tab > Timeline). Closed, a playing clip goes back to its Start, as when no track plays, and these "
+          "keyframes with it. Pause to scrub here.";
+    }
     else if (h.Keys.Clock == pose_keys::Clock_Clip && ClipUsable(h) && !h.Clip.Playing)
       _snprintf_s(status, sizeof(status), _TRUNCATE, "The clip is paused");
     if (status[0])
     {
       ImGui::SameLine();
       ImGui::TextColored(ImVec4(1.f, 0.8f, 0.2f, 1.f), "%s", status);
+      if (statusTip)
+        ImGui::ItemTooltip(statusTip);
     }
 
     if (jumpsLocked)
@@ -11477,16 +17673,23 @@ namespace
     ItemTooltipKey("To the keyframe before", Action::Pose_PreviousKey);
     const char* playLabel = shownPlaying ? "Pause###PoseKeysPlay" : "Play###PoseKeysPlay";
     SameLineIfFits(playLabel);
-    bool playLocked = noKeys || h.Keys.Clock == pose_keys::Clock_Track;
+    bool noTime = !noKeys && NoTimeToPlay(h);
+    bool playLocked = noKeys || h.Keys.Clock == pose_keys::Clock_Track || noTime;
     if (playLocked)
       ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
     press = ImGui::Button(playLabel, ImVec2(fontSize * 4.f, 0.f));
+    ReportItemForTests("keys play");   // (the harness: where it is, and its look; nothing in the game)
     if (playLocked)
       ImGui::PopStyleVar();
     if (press && !playLocked)
       TogglePlay(h);
     if (playLocked && h.Keys.Clock == pose_keys::Clock_Track && !noKeys)
-      ImGui::ItemTooltip("On the camera track's clock the track plays them: play it (CAMERA tab)");
+      ImGui::ItemTooltip("On the camera track's clock the track plays them: play it (CAMERA tab), or open the "
+        "Timeline window (CAMERA tab > Timeline), whose playhead holds their time while it's shown (the camera on, its "
+        "track two keyframes or more); closed, they stay where they are");
+    else if (noTime)
+      ImGui::ItemTooltip("A single pose has no time to play on the animation clip's clock: the keyframes can play on "
+        "another Clock");
     else
       ItemTooltipKey(shownPlaying ? "Pause" : "Play", Action::Pose_Play);
     SameLineIfFits(">");
@@ -11517,6 +17720,17 @@ namespace
     ImGui::PopItemWidth();
     if (timeLocked)
       ImGui::PopStyleVar();
+    // (2a.1, 2a.2) held by the Timeline window: whose time it is, and how to scrub here
+    if (timeLocked && g_TrackPreview)
+      ImGui::ItemTooltip(h.Keys.Clock == pose_keys::Clock_Track ? (g_TrackKept != pose_editor::KeptNot ? "The "
+        "playhead: the Timeline window keeps them at this time until its playhead moves. Close it, or turn the camera "
+        "off, to scrub here: the keyframes stay where they are (the camera on again, they're kept at this time again "
+        "until its playhead moves)." : "The playhead: the Timeline window holds the time (CAMERA tab > Timeline). "
+        "Close it, or turn the camera off, to scrub here: the keyframes stay where they are (the camera on again, the "
+        "Timeline window gives them its time again).") : (g_TrackKept != pose_editor::KeptNot ? "The playhead: the "
+        "clip is kept at its time by the Timeline window until its playhead moves. Pause to scrub here." : "The "
+        "playhead: the clip follows the Timeline window's playhead, which holds the time. Pause to scrub here."));
+    else
     {
       std::string back = HotkeyName(Action::Pose_FrameBack), on = HotkeyName(Action::Pose_FrameOn);
       if (!back.empty() || !on.empty())
@@ -11693,7 +17907,7 @@ namespace
     {
       int busy = KeyFileBusy();
       bool asking = busy >= 0;
-      bool canSave = pose_keys::KeyCount(h.Keys) > 0 || AnyEdited(h);
+      bool canSave = KeysToSave(h);
       char const* askingSays = busy == KeyFile_Save ? "The keyframes are being saved" :
         "A file window is open: if it isn't in front, it's behind the game (Alt+Tab to it)";
       std::string fileName = h.KeysFile.empty() ? std::string() : FileNameOf(h.KeysFile);
@@ -11715,7 +17929,8 @@ namespace
       if (asking)
         ImGui::ItemTooltip(askingSays);
       else if (!canSave)
-        ImGui::ItemTooltip("Nothing to save yet: pose it or keyframe it first");
+        ImGui::ItemTooltip("Nothing to save yet: pose it, keyframe it or give its Animation or Voices row a section "
+          "first");
       else if (h.KeysFile.empty())
         ImGui::ItemTooltip("Saves the keyframes in a file: where, the file window asks first (as Save as). After a Load "
           "it asks too, so a loaded file isn't written over by mistake.");
@@ -11734,7 +17949,8 @@ namespace
       seen("Save as");
       if (press && gate)
         AskKeyFile(h, KeyFile_SaveAs);
-      ImGui::ItemTooltip(asking ? askingSays : (!canSave ? "Nothing to save yet: pose it or keyframe it first" :
+      ImGui::ItemTooltip(asking ? askingSays : (!canSave ? "Nothing to save yet: pose it, keyframe it or give its "
+        "Animation or Voices row a section first" :
         "Saves the keyframes in a .posekeys file you pick, in any folder (the Windows file window); Save writes into it "
         "next. Load puts them back on a pose with those bones' names (on another skeleton, the bones' turns only)."));
       SameLineIfFits("Load##PoseKeysBarLoad");
@@ -11803,66 +18019,36 @@ namespace
       "The camera track's time", "The animation clip's time" };
     int clock = h.Keys.Clock;
     if (ImGui::Combo("Clock", &clock, clocks, 4))
-    {
-      h.Keys.Clock = clock;
-      if (clock == pose_keys::Clock_Track)
-      {
-        h.Keys.Speed = 1.f;
-        h.Keys.Playing = true;
-      }
-      else if (clock == pose_keys::Clock_Clip)
-      {
-        h.Keys.Speed = 1.f;
-        h.Keys.Start = 0.0;
-        h.Keys.Playing = true;
-        if (h.Clip.Clip)
-        {
-          double length = h.Clip.Clip->Length();
-          if (pose_keys::LastKeyTime(h.Keys) <= length)
-          {
-            double lengthBefore = h.Keys.Length;
-            pose_keys::SetLength(h.Keys, length);
-            if (h.Keys.Length != lengthBefore)
-              ++h.Keys.Revision;   // (the loop's curve depends on it)
-          }
-        }
-      }
-      else
-        h.Keys.Playing = false;
-    }
+      SetKeysClock(h, clock);
     ImGui::PopItemWidth();
-    // What the last keyframing did (bright a while, then dim; the line stays so the timeline doesn't jump)
+    g_KeyLinesHeight = ImGui::GetCursorPosY() - top;
+    // What the last keyframing did (bright a while, then dim), else what to do; the line stays so the timeline doesn't jump
     ImGui::PushTextWrapPos(0.f);
-    if (g_KeyNote[0] && g_KeyNoteHeld == h.Id)
+    bool bright = GetTickCount64() - g_KeyNoteAt < KeyNoteMs;
+    if (g_KeyNote[0] && g_KeyNoteHeld == h.Id && (bright || !noKeys))
     {
-      if (GetTickCount64() - g_KeyNoteAt < KeyNoteMs)
+      if (bright)
         ImGui::TextColored(ImVec4(1.f, 0.6f, 0.55f, 1.f), "%s", g_KeyNote);
       else
         ImGui::TextDisabled("%s", g_KeyNote);
     }
-    else
+    else if (!noKeys)
       ImGui::TextDisabled("%s", autoSays);
+    else if (g_AutoKey && h.Keys.On)
+      ImGui::TextDisabled("No keyframes yet. Auto key is on: pose it and each change is keyframed at this time. Move "
+        "the time, pose again: Play goes from one to the other.");
+    else if (g_AutoKey)
+      ImGui::TextDisabled("No keyframes yet. Auto key is on, but the keyframes are off: tick Use the keyframes "
+        "(Options) to keyframe the changes.");
+    else if (!h.Keys.On)
+      ImGui::TextDisabled("No keyframes yet. The keyframes are off: tick Use the keyframes (Options), then pose it "
+        "and press Keyframe: the changes (or tick Auto key).");
+    else
+      ImGui::TextDisabled("No keyframes yet. Pose it, then press Keyframe: the changes (or tick Auto key). Move the "
+        "time, pose again, keyframe again: Play goes from one to the other.");
     ImGui::PopTextWrapPos();
-
-
     if (noKeys)
-    {
       CancelKeyMouse();
-      ImGui::PushTextWrapPos(0.f);
-      if (g_AutoKey && h.Keys.On)
-        ImGui::TextDisabled("No keyframes yet. Auto key is on: pose it and each change is keyframed at this time. Move "
-          "the time, pose again: Play goes from one to the other.");
-      else if (g_AutoKey)
-        ImGui::TextDisabled("No keyframes yet. Auto key is on, but the keyframes are off: tick Use the keyframes "
-          "(Options) to keyframe the changes.");
-      else if (!h.Keys.On)
-        ImGui::TextDisabled("No keyframes yet. The keyframes are off: tick Use the keyframes (Options), then pose it "
-          "and press Keyframe: the changes (or tick Auto key).");
-      else
-        ImGui::TextDisabled("No keyframes yet. Pose it, then press Keyframe: the changes (or tick Auto key). Move the "
-          "time, pose again, keyframe again: Play goes from one to the other.");
-      ImGui::PopTextWrapPos();
-    }
     else
       DrawKeyTimeline(h);
   }
@@ -11876,6 +18062,8 @@ namespace
 void pose_editor::Init()
 {
   BlendHook();
+  // The Spawn tab (PoseSpawn.h): its checks of the game's code
+  pose_spawn::Init();
 }
 
 void pose_editor::OnViewWritten()
@@ -11890,7 +18078,8 @@ void pose_editor::OnViewWritten()
   g_View = view;
 }
 
-void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, float gameTimeScale, double trackTime)
+void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, float gameTimeScale, double trackTime,
+  bool trackPreview, int trackKept, bool trackPaused)
 {
   // Her hair while frozen (its own checks of the game's code)
   paused_hair::Update(soldier, timeFrozen, g_HairWhilePaused);
@@ -11914,13 +18103,22 @@ void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, floa
     g_ClipLongFrames = g_ClipRealDt > 0.1 ? (g_ClipLongFrames < 1000 ? g_ClipLongFrames + 1 : 1000) : 0;
     g_ClipGameScale = gameTimeScale >= 0.f && gameTimeScale < 100.f ? gameTimeScale : 1.f;
     g_ClipTrackTime = trackTime;
+    g_TrackPreview = trackPreview && trackTime >= 0.0;
+    g_TrackPaused = trackPaused && trackTime >= 0.0;
+    g_TrackKept = g_TrackPreview && trackKept >= KeptLaterShot && trackKept <= KeptPastEnd ? trackKept : KeptNot;
   }
+  // (the game's slow frames while GameAnimsHelper.exe runs, for its L4 line: atomics only, no lock taken)
+  game_anims::OnFrame(g_ClipRealDt);
   KeepClipLoad();
+  KeepClipAsk();
+  KeepAnimReads();
   KeepVoiceLoad();
+  KeepVoiceReads();
 
   // What the menu asked for
   if (g_ReleaseRequest != -2)
   {
+    KeepLetGoFree();
     for (int i = 0; i < MaxHeld; ++i)
       if (g_Held[i].Used && (g_ReleaseRequest == -1 || g_ReleaseRequest == i))
         Release(g_Held[i], "the menu's Let go");
@@ -11931,6 +18129,9 @@ void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, floa
     g_TakeRequest = false;
     Take(g_TakeWhat, soldier);
   }
+  // GAME > Pose's spawned characters (see "Spawned characters")
+  KeepSpawns(soldier, now);
+  KeepLoose(now, replayBusy, timeFrozen);
 
   // A bone dragged with "Bones stop at walls": solved here, where the world's
   // sweeps can be made, before its pose is handed
@@ -11941,8 +18142,12 @@ void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, floa
   for (int i = 0; i < MaxHeld; ++i)
     if (g_Held[i].Used)
       KeepHeld(g_Held[i], soldier, replayBusy, timeFrozen, now);
-  // (Look at the camera: the camera's place is read with the menu closed too, while filming: OnViewWritten)
-  bool lookCamera = false;
+  // See through its eyes: the held pose's head as the game draws it this frame (its slot's world pose; h.World is
+  // the next frame's by now), for the camera later in this hook (PoseViewEyes.inl)
+  PoseViewEyes();
+  // (Look at the camera, and a spawned one's take: the camera's place is read with the menu closed too: OnViewWritten)
+  bool lookCamera = std::any_of(g_SpawnTracks.begin(), g_SpawnTracks.end(), [](SpawnTrack const& t) {
+    return t.Take && !t.Taken && !t.GaveUp; });
   for (int i = 0; i < MaxHeld; ++i)
     lookCamera |= g_Held[i].Used && g_Held[i].LookMode == Look_Camera;
   g_LookCameraWanted.store(lookCamera, std::memory_order_relaxed);
@@ -11954,6 +18159,9 @@ void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, floa
     void const* clipNow = nullptr;
     bool keysNow = false;
     double keysTime = 0.0;
+    bool rowNow = false;          // (2c.1) her Animation row drives, at its time; its pose jumped this frame (a cut to
+    double rowTime = 0.0;         // another section, a loop: KeepAnimRow's Jumped)
+    bool rowCut = false;
     for (int i = 0; i < MaxHeld; ++i)
     {
       Held const& h = g_Held[i];
@@ -11962,7 +18170,7 @@ void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, floa
         continue;
       pose.Held = true;
       ClipPlay const& c = h.Clip;
-      pose.ClipOn = c.On && c.Clip && c.Fit.Ok && c.LocalOk;
+      pose.ClipOn = c.On && c.Clip && c.Fit.Ok && c.LocalOk && !AnimRowOn(h);   // (2c.1: not while it waits)
       pose.Playing = pose.ClipOn && c.Playing;
       if (c.Clip)
       {
@@ -11973,6 +18181,9 @@ void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, floa
       pose.Time = c.Time;
       keysNow = h.Keys.On && !h.Keys.Channels.empty();
       keysTime = h.Keys.Time;
+      rowNow = AnimDrives(h);
+      rowTime = h.Anim.Time;
+      rowCut = h.Anim.Jumped;
       int head = BoneByName(h.Skeleton, "Head");
       if (h.WorldOk && head >= 0 && head < h.Bones)
       {
@@ -11988,6 +18199,8 @@ void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, floa
     static void const* lastClip = nullptr;
     static bool lastKeysNow = false;
     static double lastKeysTime = 0.0;
+    static bool lastRowNow = false;
+    static double lastRowTime = 0.0;
     bool jump = false;
     if (pose.Held && last.Held && pose.HeadOk && last.HeadOk)
     {
@@ -11995,17 +18208,23 @@ void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, floa
       float moved = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
       bool keysJump = keysNow && lastKeysNow &&
         (keysTime < lastKeysTime - 1e-6 || keysTime > lastKeysTime + 0.25);
+      // (2c.1) her Animation row put on or off, its time back or on by more than 0.25 s, or its pose jumped (a cut to
+      // another section, a loop; not a crossfade's midpoint)
+      bool rowJump = rowNow != lastRowNow || (rowNow && (rowTime < lastRowTime - 1e-6 || rowTime > lastRowTime + 0.25 ||
+        rowCut));
       bool clipJump = pose.ClipOn != last.ClipOn || clipNow != lastClip ||
-        (pose.ClipOn && (pose.Time < last.Time - 1e-6 || pose.Time > last.Time + 0.25)) || keysJump;
+        (pose.ClipOn && (pose.Time < last.Time - 1e-6 || pose.Time > last.Time + 0.25)) || keysJump || rowJump;
       jump = (clipJump && moved >= 0.10f) || moved >= 0.5f;
     }
     // Let go (or stepped aside) from a clip's pose: the game's own pose takes over at once, maybe metres away
-    if (last.Held && !pose.Held && last.ClipOn)
+    if (last.Held && !pose.Held && (last.ClipOn || lastRowNow))
       jump = true;
     last = pose;
     lastClip = clipNow;
     lastKeysNow = keysNow;
     lastKeysTime = keysTime;
+    lastRowNow = rowNow;
+    lastRowTime = rowTime;
     paused_hair::KeepReset(soldier, jump, gameTimeScale);
     paused_hair::Watch(soldier, timeFrozen, pose);
   }
@@ -12017,7 +18236,7 @@ void pose_editor::Update(__int64 soldier, bool replayBusy, bool timeFrozen, floa
     weaponsLoggedAt = now;
     int moves = util::hooks::PoseActorMovesHeld();
     if (moves)
-      util::log::Write("Pose: the game's own moves of posed people's weapons were held back %d times in the last %.0f s "
+      util::log::Write("Pose: the game's own moves of weapons the tools hold were held back %d times in the last %.0f s "
         "(time %s)", moves, CheckLogMs / 1000.0, timeFrozen ? "frozen" : "running");
   }
 
@@ -12055,7 +18274,7 @@ void pose_editor::DrawUI()
       labels += g_Held[i].Label;
       if (PlayingKeys(g_Held[i]))
         keysPlaying = true;
-      if (g_Held[i].Clip.On && g_Held[i].Clip.Playing)
+      if (ClipLive(g_Held[i]) || (AnimRowOn(g_Held[i]) && g_Held[i].Anim.Moving))   // (2c.1)
         clipPlaying = true;
       if (g_Held[i].Voice.Sound && g_Held[i].Voice.On && g_Held[i].Voice.Moving)
         voicePlaying = true;
@@ -12075,6 +18294,20 @@ void pose_editor::DrawUI()
   ImGui::PushTextWrapPos(0.f);
   ImGui::TextDisabled("%s", status.c_str());
   ImGui::PopTextWrapPos();
+}
+
+bool pose_editor::ShowSpawnList()
+{
+  std::lock_guard<std::mutex> lock(g_Mutex);
+  g_WindowOpen = true;
+  g_WindowFocus = true;
+  g_SpawnListAsked = Available();   // (not available: the window says why)
+  if (g_SpawnListAsked)
+  {
+    g_PoseTab = Tab_Spawn;
+    g_SpawnFind[0] = 0;
+  }
+  return g_SpawnListAsked;
 }
 
 void pose_editor::HotkeyUpdate()
@@ -12150,11 +18383,10 @@ void pose_editor::DrawWindow()
     else
     {
       Held* active = DrawWho();
-      if (active)
-      {
-        DrawPoseMiddle(*active, configChanged);
+      PoseViewTick(active);   // (See through its eyes, under Who: PoseViewEyes.inl)
+      DrawPoseMiddle(active, configChanged);
+      if (active && g_PoseTab != Tab_Spawn)
         DrawKeyframes(*active);
-      }
     }
   }
   else
@@ -12168,6 +18400,7 @@ void pose_editor::DrawWindow()
     g_WindowRectOk = true;
   }
   ImGui::End();
+  g_SpawnListAsked = false;   // asked for one frame only
   if (open && !ImGui::IsAnyItemActive() && !g_KeyDrag.On && !g_KeyDrag.Pending && !g_KeyScrub &&
       !g_Drag.On && !g_Move.On && !g_Move.Pending)
     AutosaveKeysNow();
@@ -12839,7 +19072,7 @@ void pose_editor::DrawOverlay()
   }
 
   // While a clip or the keyframes play nothing is taken (an edit would fight it): pause it
-  bool canGrab = !(h.Clip.On && h.Clip.Playing) && !PlayingKeys(h);
+  bool canGrab = !ClipLive(h) && !(AnimRowOn(h) && h.Anim.Moving) && !PlayingKeys(h);   // (2c.1)
   // A click: on an arrow it moves the bone along it, on a ring it turns the
   // bone (or the group), on a dot it picks it and holds it. The click is the
   // pose's: taken off ImGui's input, so the lights' dots and the camera's
@@ -13325,6 +19558,8 @@ void pose_editor::ReadConfig(INIReader* pReader)
   g_AutoKey = pReader->GetBoolean("Pose", "AutoKey", true);
   g_KeyAnchors = pReader->GetBoolean("Pose", "KeyAnchors", true);
   g_SnapKeys = pReader->GetBoolean("Pose", "SnapKeys", true);
+  double keyRoom = pReader->GetReal("Pose", "KeyframesRoom", KeyRoomUsual);
+  g_KeyRoom = std::isfinite(keyRoom) ? (std::min)((std::max)((float)keyRoom, KeyRoomLeast), KeyRoomMost) : KeyRoomUsual;
   // The kinematics (2026-11-16)
   g_JointHinges = pReader->GetBoolean("Pose", "JointHinges", true);
   g_KeepEndTurn = pReader->GetBoolean("Pose", "KeepEndTurn", true);
@@ -13340,8 +19575,23 @@ void pose_editor::ReadConfig(INIReader* pReader)
   g_LooseTiming = unit(pReader->GetReal("Pose", "LooseTiming", 0.5), 0.5f);
   g_FollowThrough = unit(pReader->GetReal("Pose", "FollowThrough", 0.5), 0.5f);
   g_FootLock = pReader->GetBoolean("Pose", "FootLock", true);
+  g_SoftStops = unit(pReader->GetReal("Pose", "SoftStops", 0.5), 0.5f);
+  g_SidesApart = pReader->GetBoolean("Pose", "SidesApart", true);
+  g_Breathing = unit(pReader->GetReal("Pose", "Breathing", 0.5), 0.5f);
+  g_Drift = unit(pReader->GetReal("Pose", "Drift", 0.5), 0.5f);
   g_ShowTrail = pReader->GetBoolean("Pose", "ShowTrail", true);
   g_ShowGhosts = pReader->GetBoolean("Pose", "ShowGhosts", false);
+  // (2026-11-29, design A: Icarus's own look put back by a cleared copy of his spawn's look; off, he keeps the injected
+  // look until his place loads him again. Not in the menu)
+  pose_spawn::SetLookBackByCopy(pReader->GetBoolean("Pose", "LookBackByCopy", true));
+  // The bundle kinds on their own bodies: 0 none, 1 Cat, 2 all; their bundles kept till the level is left. Not in the menu
+  g_OwnBodies = (std::min)((std::max)((int)pReader->GetInteger("Pose", "OwnBodies", 2), 0), 2);
+  g_OwnBodyKeep = pReader->GetBoolean("Pose", "OwnBodyKeep", true);
+  g_HandOver = pReader->GetBoolean("Pose", "HandOver", true);
+  pose_lone::SetOwnBodies(g_OwnBodies);
+  pose_lone::SetOwnBodyKeep(g_OwnBodyKeep);
+  pose_lone::SetHandOver(g_HandOver);
+  g_WeaponsFollow = pReader->GetBoolean("Pose", "WeaponsFollow", true);   // (not in the menu)
 }
 
 std::string pose_editor::GetConfig()
@@ -13367,13 +19617,275 @@ std::string pose_editor::GetConfig()
   config += std::string("FarReach = ") + (g_FarReach ? "true" : "false") + "\n";
   config += std::string("HelpersFollow = ") + (g_HelpersFollow ? "true" : "false") + "\n";
   char number[32];
+  _snprintf_s(number, sizeof(number), _TRUNCATE, "%.1f", g_KeyRoom);
+  config += std::string("KeyframesRoom = ") + number + "\n";
   _snprintf_s(number, sizeof(number), _TRUNCATE, "%.3f", g_LooseTiming);
   config += std::string("LooseTiming = ") + number + "\n";
   _snprintf_s(number, sizeof(number), _TRUNCATE, "%.3f", g_FollowThrough);
   config += std::string("FollowThrough = ") + number + "\n";
   config += std::string("FootLock = ") + (g_FootLock ? "true" : "false") + "\n";
+  _snprintf_s(number, sizeof(number), _TRUNCATE, "%.3f", g_SoftStops);
+  config += std::string("SoftStops = ") + number + "\n";
+  config += std::string("SidesApart = ") + (g_SidesApart ? "true" : "false") + "\n";
+  _snprintf_s(number, sizeof(number), _TRUNCATE, "%.3f", g_Breathing);
+  config += std::string("Breathing = ") + number + "\n";
+  _snprintf_s(number, sizeof(number), _TRUNCATE, "%.3f", g_Drift);
+  config += std::string("Drift = ") + number + "\n";
   config += std::string("ShowTrail = ") + (g_ShowTrail ? "true" : "false") + "\n";
   config += std::string("ShowGhosts = ") + (g_ShowGhosts ? "true" : "false") + "\n";
+  config += std::string("LookBackByCopy = ") + (pose_spawn::LookBackByCopy() ? "true" : "false") + "\n";
+  config += "OwnBodies = " + std::to_string(g_OwnBodies) + "\n";
+  config += std::string("OwnBodyKeep = ") + (g_OwnBodyKeep ? "true" : "false") + "\n";
+  config += std::string("HandOver = ") + (g_HandOver ? "true" : "false") + "\n";
+  config += std::string("WeaponsFollow = ") + (g_WeaponsFollow ? "true" : "false") + "\n";
   config += "\n";
   return config;
 }
+
+// ---- The Timeline window's rows (TimelineWindow.cpp; 2026-11-30)
+namespace
+{
+  // Each held pose's keyframe times (every bone's, merged), kept until its keys change (the render thread, under
+  // g_Mutex)
+  struct RowKeys
+  {
+    unsigned Revision = 0;
+    size_t Channels = 0;
+    std::vector<double> Times;            // the keys' own times (not mapped)
+  };
+  std::map<int, RowKeys> g_RowKeys;
+  const size_t MaxRowKeys = 4000;
+}
+
+bool pose_editor::KeysToTrack(int heldId)
+{
+  if (!Available())
+    return false;
+  std::lock_guard<std::mutex> lock(g_Mutex);
+  for (int i = 0; i < MaxHeld; ++i)
+  {
+    Held& h = g_Held[i];
+    if (!h.Used || h.Restoring || h.Id != heldId || h.Keys.Channels.empty())
+      continue;
+    SetKeysClock(h, pose_keys::Clock_Track);
+    h.Keys.Start = 0.0;   // (from the Timeline's 0 s, where its row showed them)
+    return true;
+  }
+  return false;
+}
+
+bool pose_editor::TimelineRows(std::vector<TimelineRow>& rows)
+{
+  rows.clear();
+  if (!Available())
+    return false;
+  std::lock_guard<std::mutex> lock(g_Mutex);
+  std::set<int> seen;
+  // (only numbers the window can place: a row whose times aren't all finite is left out, a keyframe time that isn't
+  // is dropped)
+  auto push = [&](TimelineRow& row)
+  {
+    if (!std::isfinite(row.Start) || !std::isfinite(row.Length) || !std::isfinite(row.Period))
+      return;
+    row.KeyTimes.erase(std::remove_if(row.KeyTimes.begin(), row.KeyTimes.end(), [](double k) { return !std::isfinite(k); }),
+      row.KeyTimes.end());
+    rows.push_back(std::move(row));
+  };
+  // (a looping row's start: the run at the track's 0 s, within one period before it: the window draws whole periods
+  // from there, never a run count past exact whole numbers, whatever start was typed (review 1))
+  auto settled = [](double start, double period)
+  {
+    if (!(period > 0.0) || !std::isfinite(period) || !std::isfinite(start))
+      return start;
+    double r = std::fmod(start, period);   // (exact)
+    return r > 0.0 ? r - period : r;
+  };
+  for (int i = 0; i < MaxHeld; ++i)
+  {
+    Held const& h = g_Held[i];
+    if (!h.Used || h.Restoring)
+      continue;
+    std::string name(h.Label, strnlen(h.Label, sizeof(h.Label)));
+    if (name.empty())
+      name = "A pose";
+    // Its keyframes. On the camera track's clock: keys time = Start + track time x Speed (pose_keys::Advance, while
+    // they play: on this clock always), so a key at time k is at track time (k - Start) / Speed; looping, their time
+    // wraps into 0 - Length both ways
+    if (!h.Keys.Channels.empty())
+    {
+      seen.insert(h.Id);
+      RowKeys& cache = g_RowKeys[h.Id];
+      if (cache.Revision != h.Keys.Revision || cache.Channels != h.Keys.Channels.size() || cache.Times.empty())
+      {
+        cache.Revision = h.Keys.Revision;
+        cache.Channels = h.Keys.Channels.size();
+        cache.Times.clear();
+        // (the Pose window's own list when it holds this pose's keys as they are: no second sort while a key is
+        // dragged there (review 1))
+        if (g_KeyTimesHeld == h.Id && g_KeyTimesRevision == h.Keys.Revision && g_KeyTimesChannels == h.Keys.Channels.size())
+          cache.Times = g_KeyTimes;
+        else
+        {
+          for (pose_keys::Channel const& channel : h.Keys.Channels)
+            for (pose_keys::Key const& key : channel.Keys)
+              cache.Times.push_back(key.Time);
+          std::sort(cache.Times.begin(), cache.Times.end());
+          cache.Times.erase(std::unique(cache.Times.begin(), cache.Times.end(), [](double a, double b)
+            { return b - a <= pose_keys::TimeEpsilon; }), cache.Times.end());   // (as the Pose window's timeline)
+        }
+        if (cache.Times.size() > MaxRowKeys)
+        {
+          // (too many to show one by one: an even share of them, the first and last kept)
+          std::vector<double> some;
+          double step = (double)(cache.Times.size() - 1) / (double)(MaxRowKeys - 1);
+          for (size_t k = 0; k < MaxRowKeys; ++k)
+            some.push_back(cache.Times[(size_t)std::llround(k * step)]);
+          cache.Times.swap(some);
+        }
+      }
+      // (their speed as Advance takes it, a typed one too (2a.1): below 0 their time runs backwards in the track's,
+      // at 0 it stands still: no row then)
+      double speed = h.Keys.Speed;
+      if (h.Keys.Clock == pose_keys::Clock_Clip && ClipUsable(h) && h.Clip.Clock == ClipTrackTime)
+      {
+        // (on their clip's clock, the clip on the track's: they follow the track through it, a run of the clip's;
+        // none while either stands still)
+        TimelineRow row;
+        std::vector<double> offsets;
+        if (pose_rows::KeysThroughClip(h.Clip.TrackStart, h.Clip.Speed, h.Clip.Clip->Length(), h.Clip.Loop,
+          h.Keys.Start, speed, h.Keys.Length, h.Keys.Loop, cache.Times, MaxRowKeys, row.Start, row.Length, row.Period,
+          offsets))
+        {
+          row.What = TimelineRow::Keys;
+          row.HeldId = h.Id;
+          row.Name = name;
+          row.Clock = h.Keys.Clock;
+          row.ByClip = true;
+          row.On = h.Keys.Playing && h.Clip.Playing && !AnimRowOn(h);   // (as TrackHoldsTime)
+          row.Start = settled(row.Start, row.Period);
+          row.KeyTimes.reserve(offsets.size());
+          for (double o : offsets)
+            row.KeyTimes.push_back(row.Start + o);
+          push(row);
+        }
+      }
+      else if (h.Keys.Clock != pose_keys::Clock_Track)
+      {
+        // (another clock: shown from the track's 0 s as they would play on it (KeysToTrack), not following it)
+        TimelineRow row;
+        row.What = TimelineRow::Keys;
+        row.HeldId = h.Id;
+        row.Name = name;
+        row.Clock = h.Keys.Clock;
+        row.On = false;
+        row.Length = h.Keys.Length;
+        row.Period = h.Keys.Loop ? row.Length : 0.0;
+        row.KeyTimes = cache.Times;
+        push(row);
+      }
+      else if (std::isfinite(speed) && fabs(speed) > 1e-6)
+      {
+        double length = h.Keys.Length;
+        TimelineRow row;
+        row.What = TimelineRow::Keys;
+        row.HeldId = h.Id;
+        row.Name = name;
+        // (On: their time follows the track (whether or not they drive the bones: KeepKeys moves it either way))
+        row.On = h.Keys.Playing;
+        row.Length = length / fabs(speed);
+        row.Period = h.Keys.Loop ? row.Length : 0.0;
+        // (the run's start: their time 0 there going forwards, their Length going backwards)
+        row.Start = settled(speed > 0.0 ? -h.Keys.Start / speed : (h.Keys.Start - length) / -speed, row.Period);
+        row.KeyTimes.reserve(cache.Times.size());
+        for (double k : cache.Times)
+          row.KeyTimes.push_back(row.Start + (speed > 0.0 ? k / speed : (length - k) / -speed));
+        if (speed < 0.0)
+          std::sort(row.KeyTimes.begin(), row.KeyTimes.end());
+        push(row);
+      }
+    }
+    // (2c.1) Its Animation row: every posed character has one (PoseAnimTrack.inl)
+    {
+      TimelineRow row;
+      AnimRowOf(h, name, row);
+      rows.push_back(std::move(row));
+    }
+    // its Voices row, once it has a section (PoseVoiceTrack.inl)
+    if (!h.Voices.Sections.empty())
+    {
+      TimelineRow row;
+      VoiceRowOf(h, name, row);
+      rows.push_back(std::move(row));
+    }
+    // Its clip on the camera track's clock: clip time = TrackStart + track time x Speed (AdvanceClip, while it
+    // plays); looping, it wraps into 0 - its length both ways
+    if (h.Clip.Clock == ClipTrackTime && ClipUsable(h))
+    {
+      // (its speed as AdvanceClip takes it, a typed one too (2a.1): below 0 it plays backwards, at 0 it stands still)
+      double speed = h.Clip.Speed;
+      if (std::isfinite(speed) && fabs(speed) > 1e-6)
+      {
+        double length = h.Clip.Clip->Length();
+        TimelineRow row;
+        row.What = TimelineRow::Clip;
+        row.HeldId = h.Id;
+        row.Name = name + ": " + (h.Clip.Clip->FromGame ? h.Clip.Clip->Take : h.Clip.Clip->File);
+        row.On = h.Clip.Playing && !AnimRowOn(h);   // (2c.1: it waits while the Animation row drives)
+        row.Length = length / fabs(speed);
+        row.Period = h.Clip.Loop ? row.Length : 0.0;
+        row.Start = settled(speed > 0.0 ? -h.Clip.TrackStart / speed : (h.Clip.TrackStart - length) / -speed,
+          row.Period);
+        push(row);
+      }
+    }
+    // Its voice: on the track's clock (voice time = track time - Start), or on the keyframes' when they're on it
+    // (voice time = keys time - Start: heard where the keys' time, within 0 - their Length, is within it; again each
+    // time they loop). The Voice tab's own: waiting in the Voices row while a section plays.
+    VoicePlay const& v = TabVoice(h);
+    bool byKeys = v.Clock == VoiceKeysTime && h.Keys.Clock == pose_keys::Clock_Track && !h.Keys.Channels.empty();
+    if (v.Sound && (v.Clock == VoiceTrackTime || byKeys))
+    {
+      // (on the keyframes' clock, at their speed as Advance takes it (2a.1); at 0 they stand: no row)
+      double speed = byKeys ? (double)h.Keys.Speed : 1.0;
+      double from = v.Start, to = v.Start + v.Sound->Seconds;
+      if (byKeys)
+      {
+        from = (std::max)(from, 0.0);
+        to = (std::min)(to, h.Keys.Length);
+      }
+      if (to > from && std::isfinite(speed) && fabs(speed) > 1e-6)
+      {
+        TimelineRow row;
+        row.What = TimelineRow::Voice;
+        row.ByKeys = byKeys;
+        row.HeldId = h.Id;
+        row.Name = name + ": " + v.Sound->File;
+        row.On = v.On && (!byKeys || h.Keys.Playing);
+        row.Length = (to - from) / fabs(speed);
+        row.Period = byKeys && h.Keys.Loop ? h.Keys.Length / fabs(speed) : 0.0;
+        if (byKeys)
+        {
+          // (where the keys' run starts in the track's time (as their row), then the voice's part of it: from its
+          // start going forwards, from its end going backwards)
+          double length = h.Keys.Length;
+          double keysStart = settled(speed > 0.0 ? -h.Keys.Start / speed : (h.Keys.Start - length) / -speed, row.Period);
+          row.Start = keysStart + (speed > 0.0 ? from / speed : (length - to) / -speed);
+        }
+        else
+          row.Start = from;
+        push(row);
+      }
+    }
+  }
+  // (the caches of poses no longer held, or no longer on the track's clock)
+  for (auto at = g_RowKeys.begin(); at != g_RowKeys.end();)
+    at = seen.count(at->first) ? std::next(at) : g_RowKeys.erase(at);
+  return true;
+}
+
+// The Timeline's Animation rows (2026-12-01, Sequencer 2c.1): their work and pose_editor's calls for them
+#include "PoseAnimTrack.inl"
+// the Timeline's Voices rows
+#include "PoseVoiceTrack.inl"
+// the Timeline's one file: the posed characters in it
+#include "PoseTimelineFile.inl"

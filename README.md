@@ -16,8 +16,10 @@ A rebuild of Hattiwatti's Mirror's Edge Catalyst cinematic tools on his
 
 ## Installing
 
-1. Copy `CT_MirrorsEdge.dll` and `usp10.dll` (from a release, or `dist/` after building) next to
-   `MirrorsEdgeCatalyst.exe`.
+1. Unpack the release zip into the game folder: `CT_MirrorsEdge.dll` and `usp10.dll` go next to
+   `MirrorsEdgeCatalyst.exe`, `GameAnimsHelper.exe` in `Cinematic Tools\GameAnimations` and
+   `GameVoicesHelper.exe` in `Cinematic Tools\GameVoices`. After building, copy them from `dist/`
+   (`dist/GameAnimations` and `dist/GameVoices` go in `Cinematic Tools`).
 2. Start the game and press **F5** for the menu, **F10** for the free camera.
 
 No injector is needed: the game loads `usp10.dll`, which loads the tools. It works next to
@@ -28,6 +30,16 @@ The emotion model is a separate, optional download (the second zip on the releas
 is about 660 MB and licensed for non-commercial use only): unpack it into the game folder like the
 tools, and it goes in `Cinematic Tools\EmotionModel`. Only the Pose window's Voice → *From the
 voice* needs it.
+
+The Pose window's *Game animations* tab plays the game's own animations. The first time, press *Read* there:
+`GameAnimsHelper.exe` (in `Cinematic Tools\GameAnimations`; it comes with the tools) reads them from the game's
+files on your PC and keeps them in that folder (about 427 MB). If Windows refuses some of the game's files while
+the game runs, the tab says so and writes `Read with the game closed.cmd` there: run it with the game closed.
+
+The Timeline's *+* > Voices > *Game lines* puts the game's own voice lines (English) on a posed
+character. The first time, press *Read the game's voice lines* there: `GameVoicesHelper.exe` (in
+`Cinematic Tools\GameVoices`; it comes with the tools) lists them from the game's files on your PC. A picked
+line is made into a sound file in `Cinematic Tools\Voices`.
 
 Settings are saved in `Cinematic Tools\config.ini`, the log in `Cinematic Tools\CT.log` (the
 previous one is kept as `CT.previous.log`, with `[CRASH]` lines at the end if the game crashed).
@@ -46,6 +58,9 @@ needed). The C4244 warnings from `Input/InputSystem.cpp` come from the template.
 It also builds `EmotionHelper.exe` and makes `dist/EmotionModel` (the helper, its README and the
 model's license) for the optional emotion model download. `emotion_feel.onnx` isn't built there:
 it is made and added by hand, see `tools/emotion_model/README.md`.
+
+It also builds `GameAnimsHelper.exe` into `dist/GameAnimations` (it goes in `Cinematic Tools\GameAnimations`)
+and `GameVoicesHelper.exe` into `dist/GameVoices` (`Cinematic Tools\GameVoices`).
 
 ## Controls
 
@@ -72,21 +87,31 @@ each option.
 ## Making a camera move
 
 1. Press F10, fly to the first shot and press Numpad +. Repeat for each shot.
-2. In the menu (CAMERA → *Camera tracks*), open a keyframe to change its position, angles, FOV,
-   time to the next one and how it gets there (Smooth, Linear, Ease in/out or Hold). The arrows on
-   a row move a keyframe earlier or later.
+2. Open the Timeline (CAMERA > *Open the Timeline*). The *+* by a camera's name adds a keyframe at
+   the camera's view; drag a keyframe to change its time. A double click on a keyframe or on the
+   camera's name opens its Properties: position, angles, FOV, time to the next one and how it gets
+   there (Smooth, Linear, Ease in/out or Hold). The arrows on a row there move a keyframe earlier
+   or later.
+   The values at the playhead are beside the rows' names (the arrow by the camera's name shows its
+   position and angles): drag one sideways (Shift: faster, Alt: finer) or click it and type. Between
+   two keyframes that adds one there. An open light's rows work the same way.
+   The mouse wheel scrolls the rows (or drag the bar at their right). Ctrl + wheel zooms, and so does
+   the wheel over the times at the top. Shift + wheel moves along the time.
+   A menu or Properties too big for its place gets a scroll bar.
 3. Press Numpad \* (or *Play*) to play; *Pause* holds the camera on that frame.
 4. For recordings, set *Fixed playback FPS* to the capture frame rate.
 
-Keyframes also store motion blur and the time of day: tick them in *Keyframe options* and the
-track sets them too (06:00 → 18:00 → 06:00 is a full day and night). *Faith keeps control while a
-track plays* (on by default) lets you play as Faith during playback.
+Keyframes also store motion blur and the time of day: tick them in the camera's Properties >
+*Keyframe options* and the track sets them too (06:00 → 18:00 → 06:00 is a full day and night).
+*Faith keeps control while a track plays* (on by default) lets you play as Faith during playback.
 
-Tracks and lights aren't saved when the game closes.
+Camera tracks are autosaved to `Cinematic Tools\Tracks` every 30 s after a change, and the Timeline's *Save*
+and *Load* keep its cameras, cuts, looks, lights and posed characters in a `.camtracks` file. The VISUALS
+*Lights* aren't saved when the game closes.
 
 ## Menu tabs
 
-- **CAMERA**: camera on / off; camera tracks and keyframes (shot sequences, the track's path with
+- **CAMERA**: camera on / off; the Timeline; camera tracks (shot sequences, the track's path with
   dots to drag, a preview camera); moves round a focus (orbit, aim, dolly zoom, auto-focus); how the
   camera moves (heavy camera, fly level, speed by height, camera collision); camera shake; letterbox
   and guide lines; wide fields of view (Panini); *Time-lapse* (the clock run on a frame at a time,
@@ -102,7 +127,8 @@ Tracks and lights aren't saved when the game closes.
     bone by bone, with keyframes on a timeline (saved to a file and loaded back), animation clips
     (FBX from Mixamo or another human rig, Unity humanoid `.anim`) and *Voice*: a sound file played
     on a posed character with lip sync, a living face and, with the optional emotion model, the
-    feeling read from the voice (*From the voice*).
+    feeling read from the voice (*From the voice*). *Spawn* makes or takes the game's own characters to
+    pose, and *Game animations* plays the game's own animations on them.
 - **FOLLOW**: *Follow Faith*, or click something in the *Nearby* list to follow it (the camera goes
   next to it), or aim at it and use *Attach to what the camera looks at*. *Turn with it*, *Tilt with
   it too* and *Smoothing* change how the camera follows. The list's groups (People, Cars, Drones,
@@ -112,7 +138,7 @@ Tracks and lights aren't saved when the game closes.
 - **VISUALS**: rain, snow and a green screen; the game's effects (open one and tick *Change this
   effect* to override it: depth of field, filmic effects, colour correction, outdoor light and
   more); *Lights* (sphere and spot lights, with dots to drag on the picture); *Images* (your own
-  pictures standing in the world).
+  pictures standing in the world); *Exponential height fog* (with a *Volumetric fog* tick).
 - **REPLAY** (experimental): record Faith's run and what's around her, then play it back on her
   body (all of it, not a ghost) while the camera films it again; it can start and stop with the
   camera track. Recordings are saved, and Dashes record themselves.
@@ -170,5 +196,6 @@ would leave it out (behind other things, small, or just outside the view), at a 
   model (CC BY-NC-SA 4.0; credited in full in its download)
 
 MIT, see `LICENSE`. The bundled libraries keep their own licenses (`THIRD_PARTY_NOTICES.md`);
-include that file with any release of the DLLs or of `EmotionHelper.exe`. See `CHANGELOG.md` for
-what changed in each version.
+include that file with any release of the DLLs, of `GameAnimsHelper.exe`, of `GameVoicesHelper.exe` or of
+`EmotionHelper.exe`. See
+`CHANGELOG.md` for what changed in each version.

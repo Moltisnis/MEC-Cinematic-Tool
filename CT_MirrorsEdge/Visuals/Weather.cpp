@@ -4710,6 +4710,7 @@ bool weather::AfterViewMix(__int64 view)
             CopyFromState(&fog.MinTransmittance, (BYTE*)state + 0x390 + 0x24C, 4))
         {
           fog.On = enable && heightEnable && fog.Depth > 0.f && fog.SeenUpTo > 0.f;
+          fog.SunKnown = CopyFromState(fog.SunDir, (BYTE*)state + 0x1B90, 12);
           std::lock_guard<std::mutex> lock(g_Mutex);
           g_FogNow = fog;
         }
@@ -5610,7 +5611,7 @@ void weather::DrawUI()
   if (g_Settings.RandomRain)
   {
     ImGui::Indent();
-    ImGui::SliderFloat("How much of the day it rains##Weather", &g_Settings.RainChance, 0.05f, 0.9f, "%.2f");
+    ImGui::SliderFloat("How much of a day it rains##Weather", &g_Settings.RainChance, 0.05f, 0.9f, "%.2f");
     ImGui::Checkbox("Thunder and lightning with it##Weather", &g_Settings.ThunderWithRain);
     ImGui::Checkbox("Fog, grey sky, no sun with it##Weather", &g_Settings.LookWithRain);
     if (ImGui::Button("New forecast##Weather"))
@@ -5750,7 +5751,7 @@ void weather::DrawUI()
     ImGui::ItemTooltip("How much of the ground is puddles. Faith's steps and landings in them are the game's own in water (its "
       "sounds and splashes).");
     if (g_Settings.RandomRain && !SnowChosen())
-      ImGui::TextDisabled("Random rain: the ground %.0f %% as wet as Wetness, the puddles %.0f %% of Puddles (as its rain has "
+      ImGui::TextDisabled("Random rain: the ground %.0f %% as wet as Wetness, the puddles %.0f %% of Puddles\n(as its rain has "
         "made them; they dry after it)", 100.f * g_GroundWet, 100.f * g_PuddleFill);
     wetChanged |= ImGui::SliderFloat("Puddle size##Weather", &g_Wet.PuddleSize, 0.5f, 10.f, "%.1f m");
     wetChanged |= ImGui::SliderFloat("Reflections##Weather", &g_Wet.Reflections, 0.f, 1.f, "%.2f");
@@ -5832,7 +5833,7 @@ void weather::DrawSnowUI()
   if (g_Settings.RandomSnow)
   {
     ImGui::Indent();
-    ImGui::SliderFloat("How much of the day it snows##Snow", &g_Settings.SnowChance, 0.05f, 0.9f, "%.2f");
+    ImGui::SliderFloat("How much of a day it snows##Snow", &g_Settings.SnowChance, 0.05f, 0.9f, "%.2f");
     ImGui::Checkbox("Fog, grey sky, no sun with it##Snow", &g_Settings.SnowLookWithSnow);
     if (ImGui::Button("New forecast##Snow"))
     {

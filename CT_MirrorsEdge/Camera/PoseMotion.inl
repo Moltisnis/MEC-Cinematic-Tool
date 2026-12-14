@@ -8,8 +8,18 @@
 // "do all" (suggestions 3, 4, 7, 8, 9 here). None of these change the pose as edited (h.Turn, h.Move: what the dots,
 // the rings, Undo and the keyframes have); they're laid over it like the idle movement: the dots don't show them.
 
-  const float LooseSecondsPerStep = 0.02f;    // loose timing at 1: each joint above the spine's first this much later
+  const float LooseSecondsPerStep = 0.04f;    // loose timing at 1: each joint above the spine's first this much later
+  const float KeyStillTurn = 0.5f * KinPi / 180.f, KeyStillMove = 0.001f;   // a bone's keys this near are the same
+  const float RightLateSeconds = 0.08f;       // loose timing at 1, Left and right a little apart: the right arm this much more
+  const double LooseShareMost = 0.25;         // a bone's delay: at most this share of its two nearest keys' time apart
+  const double BreathSeconds = 4.0;           // a breath (a loop: a whole number of them, none under 2.5 s)
+  const double BreathIn = 0.4;                // the share of a breath taken breathing in
+  const float BreathChestDegrees = 3.f;       // Breathing at 1: the spine's bend back from out to in (the neck and head
+  const float BreathShoulderDegrees = 3.f;    // turned back as much), and each collarbone's rise
+  const double DriftHz = 0.25, DriftHz2 = 0.6;   // Drift's two noises (the second half as much)
+  const float DriftStillSpeed = 90.f * KinPi / 180.f;   // radians a second: a bone its keys turn this fast drifts none
   const float MotionFadeSeconds = 0.25f;      // the playing layers fade in and out this fast (real time)
+  const double DriftSpeedSeconds = 0.01;      // drift: a bone's keyed turning speed measured over this much of the keys' time
   const float FootStillDistance = 0.03f;      // m: a foot this near its place at the keys either side (and turned
   const float FootStillTurn = 10.f * KinPi / 180.f;   // less than this) is meant to stand: it's kept there between them
   const double FootLockShortest = 0.05;       // s: keys nearer than this aren't a stand
@@ -26,17 +36,20 @@
   // ---- Poses at other times: the keyframes sampled (no layers) ----
 
   // A bone's edit at a keyframe time: its keys there (laid: keyframes laid in over h.Keys for some bones, the changes
-  // that will be keyframed, KinTrail; null: h.Keys alone), or the edit it has now (no keys)
+  // that will be keyframed, KinTrail; &h.TailKeys, &h.FootKeys: those alone, the layers' keys as they settle or stop,
+  // Foot lock's as last read; null: h.Keys alone), or the edit it has now (no keys)
   void EditAtIn(Held const& h, pose_keys::Anim const* laid, int bone, double time, float* turn, float* move)
   {
+    bool own = laid == &h.TailKeys || laid == &h.FootKeys;
+    pose_keys::Anim const& keys = own ? *laid : h.Keys;
     pose_keys::Channel const* c = nullptr;
-    if (h.Keys.On)
+    if (own || h.Keys.On)
     {
       c = laid ? pose_keys::Find(*laid, bone) : nullptr;
-      if (!c)
+      if (!c && !own)
         c = pose_keys::Find(h.Keys, bone);
     }
-    if (!c || !pose_keys::Sample(*c, time, turn, move, h.Keys.Loop ? h.Keys.Length : 0.0))
+    if (!c || !pose_keys::Sample(*c, time, turn, move, keys.Loop ? keys.Length : 0.0))
     {
       memcpy(turn, h.Turn[bone], 4 * sizeof(float));
       memcpy(move, h.Move[bone], 3 * sizeof(float));
@@ -92,6 +105,30 @@
     PlaceAtIn(h, nullptr, bone, time, frame, out);
   }
 
+  // A bone's pose as edited now (h.Turn, h.Move: no keys, layers or idle movement), from the held root down (frame: as
+  // PlaceAtIn)
+  void PlaceEdited(Held const& h, int bone, float const* frame, float* out)
+  {
+    int path[64];
+    int count = 0;
+    for (int i = bone; i >= 0 && i < h.Bones && count < 64 && h.InHeld[i]; i = h.Parents[i])
+    {
+      path[count++] = i;
+      if (i == h.Root)
+        break;
+    }
+    float world[FloatsPerBone];
+    memcpy(world, frame, sizeof(world));
+    for (int n = count - 1; n >= 0; --n)
+    {
+      float local[FloatsPerBone], next[FloatsPerBone];
+      EditedLocal(h, path[n], local);
+      Compose(world, local, next);
+      memcpy(world, next, sizeof(world));
+    }
+    memcpy(out, world, sizeof(world));
+  }
+
   // Every held bone's pose at a keyframe time (frame: the held root's parent's; laid: as EditAtIn)
   void PoseAtIn(Held const& h, pose_keys::Anim const* laid, double time, float const* frame, float (*out)[FloatsPerBone])
   {
@@ -136,42 +173,304 @@
 
   // ---- The layers ----
 
-  // 1 while the keyframes' time moves (played), eased to 0 when it stops (real time); the springs start afresh at 0
+  // The layers' time: the playhead; while a play's end settles, past where it ended, and where they stopped once
+  // stopped (KeepKeys, StopLayers)
+  double LayerTime(Held const& h)
+  {
+    return h.KeysTailOn ? h.KeysTailAt + h.KeysTail : h.Keys.Time;
+  }
+
+  // The layers loop with their keyframes (while a play's end settles or they stop: the keys as they were; a play's end
+  // didn't loop)
+  bool LayersLoop(Held const& h)
+  {
+    pose_keys::Anim const& keys = h.KeysTailOn ? h.TailKeys : h.Keys;
+    return keys.Loop && keys.Length > 0.0;
+  }
+
+  // The keyframes' time is the Timeline window's playhead previewing or a paused track's (dragged, not played): a
+  // scrub, not a play
+  bool KeysScrubbed(Held const& h)
+  {
+    return (g_TrackPreview || g_TrackPaused) && (h.Keys.Clock == pose_keys::Clock_Track ||
+      (h.Keys.Clock == pose_keys::Clock_Clip && h.Clip.Clock == ClipTrackTime));
+  }
+
+  // 1 while the keyframes' time moves (played, not scrubbed) or a play's end settles, eased to 0 when it stops (real
+  // time); the springs start afresh at 0. A play under stopped layers waits for them to fade, then starts afresh
   void UpdateMotionWeight(Held& h)
   {
-    bool moving = h.Keys.On && PlayingKeys(h) && h.KeysTimeMoved;
+    bool moving = (!h.KeysTailOn && h.Keys.On && PlayingKeys(h) && h.KeysTimeMoved && !KeysScrubbed(h)) ||
+      (h.KeysTailOn && !h.KeysTailFrozen && h.KeysDt > 0.0);
+    h.MotionRising = moving;
     float step = (float)g_ClipRealDt / MotionFadeSeconds;
     float weight = h.MotionWeight + (moving ? step : -step);
     h.MotionWeight = !(weight > 0.f) ? 0.f : (weight > 1.f ? 1.f : weight);
     if (h.MotionWeight <= 0.f)
+    {
       for (int i = 0; i < h.Bones; ++i)
         h.SpringOk[i] = false;
+      h.KeysTailOn = false;
+    }
+    if (!h.KeysTailOn && !h.TailKeys.Channels.empty())
+      h.TailKeys = pose_keys::Anim();
+    // Foot lock's own (FootLock): the same while the keys play, but the layers stopping doesn't take it (an edit eases
+    // a foot's stand itself)
+    bool footMoving = h.Keys.On && !h.Keys.Channels.empty() && PlayingKeys(h) && h.KeysTimeMoved && !KeysScrubbed(h);
+    float foot = h.FootWeight + (footMoving ? step : -step);
+    h.FootWeight = !(foot > 0.f) ? 0.f : (foot > 1.f ? 1.f : foot);
+  }
+
+  // The upper body's parts (soft stops, drift)
+  enum { Part_None = 0, Part_Spine, Part_Neck, Part_Head, Part_Collar, Part_UpperArm, Part_ForeArm, Part_Hand, Part_Finger };
+  int PartOf(Held const& h, int bone)
+  {
+    KinRig const& k = h.Kin;
+    if (k.Steps[bone] == 0 || h.Face[bone] || h.Helper[bone])
+      return Part_None;
+    if (h.Finger[bone])
+      return Part_Finger;
+    if (bone == k.Head)
+      return Part_Head;
+    int arm = k.Arm[bone];
+    if (arm >= 0)
+    {
+      KinLimb const& l = k.Limbs[arm];
+      return bone == l.End ? Part_Hand : bone == l.Mid ? Part_ForeArm : bone == l.Upper ? Part_UpperArm :
+        bone == l.Collar ? Part_Collar : Part_None;
+    }
+    for (int n = 0; n < k.NeckCount; ++n)
+      if (bone == k.Neck[n])
+        return Part_Neck;
+    for (int n = 1; n < k.SpineCount; ++n)
+      if (bone == k.Spine[n])
+        return Part_Spine;
+    return Part_None;
+  }
+
+  bool KeysAround(Held const& h, pose_keys::Anim const& keys, int bone, double t, double& before, double& after);
+
+  // Any of the playing layers asked for (Soft stops, Loose timing, Breathing, Drift): only then is a hand that stays
+  // put kept there
+  bool LayersAsked()
+  {
+    return g_SoftStops > 0.f || g_LooseTiming > 0.f || g_Breathing > 0.f || g_Drift > 0.f;
+  }
+
+  // A hand that stays put while its body moves (on a rail, on a wall): in the same place at the keyframes either side
+  // of the playhead (past the last: its last two), a bone above it keyed differently there. Its arm keeps its time and
+  // stops dead (no loose timing, no soft stop) and HandLock keeps it there. An arm that only holds its pose isn't one
+  // (it settles).
+  bool ArmStill(Held const& h, int limb)
+  {
+    KinLimb const& l = h.Kin.Limbs[limb];
+    if (l.Upper < 0 || l.End < 0)
+      return false;
+    double t = h.Keys.Time, last = -1.0;
+    for (int i = l.End; i >= 0 && i < h.Bones && h.InHeld[i]; i = h.Parents[i])
+    {
+      pose_keys::Channel const* c = pose_keys::Find(h.Keys, i);
+      if (c && !c->Keys.empty())
+        last = (std::max)(last, c->Keys.back().Time);
+      if (i == h.Root)
+        break;
+    }
+    if (last >= 0.0 && t >= last)
+      t = last - 2.0 * pose_keys::TimeEpsilon;
+    double t0 = 0.0, t1 = 0.0;
+    if (!KeysAround(h, h.Keys, l.End, t, t0, t1))
+      return false;
+    float frame[FloatsPerBone] = { 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f }, a[FloatsPerBone], b[FloatsPerBone];
+    PlaceAt(h, l.End, t0, frame, a);
+    PlaceAt(h, l.End, t1, frame, b);
+    if (Distance3(a, b) > FootStillDistance ||
+        fabsf(a[4] * b[4] + a[5] * b[5] + a[6] * b[6] + a[7] * b[7]) < cosf(0.5f * FootStillTurn))
+      return false;
+    for (int i = h.Parents[l.End]; i >= 0 && i < h.Bones && h.InHeld[i]; i = h.Parents[i])
+    {
+      pose_keys::Channel const* c = pose_keys::Find(h.Keys, i);
+      float q0[4], m0[3], q1[4], m1[3];
+      if (c && pose_keys::Sample(*c, t0, q0, m0) && pose_keys::Sample(*c, t1, q1, m1) &&
+          (fabsf(q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3]) < cosf(0.5f * KeyStillTurn) ||
+           Distance3(m0, m1) > KeyStillMove))
+        return true;
+      if (i == h.Root)
+        break;
+    }
+    return false;
+  }
+
+  const int CarrySegUnknown = -3;
+
+  // The key at or before t in a channel (-1: before its first)
+  int SegmentAt(pose_keys::Channel const& c, double t)
+  {
+    std::vector<pose_keys::Key>::const_iterator it = std::upper_bound(c.Keys.begin(), c.Keys.end(), t,
+      [](double value, pose_keys::Key const& key) { return value < key.Time; });
+    return (int)(it - c.Keys.begin()) - 1;
+  }
+
+  // Keys s and s + 1 a move: not a Hold, not the same (within StillTurn and StillMove, as soft stops' rests)
+  bool MoveSegment(pose_keys::Channel const& c, int s)
+  {
+    if (s < 0 || s + 1 >= (int)c.Keys.size() || c.Keys[(size_t)s].Ease == pose_keys::Ease_Hold)
+      return false;
+    pose_keys::Key const& a = c.Keys[(size_t)s];
+    pose_keys::Key const& b = c.Keys[(size_t)s + 1];
+    double dot = fabs((double)a.Turn[0] * b.Turn[0] + (double)a.Turn[1] * b.Turn[1] + (double)a.Turn[2] * b.Turn[2] +
+      (double)a.Turn[3] * b.Turn[3]);
+    if (dot < cos(0.5 * pose_keys::StillTurn))
+      return true;
+    for (int n = 0; n < 3; ++n)
+      if (fabs((double)a.Move[n] - b.Move[n]) > pose_keys::StillMove)
+        return true;
+    return false;
+  }
+
+  // Soft stops: a part's carry past its stops and how soon it settles (Soft stops at 0.5: the hands carry 1.2 times
+  // their segment's speed and settle quickest, the spine 0.4 and slowest); half on a bone follow-through springs (it
+  // overshoots by itself); none over a clip or the Animation row. The whole carry: LooseLocal lays it in a move at a
+  // time, as the layers fade and as a hand stays put.
+  void FeelOf(Held const& h, int bone, pose_keys::Feel& feel)
+  {
+    feel = pose_keys::Feel();
+    feel.MoveToo = true;
+    if (!(g_SoftStops > 0.f) || h.Clip.On || AnimRowOn(h))
+      return;
+    static const float Carry[] = { 0.f, 0.4f, 0.6f, 0.8f, 0.6f, 0.9f, 1.f, 1.2f, 1.2f };
+    static const float Settle[] = { 0.1f, 0.14f, 0.11f, 0.1f, 0.12f, 0.11f, 0.09f, 0.07f, 0.06f };
+    int part = PartOf(h, bone);
+    float carry = Carry[part] * 2.f * g_SoftStops;
+    KinRig const& k = h.Kin;
+    if (g_FollowThrough > 0.f && std::find(k.Sprung, k.Sprung + k.SprungCount, bone) != k.Sprung + k.SprungCount)
+      carry *= 0.5f;
+    feel.Carry = carry;
+    feel.Settle = Settle[part];
   }
 
   // Loose timing: a bone of the upper body from its keyframes a moment before the playhead, more the farther it is
   // from the spine's first bone (the chest leads, the head and arms come a little later, the hands later still; the
-  // legs and the Hips never: the feet stay on their keys). False: not for this bone now.
-  bool LooseLocal(Held const& h, int bone, float* local, float* turn)
+  // legs and the Hips never: the feet stay on their keys), the right arm a little more (SidesApart); not the face, nor
+  // an arm whose hand stays put (ArmLooseShare). With the soft stops' settle (FeelOf), laid in a move at a time: a move
+  // under way as the layers start keeps none, so nothing runs back. Looped or not eased as Loop changes
+  // (LoopLifeWeight). A play's end settling, or the layers stopped mid-play (keys off, keyframes changed): from the
+  // keys as they were (TailKeys), what the layers add to them there laid over the pose as it is (an edit, a new time
+  // or a play shows at once; what they add fades with them). fade: the layers' weight over the last frame's while they
+  // fade. False: not for this bone now.
+  bool LooseLocal(Held& h, int bone, float* local, float* turn, float fade)
   {
-    if (!(h.MotionWeight > 0.f) || !(g_LooseTiming > 0.f) || !h.Keys.On || h.Kin.Steps[bone] == 0)
+    KinRig const& k = h.Kin;
+    if (!(h.MotionWeight > 0.f) || (!h.Keys.On && !h.KeysTailOn) || k.Steps[bone] == 0)
       return false;
-    pose_keys::Channel const* c = pose_keys::Find(h.Keys, bone);
+    pose_keys::Channel const* c = pose_keys::Find(h.KeysTailOn ? h.TailKeys : h.Keys, bone);
     if (!c)
-      return false;
-    double delay = (double)g_LooseTiming * LooseSecondsPerStep * h.Kin.Steps[bone] * h.MotionWeight;
-    double length = h.Keys.Length, t = h.Keys.Time - delay;
-    if (h.Keys.Loop && length > 0.0)
     {
-      t = fmod(t, length);
-      if (t < 0.0)
-        t += length;
-    }
-    else if (t < 0.0)
-      t = 0.0;
-    float move[3];
-    if (!pose_keys::Sample(*c, t, turn, move, h.Keys.Loop ? length : 0.0))
+      h.CarrySeg[bone] = CarrySegUnknown;
+      h.CarryNow[bone] = 0.f;
       return false;
-    QNorm(turn);
+    }
+    int arm = k.Arm[bone];
+    float free = arm >= 0 ? 1.f - h.ArmStillWeight[arm] : 1.f;
+    float share = arm >= 0 ? h.ArmLooseShare[arm] : h.LooseShare;
+    double delay = 0.0;
+    if (g_LooseTiming > 0.f && !h.Face[bone] && share > 0.f)
+    {
+      delay = (double)g_LooseTiming * (LooseSecondsPerStep * k.Steps[bone] + (g_SidesApart && arm == Limb_RightArm ?
+        RightLateSeconds : 0.f));
+      double nearest = 1e9;
+      for (size_t n = 1; n < c->Keys.size(); ++n)
+        nearest = (std::min)(nearest, c->Keys[n].Time - c->Keys[n - 1].Time);
+      delay = (std::min)(delay, LooseShareMost * nearest) * share;
+    }
+    pose_keys::Feel feel;
+    FeelOf(h, bone, feel);
+    bool loop = LayersLoop(h);
+    double length = (h.KeysTailOn ? h.TailKeys : h.Keys).Length;
+    // (a time on the keys: wrapped as they loop, a loop's end kept as its end; wrapped past a play's end: its end)
+    auto timeIn = [&](double at, bool wrap)
+    {
+      if (wrap && at > length)
+        return h.KeysTailOn ? length : fmod(at, length);
+      if (wrap && at < 0.0)
+        return fmod(at, length) + length;
+      return at < 0.0 ? 0.0 : at;
+    };
+    double t = timeIn(LayerTime(h) - delay, loop);
+    // The carry: what it was (none as the layers start), all of it from the start of a move, fading with the layers;
+    // less as the hand stays put
+    int seg = SegmentAt(*c, t);
+    if (h.CarrySeg[bone] == CarrySegUnknown)
+      h.CarrySeg[bone] = SegmentAt(*c, t - h.KeysDt - 1e-9);   // (a move that starts this frame gets it all)
+    bool fresh = seg != h.CarrySeg[bone] && MoveSegment(*c, seg);
+    float carry = fresh ? feel.Carry * (h.MotionRising ? 1.f : h.MotionWeight) : h.CarryNow[bone] * fade;
+    carry = (std::min)(carry, feel.Carry);
+    h.CarryNow[bone] = carry;
+    h.CarrySeg[bone] = seg;
+    // (shown as its share of what the whole carry adds: the same fade each frame, past the carry's own caps)
+    float shown = feel.Carry > 0.f ? carry / feel.Carry * free : 0.f;
+    if (!(delay > 0.0) && !(shown > 0.f))
+      return false;
+    if (!(shown > 0.f))
+      feel.Carry = 0.f;
+    double now = LayerTime(h), raw = now - delay;
+    auto sampleAt = [&](bool looping, float* q, float* m)
+    {
+      double at = timeIn(raw, looping || (loop && h.KeysWrapped));   // (not looped: wrapped as the playhead did)
+      if (!pose_keys::SampleFeel(*c, at, q, m, looping ? length : 0.0, feel))
+        return false;
+      QNorm(q);
+      if (shown > 0.f && shown < 1.f)
+      {
+        pose_keys::Feel plain = feel;
+        plain.Carry = 0.f;
+        float plainTurn[4], plainMove[3], blended[4];
+        if (pose_keys::SampleFeel(*c, at, plainTurn, plainMove, looping ? length : 0.0, plain))
+        {
+          QNorm(plainTurn);
+          QSlerp(plainTurn, q, shown, blended);
+          QNorm(blended);
+          memcpy(q, blended, sizeof(blended));
+          for (int n = 0; n < 3; ++n)
+            m[n] = plainMove[n] + (m[n] - plainMove[n]) * shown;
+        }
+      }
+      return true;
+    };
+    // (a loop's last key keeps no room to settle: the two eased as Loop changes, no jump)
+    float looped = length > 0.0 ? (h.LoopLifeWeight > 1.f ? 1.f : (h.LoopLifeWeight > 0.f ? h.LoopLifeWeight : 0.f)) : 0.f;
+    float move[3];
+    if (!sampleAt(looped >= 1.f, turn, move))
+      return false;
+    if (looped > 0.f && looped < 1.f)
+    {
+      float loopTurn[4], loopMove[3], blended[4];
+      if (sampleAt(true, loopTurn, loopMove))
+      {
+        QSlerp(turn, loopTurn, looped, blended);
+        QNorm(blended);
+        memcpy(turn, blended, sizeof(blended));
+        for (int n = 0; n < 3; ++n)
+          move[n] += (loopMove[n] - move[n]) * looped;
+      }
+    }
+    if (h.KeysTailOn)
+    {
+      // (the keys there as the pose was made from them: what the layers add, turned in the parent's frame)
+      float plainTurn[4], plainMove[3], inverse[4], added[4], edit[4];
+      if (pose_keys::Sample(*c, now, plainTurn, plainMove, h.TailKeys.Loop ? length : 0.0))
+      {
+        QNorm(plainTurn);
+        QConj(plainTurn, inverse);
+        QMul(turn, inverse, added);
+        QNorm(added);
+        memcpy(edit, h.Turn[bone], sizeof(edit));
+        QNorm(edit);
+        QMul(added, edit, turn);
+        QNorm(turn);
+        for (int n = 0; n < 3; ++n)
+          move[n] = h.Move[bone][n] + (move[n] - plainMove[n]);
+      }
+    }
     float limit = MoveLimit(h, bone);
     for (int k = 0; k < 3; ++k)
       move[k] = !std::isfinite(move[k]) ? 0.f : (move[k] < -limit ? -limit : (move[k] > limit ? limit : move[k]));
@@ -235,14 +534,14 @@
     }
   }
 
-  // The latest key time at or before t, and the first after it, of the bones that place a bone (it and those above it
-  // to the held root). False: none on a side, or they're nearer than FootLockShortest.
-  bool KeysAround(Held const& h, int bone, double t, double& before, double& after)
+  // The latest key time at or before t, and the first after it, in keys, of the bones that place a bone (it and those
+  // above it to the held root). False: none on a side, or they're nearer than FootLockShortest.
+  bool KeysAround(Held const& h, pose_keys::Anim const& keys, int bone, double t, double& before, double& after)
   {
     bool b = false, a = false;
     for (int i = bone; i >= 0 && i < h.Bones && h.InHeld[i]; i = h.Parents[i])
     {
-      pose_keys::Channel const* c = pose_keys::Find(h.Keys, i);
+      pose_keys::Channel const* c = pose_keys::Find(keys, i);
       if (c && !c->Keys.empty())
       {
         std::vector<pose_keys::Key>::const_iterator it = std::upper_bound(c->Keys.begin(), c->Keys.end(), t,
@@ -268,66 +567,288 @@
     return a && b && after - before > FootLockShortest;
   }
 
-  // Feet stay put between keys: a foot as good as still at the keys either side of the playhead (FootStillDistance,
-  // FootStillTurn: it's meant to stand) is kept on the line between those two places while the keyframes play, its leg
-  // bent to it (its own bend plane kept, the knee's limits); eased in after the first key and out before the second
-  // (FootLockEase: what else moves the foot, the idle movement, doesn't jump at the keys); not with a clip on (the pose
-  // under the keys moves)
+  // A foot's stand at t in keys (laid: as PlaceAtIn): a foot as good as still at the keys either side of t
+  // (FootStillDistance, FootStillTurn: it's meant to stand), its place and turn on the line between those two; how far
+  // it's in (0: none): eased in after the first key and out before the second (FootLockEase: what else moves the foot,
+  // the idle movement, doesn't jump at the keys) unless the stretch before or after stands too (a foot standing over
+  // several keys doesn't dip at them)
+  float FootStand(Held const& h, pose_keys::Anim const& keys, pose_keys::Anim const* laid, int foot, double t,
+    float const* frame, float* place, float* turn)
+  {
+    double t0 = 0.0, t1 = 0.0;
+    if (!KeysAround(h, keys, foot, t, t0, t1) || !(t >= t0 && t <= t1))
+      return 0.f;
+    float a[FloatsPerBone], b[FloatsPerBone];
+    PlaceAtIn(h, laid, foot, t0, frame, a);
+    PlaceAtIn(h, laid, foot, t1, frame, b);
+    float dot = fabsf(a[4] * b[4] + a[5] * b[5] + a[6] * b[6] + a[7] * b[7]);
+    if (Distance3(a, b) > FootStillDistance || dot < cosf(0.5f * FootStillTurn))
+      return 0.f;
+    float s = (float)((t - t0) / (t1 - t0));
+    for (int k = 0; k < 3; ++k)
+      place[k] = a[k] + (b[k] - a[k]) * s;
+    QSlerp(a + 4, b + 4, s, turn);
+    auto stands = [&](double at)
+    {
+      double s0 = 0.0, s1 = 0.0;
+      if (!KeysAround(h, keys, foot, at, s0, s1))
+        return false;
+      float p0[FloatsPerBone], p1[FloatsPerBone];
+      PlaceAtIn(h, laid, foot, s0, frame, p0);
+      PlaceAtIn(h, laid, foot, s1, frame, p1);
+      return Distance3(p0, p1) <= FootStillDistance &&
+        fabsf(p0[4] * p1[4] + p0[5] * p1[5] + p0[6] * p1[6] + p0[7] * p1[7]) >= cosf(0.5f * FootStillTurn);
+    };
+    double ease = (std::min)(FootLockEase, 0.25 * (t1 - t0));
+    auto ramp = [&](double gone)
+    {
+      double e = gone / ease;
+      return e >= 1.0 ? 1.0 : (e <= 0.0 ? 0.0 : e * e * (3.0 - 2.0 * e));
+    };
+    double inStart = t - t0 >= ease || stands(t0 - 2.0 * pose_keys::TimeEpsilon) ? 1.0 : ramp(t - t0);
+    double inEnd = t1 - t >= ease || stands(t1 + 2.0 * pose_keys::TimeEpsilon) ? 1.0 : ramp(t1 - t);
+    return (float)(std::min)(inStart, inEnd);
+  }
+
+  // How far a foot's ease from an edit has come (FootBlend, eased): 0 as it was shown, 1 done (or none)
+  float FootEased(Held const& h, int leg)
+  {
+    float x = h.FootBlend[leg];
+    return !(x < 1.f) ? 1.f : (x > 0.f ? x * x * (3.f - 2.f * x) : 0.f);
+  }
+
+  // A foot's stand eased from the one an edit moved it from (FootFrom*); share: the stand's in, then the lock's share
+  // of the stand (FootWeight with it)
+  void FootFromBlend(Held const& h, int leg, float& share, float* place, float* turn)
+  {
+    share = share > 0.f ? h.FootWeight * share : 0.f;
+    float s = FootEased(h, leg);
+    if (!(s < 1.f))
+      return;
+    float from = h.FootFromIn[leg] * (1.f - s), to = share * s, sum = from + to;
+    if (from > 0.f)
+    {
+      for (int k = 0; k < 3; ++k)
+        place[k] = (h.FootFromPlace[leg][k] * from + (to > 0.f ? place[k] * to : 0.f)) / sum;
+      float q[4];
+      if (to > 0.f)
+        QSlerp(h.FootFromTurn[leg], turn, to / sum, q);
+      else
+        memcpy(q, h.FootFromTurn[leg], sizeof(q));
+      memcpy(turn, q, sizeof(q));
+    }
+    share = sum;
+  }
+
+  // Feet stay put between keys while the keyframes play: a foot that stands (FootStand) is kept on its stand's line,
+  // its leg bent to it (its own bend plane kept, the knee's limits), by FootWeight (as the layers', but the layers
+  // stopping doesn't take it); not with a clip on (the pose under the keys moves). An edit that moves where a foot
+  // stands, or starts or ends its stand, eases it from the stand as shown (MotionFadeSeconds), to its end even as
+  // FootWeight runs out; an edit whose keys move the foot but not its stand while that runs eases on from the foot as
+  // shown. A time set between frames (Undo of a load, the Pose timeline, a frame step) shows at once, the foot with
+  // the pose (a running ease ends). Keys off or all removed: what it added to the keys as last read, over the foot as
+  // edited now (the idle movement still held off), fading.
   void FootLock(Held& h, float (*locals)[FloatsPerBone], float const* frame, float (*world)[FloatsPerBone])
   {
-    if (!g_FootLock || !(h.MotionWeight > 0.f) || h.Clip.On || !h.Keys.On)
+    bool live = h.Keys.On && !h.Keys.Channels.empty();
+    bool easing = h.FootBlend[0] < 1.f || h.FootBlend[1] < 1.f;
+    if (!g_FootLock || !(h.FootWeight > 0.f || easing) || h.Clip.On || AnimRowOn(h) || (!live && !h.FootKeysOk))
+    {
+      if (h.FootKeysOk)
+        h.FootKeys = pose_keys::Anim();
+      h.FootKeysOk = h.FootRawOk[0] = h.FootRawOk[1] = false;
+      h.FootBlend[0] = h.FootBlend[1] = 1.f;
       return;
-    double t = h.Keys.Time;
+    }
+    bool changed = live && (!h.FootKeysOk || h.Keys.Revision != h.FootRevision);
+    bool atOnce = live && h.FootKeysOk && h.FootTime != h.KeysTimeBefore;
+    if (atOnce)
+      h.FootBlend[0] = h.FootBlend[1] = 1.f;
+    bool wasRead = changed && h.FootKeysOk && !atOnce;   // (FootKeys: the keys before the change)
+    if (live)
+      h.FootTime = h.Keys.Time;
+    double t = h.FootTime;
+    pose_keys::Anim const& keys = live ? h.Keys : h.FootKeys;
+    pose_keys::Anim const* laid = live ? nullptr : &h.FootKeys;
+    float step = (float)g_ClipRealDt / MotionFadeSeconds;
     for (int l = Limb_LeftLeg; l <= Limb_RightLeg; ++l)
     {
       KinLimb const& limb = h.Kin.Limbs[l];
-      double t0 = 0.0, t1 = 0.0;
-      if (limb.Upper < 0 || !KeysAround(h, limb.End, t, t0, t1) || !(t >= t0 && t <= t1))
-        continue;
-      float a[FloatsPerBone], b[FloatsPerBone];
-      PlaceAt(h, limb.End, t0, frame, a);
-      PlaceAt(h, limb.End, t1, frame, b);
-      float dot = fabsf(a[4] * b[4] + a[5] * b[5] + a[6] * b[6] + a[7] * b[7]);
-      if (Distance3(a, b) > FootStillDistance || dot < cosf(0.5f * FootStillTurn))
-        continue;
-      float s = (float)((t - t0) / (t1 - t0));
-      float place[3], turn[4];
-      for (int k = 0; k < 3; ++k)
-        place[k] = a[k] + (b[k] - a[k]) * s;
-      QSlerp(a + 4, b + 4, s, turn);
-      // Eased in after t0 unless the stretch before it stands too, out before t1 unless the one after does (a foot
-      // standing over several keys doesn't dip at them)
-      auto stands = [&](double at)
+      int leg = l - Limb_LeftLeg;
+      if (limb.Upper < 0)
       {
-        double s0 = 0.0, s1 = 0.0;
-        if (!KeysAround(h, limb.End, at, s0, s1))
-          return false;
-        float p0[FloatsPerBone], p1[FloatsPerBone];
-        PlaceAt(h, limb.End, s0, frame, p0);
-        PlaceAt(h, limb.End, s1, frame, p1);
-        return Distance3(p0, p1) <= FootStillDistance &&
-          fabsf(p0[4] * p1[4] + p0[5] * p1[5] + p0[6] * p1[6] + p0[7] * p1[7]) >= cosf(0.5f * FootStillTurn);
-      };
-      double ease = (std::min)(FootLockEase, 0.25 * (t1 - t0));
-      auto ramp = [&](double gone)
-      {
-        double e = gone / ease;
-        return e >= 1.0 ? 1.0 : (e <= 0.0 ? 0.0 : e * e * (3.0 - 2.0 * e));
-      };
-      double inStart = t - t0 >= ease || stands(t0 - 2.0 * pose_keys::TimeEpsilon) ? 1.0 : ramp(t - t0);
-      double inEnd = t1 - t >= ease || stands(t1 + 2.0 * pose_keys::TimeEpsilon) ? 1.0 : ramp(t1 - t);
-      float in = (float)(std::min)(inStart, inEnd);
-      float weight = h.MotionWeight * in;
-      if (!(weight > 0.f))
+        h.FootRawOk[leg] = false;
         continue;
+      }
+      float place[3] = { 0.f, 0.f, 0.f }, turn[4] = { 0.f, 0.f, 0.f, 1.f };
+      float in = FootStand(h, keys, laid, limb.End, t, frame, place, turn), loose = 0.f, keptGap = 0.f;
+      bool started = false;
+      if (in > 0.f && !live)
+      {
+        float keyed[FloatsPerBone], edited[FloatsPerBone], inverse[4], add[4];
+        PlaceAtIn(h, laid, limb.End, t, frame, keyed);
+        PlaceEdited(h, limb.End, frame, edited);
+        QNorm(keyed + 4);
+        QNorm(edited + 4);
+        for (int k = 0; k < 3; ++k)
+          place[k] = edited[k] + (place[k] - keyed[k]);
+        QConj(keyed + 4, inverse);
+        QMul(turn, inverse, add);
+        QMul(add, edited + 4, turn);
+        QNorm(turn);
+      }
+      if (wasRead)
+      {
+        float was[3] = { 0.f, 0.f, 0.f }, wasTurn[4] = { 0.f, 0.f, 0.f, 1.f };
+        float wasIn = FootStand(h, h.FootKeys, &h.FootKeys, limb.End, t, frame, was, wasTurn);
+        bool moved = fabsf(wasIn - in) > 1e-4f || (in > 0.f && (Distance3(was, place) > 1e-4f ||
+          fabsf(wasTurn[0] * turn[0] + wasTurn[1] * turn[1] + wasTurn[2] * turn[2] + wasTurn[3] * turn[3]) <
+          0.999999f));
+        if (moved)
+        {
+          FootFromBlend(h, leg, wasIn, was, wasTurn);   // (from the stand as shown, its share)
+          started = true;
+          loose = 1.f - wasIn;
+          keptGap = 1.f - FootEased(h, leg);
+          h.FootFromIn[leg] = wasIn;
+          memcpy(h.FootFromPlace[leg], was, sizeof(was));
+          memcpy(h.FootFromTurn[leg], wasTurn, sizeof(wasTurn));
+          h.FootBlend[leg] = 0.f;
+        }
+      }
+      float weight = in;
+      FootFromBlend(h, leg, weight, place, turn);
+      float left = 1.f - FootEased(h, leg);
+      if (h.FootBlend[leg] < 1.f)
+        h.FootBlend[leg] = (std::min)(1.f, h.FootBlend[leg] + step);
+      if (!(weight > 0.f) && !(left > 0.f))
+      {
+        h.FootRawOk[leg] = false;
+        continue;
+      }
       ComposeLocals(h, locals, frame, world);
-      float target[3], targetTurn[4];
-      for (int k = 0; k < 3; ++k)
-        target[k] = world[limb.End][k] + (place[k] - world[limb.End][k]) * weight;
+      if (wasRead && !started && left > 0.f && h.FootRawOk[leg])
+      {
+        float a[FloatsPerBone], b[FloatsPerBone];   // (the foot in the keys before and after: not the idle or the play)
+        PlaceAtIn(h, &h.FootKeys, limb.End, t, frame, a);
+        PlaceAtIn(h, nullptr, limb.End, t, frame, b);
+        QNorm(a + 4);
+        QNorm(b + 4);
+        if (Distance3(a, b) > 1e-4f || fabsf(a[4] * b[4] + a[5] * b[5] + a[6] * b[6] + a[7] * b[7]) < 0.999999f)
+        {
+          started = true;   // (the share the lock doesn't hold, after what's left of the ease's; from the stand as shown)
+          loose = 1.f - weight;
+          keptGap = left;
+          left = 1.f;
+          h.FootFromIn[leg] = weight;
+          memcpy(h.FootFromPlace[leg], place, sizeof(place));
+          memcpy(h.FootFromTurn[leg], turn, sizeof(turn));
+          h.FootBlend[leg] = (std::min)(1.f, step);
+        }
+      }
+      if (started)
+      {
+        // What the edit moved the foot by where the lock didn't hold it (the rest of the leg's change, from the foot
+        // before its lock last frame): eased out with the stand too, so the foot doesn't jump
+        float const identity[4] = { 0.f, 0.f, 0.f, 1.f };
+        float kept[4], part[4] = { 0.f, 0.f, 0.f, 1.f };
+        if (keptGap > 0.f)
+          QSlerp(identity, h.FootGapTurn[leg], keptGap, kept);
+        else
+          memcpy(kept, identity, sizeof(kept));
+        for (int k = 0; k < 3; ++k)
+          h.FootGap[leg][k] = h.FootGap[leg][k] * keptGap +
+            (h.FootRawOk[leg] ? (h.FootRaw[leg][k] - world[limb.End][k]) * loose : 0.f);
+        if (h.FootRawOk[leg])
+        {
+          // (the turn shown before over the one shown now, each with the lock's share of the stand)
+          float was[4], raw[4], wasShown[4], shown[4], inverse[4];
+          memcpy(was, h.FootRaw[leg] + 4, sizeof(was));
+          memcpy(raw, world[limb.End] + 4, sizeof(raw));
+          QNorm(was);
+          QNorm(raw);
+          QSlerp(was, turn, 1.f - loose, wasShown);
+          QSlerp(raw, turn, 1.f - loose, shown);
+          QConj(shown, inverse);
+          QMul(wasShown, inverse, part);
+          QNorm(part);
+        }
+        QMul(kept, part, h.FootGapTurn[leg]);
+        QNorm(h.FootGapTurn[leg]);
+      }
+      memcpy(h.FootRaw[leg], world[limb.End], sizeof(h.FootRaw[leg]));
+      h.FootRawOk[leg] = true;
       float now[4];
       memcpy(now, world[limb.End] + 4, sizeof(now));
       QNorm(now);
+      float target[3], targetTurn[4];
+      for (int k = 0; k < 3; ++k)
+        target[k] = world[limb.End][k] + (place[k] - world[limb.End][k]) * weight + h.FootGap[leg][k] * left;
       QSlerp(now, turn, weight, targetTurn);
+      if (left > 0.f)
+      {
+        float const identity[4] = { 0.f, 0.f, 0.f, 1.f };
+        float gap[4], q[4];
+        QSlerp(identity, h.FootGapTurn[leg], left, gap);
+        QMul(gap, targetTurn, q);
+        QNorm(q);
+        memcpy(targetTurn, q, sizeof(q));
+      }
+      if (Distance3(world[limb.End], target) > HoldSlack)
+      {
+        float hinge[3];
+        bool hingeOk = g_JointHinges && LimbHingeWorld(limb, world, hinge);
+        LimbSolve solve;
+        SolveTwo(world[limb.Upper], world[limb.Mid], world[limb.End], target, hingeOk ? hinge : nullptr, false,
+          g_JointHinges, solve);
+        TurnLocal(h, limb.Upper, solve.TurnA, locals, world, frame);
+        ComposeLocals(h, locals, frame, world);
+        TurnLocal(h, limb.Mid, solve.TurnB, locals, world, frame);
+        ComposeLocals(h, locals, frame, world);
+      }
+      float inverse[4], q[4];
+      memcpy(now, world[limb.End] + 4, sizeof(now));
+      QNorm(now);
+      QConj(now, inverse);
+      QMul(targetTurn, inverse, q);
+      QNorm(q);
+      TurnLocal(h, limb.End, q, locals, world, frame);
+    }
+    if (changed)
+    {
+      h.FootKeys = h.Keys;
+      h.FootRevision = h.Keys.Revision;
+      h.FootKeysOk = true;
+    }
+  }
+
+  // A hand that stays put (ArmStill, by ArmStillWeight) kept at its keyed place and turn while the layers move the body
+  // above it (the spine's loose timing and soft stops, breathing, drift, the springs): its arm bent to it as FootLock
+  // bends a leg; not with a clip on (the pose under the keys moves). While a play's end settles or the layers stop: the
+  // hand as edited now, as it fades.
+  void HandLock(Held& h, float (*locals)[FloatsPerBone], float const* frame, float (*world)[FloatsPerBone])
+  {
+    if (!(h.MotionWeight > 0.f) || h.Clip.On || AnimRowOn(h))
+      return;
+    for (int l = Limb_LeftArm; l <= Limb_RightArm; ++l)
+    {
+      KinLimb const& limb = h.Kin.Limbs[l];
+      float weight = h.MotionWeight * h.ArmStillWeight[l];
+      if (!(weight > 0.f) || limb.Upper < 0 || limb.Mid < 0 || limb.End < 0)
+        continue;
+      float place[FloatsPerBone];
+      if (h.KeysTailOn)
+        PlaceEdited(h, limb.End, frame, place);
+      else
+        PlaceAt(h, limb.End, h.Keys.Time, frame, place);
+      ComposeLocals(h, locals, frame, world);
+      float target[3], targetTurn[4], now[4];
+      for (int k = 0; k < 3; ++k)
+        target[k] = world[limb.End][k] + (place[k] - world[limb.End][k]) * weight;
+      memcpy(now, world[limb.End] + 4, sizeof(now));
+      QNorm(now);
+      QNorm(place + 4);
+      QSlerp(now, place + 4, weight, targetTurn);
       if (Distance3(world[limb.End], target) > HoldSlack)
       {
         float hinge[3];
@@ -434,7 +955,7 @@
     }
     float target[3];
     bool targetOk = false;
-    if (can && h.LookMode == Look_Camera)
+    if (can && h.LookMode == Look_Camera && !pose_view::SeesThrough(h.Id))   // (seen through: the camera is its eyes)
     {
       std::lock_guard<std::mutex> lock(g_ViewMutex);
       if (g_View.Ok)
@@ -603,6 +1124,181 @@
     }
   }
 
+  // Drift's noise: about -1 to 1, smooth, cells a second; on a loop a whole number of cells a loop (no jump at the wrap)
+  float DriftGradient(unsigned seed, long long cell)
+  {
+    unsigned v = seed * 0x9E3779B1u ^ (unsigned)cell * 0x85EBCA77u ^ (unsigned)(cell >> 32) * 0xC2B2AE3Du;
+    v ^= v >> 15;
+    v *= 0x2C1B3C6Du;
+    v ^= v >> 12;
+    v *= 0x297A2D39u;
+    v ^= v >> 15;
+    return (float)(v & 0xFFFFu) / 32767.5f - 1.f;
+  }
+  float DriftNoise(unsigned seed, double t, double length, bool loop, double hz)
+  {
+    double cells = loop ? (std::max)(1.0, floor(length * hz + 0.5)) : 0.0;
+    // (each its own place in the noise: a short loop's one cell isn't one rhythm for the whole body)
+    double phase = (DriftGradient(seed ^ 0x2545F491u, 0) + 1.0) * 0.5 * (loop ? cells : 1.0);
+    double x = (loop ? t / length * cells : t * hz) + phase;
+    double cell = floor(x);
+    float f = (float)(x - cell);
+    long long c0 = (long long)cell, c1 = c0 + 1;
+    if (loop)
+    {
+      long long n = (long long)cells;
+      c0 = ((c0 % n) + n) % n;
+      c1 = ((c1 % n) + n) % n;
+    }
+    float fade = f * f * f * (f * (f * 6.f - 15.f) + 10.f);
+    return 2.f * (DriftGradient(seed, c0) * f * (1.f - fade) + DriftGradient(seed, c1) * (f - 1.f) * fade);
+  }
+
+  // Alive in holds: while the keyframes play (and a play's end settles), the spine bends back a little with each breath
+  // and the collarbones rise, the neck and head turned back as much (the face keeps its way); the upper body drifts a
+  // little, less where its keys turn it fast. Both repeat with a loop. Not over a clip or the Animation row; no
+  // breathing with Idle movement in or while a voice's living face plays (they breathe already: eased out by
+  // IdleWeight, VoiceBreathWeight), half the drift with Idle movement in.
+  void AddLife(Held const& h, float (*locals)[FloatsPerBone], float const* frame, float (*world)[FloatsPerBone])
+  {
+    KinRig const& k = h.Kin;
+    if (!(h.MotionWeight > 0.f) || h.Clip.On || AnimRowOn(h) || k.SpineCount == 0)
+      return;
+    auto unit = [](float x) { return !(x > 0.f) ? 0.f : (x > 1.f ? 1.f : x); };
+    float idle = h.IdleActive ? unit(h.IdleWeight) : 0.f;
+    float breath = unit(g_Breathing) * h.MotionWeight * (1.f - idle) * (1.f - unit(h.VoiceBreathWeight));
+    float drift = unit(g_Drift) * h.MotionWeight * (1.f - 0.5f * idle);
+    if (!(breath > 0.f) && !(drift > 0.f))
+      return;
+    double t = LayerTime(h), length = (h.KeysTailOn ? h.TailKeys : h.Keys).Length;
+    bool loop = LayersLoop(h);
+    float looped = length > 0.0 ? unit(h.LoopLifeWeight) : 0.f;   // (the loop's rhythm, eased as Loop changes)
+    auto ease = [](float x) { x = x < 0.f ? 0.f : (x > 1.f ? 1.f : x); return x * x * x * (x * (x * 6.f - 15.f) + 10.f); };
+    double loopPeriod = BreathSeconds;
+    float loopFit = 0.f;
+    if (looped > 0.f)
+    {
+      double n = floor(length / BreathSeconds + 0.5);
+      loopPeriod = length / (n < 1.0 ? 1.0 : n);
+      loopFit = ease((float)(loopPeriod - 2.5));
+    }
+    float fit = 1.f - looped + looped * loopFit;
+    float middle[3], facing[3], y[3] = { 0.f, 1.f, 0.f }, up[3], side[3];
+    QRot(frame + 4, y, up);
+    if (breath > 0.f && fit > 0.f)
+      ComposeLocals(h, locals, frame, world);
+    if (breath > 0.f && fit > 0.f && FaceNow(h, world, middle, facing))
+    {
+      Cross(facing, up, side);
+      if (Length3(side) > 0.1f)
+      {
+        Normalize3(side);
+        auto breathIn = [&](double period, double at)
+        {
+          double x = fmod(at, period) / period;
+          if (x < 0.0)
+            x += 1.0;
+          return x < BreathIn ? ease((float)(x / BreathIn)) : 1.f - ease((float)((x - BreathIn) / (1.0 - BreathIn)));
+        };
+        float shape = (looped < 1.f ? (1.f - looped) * (breathIn(BreathSeconds, t + h.LifeWrapped) - 0.5f) : 0.f) +
+          (looped > 0.f && loopFit > 0.f ? looped * loopFit * (breathIn(loopPeriod, t) - 0.5f) : 0.f);
+        float amount = breath * shape;   // (the pose as keyed: half a breath in)
+        float chest = amount * BreathChestDegrees * KinPi / 180.f, q[4];
+        float shares = 0.f;
+        for (int n = 1; n < k.SpineCount; ++n)
+          shares += (float)n;
+        for (int n = 1; n < k.SpineCount; ++n)
+        {
+          QAxis(side, chest * (float)n / shares, q);
+          TurnLocal(h, k.Spine[n], q, locals, world, frame);
+        }
+        if (shares > 0.f && k.Head >= 0)
+        {
+          for (int n = 0; n < k.NeckCount; ++n)
+          {
+            QAxis(side, -chest * 0.4f / (float)k.NeckCount, q);
+            TurnLocal(h, k.Neck[n], q, locals, world, frame);
+          }
+          QAxis(side, -chest * (k.NeckCount > 0 ? 0.6f : 1.f), q);
+          TurnLocal(h, k.Head, q, locals, world, frame);
+        }
+        for (int l = Limb_LeftArm; l <= Limb_RightArm; ++l)
+        {
+          KinLimb const& limb = k.Limbs[l];
+          if (limb.Collar < 0 || limb.Upper < 0)
+            continue;
+          float d[3] = { world[limb.Upper][0] - world[limb.Collar][0], world[limb.Upper][1] - world[limb.Collar][1],
+            world[limb.Upper][2] - world[limb.Collar][2] }, axis[3];
+          Cross(d, up, axis);
+          if (Length3(axis) < 1e-4f)
+            continue;
+          Normalize3(axis);
+          QAxis(axis, amount * BreathShoulderDegrees * KinPi / 180.f, q);
+          TurnLocal(h, limb.Collar, q, locals, world, frame);
+        }
+      }
+    }
+    if (!(drift > 0.f))
+      return;
+    // The most each part drifts at Drift 1, in degrees
+    static const float Most[] = { 0.f, 0.6f, 0.6f, 1.f, 0.6f, 1.f, 0.8f, 1.4f, 1.2f };
+    for (int n = 0; n < h.Count; ++n)
+    {
+      int i = (int)h.List[n];
+      float most = Most[PartOf(h, i)];
+      if (!(most > 0.f))
+        continue;
+      float still = 1.f;
+      if (pose_keys::Channel const* c = pose_keys::Find(h.KeysTailOn ? h.TailKeys : h.Keys, i))
+      {
+        // (over the next moment, the one before at a loop's end: the wrap isn't counted; a Hold holds, its step at
+        // the next key isn't counted either)
+        float a[4], b[4], m[3];
+        double t0 = t, t1 = t + DriftSpeedSeconds;
+        if (loop && t1 > length)
+        {
+          t0 = t - DriftSpeedSeconds;
+          t1 = t;
+        }
+        int s = SegmentAt(*c, t0);
+        bool holds = s >= 0 && s < (int)c->Keys.size() && c->Keys[(size_t)s].Ease == pose_keys::Ease_Hold;
+        if (!holds && pose_keys::Sample(*c, t0, a, m, loop ? length : 0.0) &&
+            pose_keys::Sample(*c, t1, b, m, loop ? length : 0.0))
+        {
+          float inverse[4], d[4];
+          QConj(a, inverse);
+          QMul(b, inverse, d);
+          float sine = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+          float speed = 2.f * atan2f(sine, fabsf(d[3])) / (float)DriftSpeedSeconds;
+          still = speed >= DriftStillSpeed ? 0.f : 1.f - speed / DriftStillSpeed;
+        }
+      }
+      float amount = drift * still * most * KinPi / 180.f;
+      if (!(amount > 0.f))
+        continue;
+      float v[3];
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        unsigned seed = (unsigned)i * 3u + (unsigned)axis;
+        auto noise = [&](bool looping)
+        {
+          double at = looping ? t : t + h.LifeWrapped;
+          return (DriftNoise(seed, at, length, looping, DriftHz) + 0.5f * DriftNoise(seed ^ 0x5bd1e995u, at, length,
+            looping, DriftHz2)) / 1.5f;
+        };
+        float n = looped < 1.f ? (1.f - looped) * noise(false) : 0.f;
+        if (looped > 0.f)
+          n += looped * noise(true);
+        v[axis] = amount * n;
+      }
+      float q[4], out[4];
+      QExp(v, q);
+      QMul(q, locals[i] + 4, out);
+      QNorm(out);
+      memcpy(locals[i] + 4, out, sizeof(out));
+    }
+  }
+
   // Follow-through: while the keyframes play, the arms (upper arm, forearm, hand) and the head lag behind where the
   // keys put them and settle, each on a spring about where its parent carries it (in the character's frame, so the game
   // moving the character doesn't swing them); stepped by the keyframes' own time (slow keys: slow springs); each joint
@@ -621,6 +1317,7 @@
     float zeta = 0.65f - 0.3f * f;                     // damped well at a little, an overshoot at 1
     float stiff = omega * omega, damp = 2.f * zeta * omega;
     float cap = (8.f + 12.f * f) * KinPi / 180.f;      // the most a joint lags its parent's carrying
+    bool stopped = h.KeysTailOn && h.KeysTailFrozen;   // (each joint keeps its lag as it was while the layers fade)
     double dt = h.KeysDt < 0.0 ? 0.0 : (h.KeysDt > 0.1 ? 0.1 : h.KeysDt);
     int steps = dt > 0.0 ? (int)ceil(dt / SpringStep) : 0;
     float sub = steps > 0 ? (float)(dt / steps) : 0.f;
@@ -643,11 +1340,23 @@
       if (!h.SpringOk[b])
       {
         memcpy(s, want, sizeof(want));
+        memcpy(h.SpringWant[b], want, sizeof(want));
         v[0] = v[1] = v[2] = 0.f;
         h.SpringOk[b] = true;
         continue;
       }
-      for (int i = 0; i < steps; ++i)
+      if (stopped)
+      {
+        float inverse[4], lag[4], next[4];
+        QConj(h.SpringWant[b], inverse);
+        QMul(s, inverse, lag);
+        QMul(lag, want, next);
+        QNorm(next);
+        memcpy(s, next, sizeof(next));
+        v[0] = v[1] = v[2] = 0.f;
+      }
+      memcpy(h.SpringWant[b], want, sizeof(want));
+      for (int i = 0; i < steps && !stopped; ++i)
       {
         float inverse[4], d[4], e[3];
         QConj(s, inverse);
@@ -696,11 +1405,82 @@
   {
     static float locals[MaxBones][FloatsPerBone], plain[MaxBones][FloatsPerBone], before[MaxBones][FloatsPerBone];
     static float turns[MaxBones][4], world[MaxBones][FloatsPerBone];
+    float weightBefore = h.MotionWeight;
     UpdateMotionWeight(h);
+    // A hand that stays put: its arm's weight eased (real time; set at once as the layers start; kept while stopped
+    // layers fade)
+    float armStep = (float)g_ClipRealDt / MotionFadeSeconds;
+    bool stopped = h.KeysTailOn && h.KeysTailFrozen;
+    for (int l = Limb_LeftArm; l <= Limb_RightArm && !stopped; ++l)
+    {
+      bool still = LayersAsked() && h.MotionWeight > 0.f && h.Keys.On && h.Kin.Found && !h.Clip.On && !AnimRowOn(h) &&
+        ArmStill(h, l);
+      float want = still ? 1.f : 0.f, w = h.ArmStillWeight[l];
+      w = !(weightBefore > 0.f) ? want : (w < want ? (std::min)(want, w + armStep) : (std::max)(want, w - armStep));
+      h.ArmStillWeight[l] = !(w > 0.f) ? 0.f : (w > 1.f ? 1.f : w);
+    }
+    // A voice whose living face breathes (it plays, within its trim and its sound): the keyframes' breathing eased out
+    // the same way
+    VoicePlay const& v = h.Voice;
+    bool voiceBreathes = v.Sound && v.On && v.Life && v.LifeRig.Ok && v.Moving && v.Time >= v.From &&
+      v.Time < (v.To >= 0.0 ? v.To : v.Sound->Seconds);
+    float breathWant = voiceBreathes ? 1.f : 0.f, bw = h.VoiceBreathWeight;
+    bw = !(weightBefore > 0.f) ? breathWant : (bw < breathWant ? (std::min)(breathWant, bw + armStep) :
+      (std::max)(breathWant, bw - armStep));
+    h.VoiceBreathWeight = !(bw > 0.f) ? 0.f : (bw > 1.f ? 1.f : bw);
+    // Loose timing's share: with the weight (falling in step with it), but growing no faster than the keyframes' time
+    // over the longest delay, so as a play starts a part waits for its delay instead of running back (any Speed)
+    float fade = h.MotionRising ? 1.f : (weightBefore > 0.f ? h.MotionWeight / weightBefore : 0.f);
+    pose_keys::Anim const& source = h.KeysTailOn ? h.TailKeys : h.Keys;
+    int steps = 0;
+    for (size_t c = 0; c < source.Channels.size(); ++c)
+    {
+      int b = source.Channels[c].Bone;
+      if (b >= 0 && b < h.Bones && !h.Face[b])
+        steps = (std::max)(steps, (int)h.Kin.Steps[b]);
+    }
+    double longest = (double)g_LooseTiming * (LooseSecondsPerStep * steps + (g_SidesApart ? RightLateSeconds : 0.f));
+    float share = !(weightBefore > 0.f) ? 0.f : h.LooseShare;
+    if (!(weightBefore > 0.f))
+      for (int b = 0; b < MaxBones; ++b)
+      {
+        h.CarrySeg[b] = CarrySegUnknown;
+        h.CarryNow[b] = 0.f;
+      }
+    if (h.CarryRevision != source.Revision)
+    {
+      // (a key added or removed moves the keys' numbers: each bone's found again, its carry kept)
+      h.CarryRevision = source.Revision;
+      for (int b = 0; b < MaxBones; ++b)
+        h.CarrySeg[b] = CarrySegUnknown;
+    }
+    share = longest > 0.0 ? (std::min)(h.MotionWeight, share * fade + (float)(h.KeysDt / longest)) : h.MotionWeight;
+    h.LooseShare = !(share > 0.f) ? 0.f : share;
+    // Each arm's share (none while its hand stays put) grows no faster either: a hand letting go doesn't run back
+    for (int l = Limb_LeftArm; l <= Limb_RightArm; ++l)
+    {
+      float want = h.LooseShare * (1.f - h.ArmStillWeight[l]), s = !(weightBefore > 0.f) ? 0.f : h.ArmLooseShare[l];
+      s = !(want > s) || !(longest > 0.0) ? want : (std::min)(want, s + (float)(h.KeysDt / longest));
+      h.ArmLooseShare[l] = !(s > 0.f) ? 0.f : s;
+    }
+    // The layers' loop rhythm eased as Loop changes (set at once as the layers start; as they fade, at least in step
+    // with their weight: they end on the keys as they are)
+    float loopWant = LayersLoop(h) ? 1.f : 0.f, lw = h.LoopLifeWeight;
+    if (!(weightBefore > 0.f))
+      lw = loopWant;
+    else
+    {
+      float eased = lw < loopWant ? (std::min)(loopWant, lw + armStep) : (std::max)(loopWant, lw - armStep);
+      float withWeight = h.MotionRising ? eased : loopWant + (lw - loopWant) * fade;
+      lw = fabsf(withWeight - loopWant) < fabsf(eased - loopWant) ? withWeight : eased;
+    }
+    h.LoopLifeWeight = !(lw > 0.f) ? 0.f : (lw > 1.f ? 1.f : lw);
+    if (!(weightBefore > 0.f) || !(h.LoopLifeWeight < 1.f))
+      h.LifeWrapped = 0.0;
     for (int n = 0; n < h.Count; ++n)
     {
       int i = (int)h.List[n];
-      if (!LooseLocal(h, i, locals[i], turns[i]))
+      if (!LooseLocal(h, i, locals[i], turns[i], fade))
       {
         EditedLocal(h, i, locals[i]);
         memcpy(turns[i], h.Turn[i], sizeof(turns[i]));
@@ -731,9 +1511,11 @@
           frameOk = true;
         }
       }
+      AddLife(h, locals, frame, world);
       FootLock(h, locals, frame, world);
       LookAt(h, locals, plain, frame, world, frameOk);
       FollowThrough(h, locals, world);
+      HandLock(h, locals, frame, world);
       if (g_HelpersFollow)
         HelpersFollow(h, locals, before, turns);
     }
@@ -852,7 +1634,7 @@
     out.Bone = bone;
     out.Dots.clear();
     out.LaidOk = false;
-    if (!h.WorldOk || !h.Keys.On || h.Keys.Channels.empty() || h.Clip.On || !HeldFrame(h, out.Frame))
+    if (!h.WorldOk || !h.Keys.On || h.Keys.Channels.empty() || h.Clip.On || AnimRowOn(h) || !HeldFrame(h, out.Frame))
       return;
     std::vector<int> mirroredBones;   // the bones laid in at the loop's other end too
     if (willKey && (g_ShowTrail || g_ShowGhosts))
@@ -997,7 +1779,7 @@
     float frame[FloatsPerBone];
     if (!h.WorldOk || !HeldFrame(h, frame))
       return;
-    bool keysUsable = h.Keys.On && !h.Keys.Channels.empty() && !h.Clip.On;
+    bool keysUsable = h.Keys.On && !h.Keys.Channels.empty() && !h.Clip.On && !AnimRowOn(h);   // (2c.1: nor the row)
     if (!keysUsable)
       return;
     if (g_ShowGhosts)

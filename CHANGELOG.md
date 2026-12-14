@@ -1,5 +1,883 @@
 # Changelog
 
+## Version 2.2.0
+
+- **Release 2.2.0** (2026-12-14).
+  - The KSEC work (KSEC chases, KSEC idle moves, KSEC in the streets, KSEC paths over gaps and ledges) and the
+    Collision Editor's parts (its live link, round pieces) are not in this release.
+
+- **CAMERA > Camera tracks: Save / Save as / Load, and an autosave** (the user, 2026-11-30: "check if we can make the
+  tool like the unreals engine level sequencer for ease of use and better UX", then "Phase 0, then 1a" of
+  Research_Sequencer_UX_2026-11-30.md). Camera tracks were lost when the game closed.
+  - Every track, the shot sequence and the Keyframe options go into a `.camtracks` file. A load adds the file's tracks
+    after yours (names made unique, and said); an untouched start (one empty track) is replaced, and a file loaded
+    that way keeps its names exactly, so Load then Save gives the same file.
+  - Autosave every 30 s after a change, to `Cinematic Tools\Tracks`, one file per game run; the autosaves of the newest
+    20 game runs are kept, counting this one. Writes go through a temporary file, then a replace.
+  - A temporary file an earlier run left (its replace failed) is read first: if whole and newer it takes its
+    autosave's place, otherwise it is kept as "... (recovered).camtracks"; only one cut short by a crash is deleted.
+    No whole copy is ever pruned. CT.log names files only, never folders.
+  - A failed Save, Save as or Load is said in orange.
+  - Show the track's path: very long paths are drawn within ImGui's vertex limit. Keyframe dots and arch handles get
+    their room first, then the red wall marks and the outlines, then the line (thinned, keeping every keyframe's
+    point); what isn't drawn is named in a note.
+  - Five rounds, each checked independently (overlay drawing measured offline with the tools' ImGui; the file recovery
+    against 754,099 cut files). Left for a 0.4: a few edge cases (a whole file of a shape no tools build writes could
+    be taken as cut; files this version can't read are called loadable in the note; with very many wall marks some
+    can still be cut, or the note may not fit).
+  - In build **FD754B99CAC2** (2026-11-30 23:04, installed with the game closed). Not tested in game.
+  - 0.4 (three more rounds, 0.4 to 0.4.2, each checked independently) takes those edge cases:
+    - a file is taken as cut only for what a cut write leaves; a whole text reads the same whatever zero bytes follow
+      it, and a file of only zero bytes says so ("a write that never reached the disk"), not "it's empty";
+    - files this version can't read are no longer called loadable, in CT.log or the CAMERA tab;
+    - the path overlay no longer cuts wall marks or outlines while the thinned line leaves room, and the note gets its
+      room (a short one when the long one can't fit): a cut is said up to about 62,280 vertices before the path.
+  - 0.4 is in build **BE474E287D1D** (2026-12-01 01:16, installed with the game closed). Not tested in game.
+
+- **CAMERA > Timeline...: a timeline window for the camera track** (Phase 1a of Research_Sequencer_UX_2026-11-30.md).
+  - A "Timeline..." button after Load opens it: a transport (|<, <, Play/Stop, Pause/Resume, >, >|), the time, Undo and
+    Redo, Snap (30 a second; Off/24/25/30/50/60), "Later ones follow", Fit, - and +; a ruler with a playhead to scrub;
+    the track's keyframes as diamonds (click, Shift+click, box-select, drag); value rows for the channels the track
+    sets (field of view, time of day, game speed, shake, motion blur); a right-click menu (how to move to the next,
+    put the playhead here, Delete, never the first).
+  - With the camera on and no track playing, the playhead previews on the drawn path (the pink camera); the camera view
+    is never taken. Play plays the picked track from the playhead (not the shot sequence). Its Undo and Redo are the
+    track's own steps, offered when the newest is the window's own.
+  - While the window has keyframes picked (and wasn't clicked away from), the track's delete, undo and redo keys (by
+    default Num -, Backspace and Shift + Backspace) wait, so they can't act on the wrong keyframe; the camera keys still
+    work.
+  - Posed characters follow its playhead since Part 2a (next entry).
+  - Four rounds, each checked independently (offline with the tools' ImGui 1.61; a crash found in round 3, from a focus
+    change, is gone: the window never changes ImGui's focus). Dragging 100,000 keyframes takes about 3 ms a frame.
+  - In build **12F3DA5EC986** (2026-11-30 23:42, installed with the game closed). Not tested in game.
+
+- **CAMERA > Timeline...: posed characters, their clips and voices, and the replay on the Timeline** (Part 2a of
+  Research_Sequencer_UX_2026-11-30.md; the user, 2026-12-01: "Start Part 2 now", "Timeline holds it", "Keep as is").
+  - Under the camera's rows: a row for each posed character on the camera track's clock ("Pose: " and its name for its
+    keyframes; its clip; its voice) and one for the replay (REPLAY tab), each a bar over the track's time it covers,
+    repeated when it loops. Hovering says what it is and from when to when; clicking a pose keyframe puts the playhead
+    there (within the track). The Pose window still edits them. The wheel over the rows' names scrolls them.
+  - While the window is shown (open, not folded), with the camera on, its track two keyframes or more and no track
+    playing, posed characters on the track's clock follow its playhead. Opening or unfolding it takes them to the
+    playhead at once, and it says so once each time. The Pose window's own playhead waits meanwhile, and its status
+    and tips say "the Timeline window holds the time: close it, or turn the camera off, to scrub here".
+  - Closed, keyframes on the track's clock stay where they are; clips and voices on it go back to where they are with
+    no track playing, as before.
+  - When a shot sequence stops, the poses keep the time it last gave them: the playhead goes there when that time is
+    on the shown track's ruler (it stopped in its first shot); otherwise they are kept there until the playhead is
+    moved, and both windows say why.
+  - A shorter track picked (or the shown track made shorter) while the Timeline gives them its time keeps them at the
+    time they had until the playhead is moved (the user, 2026-12-01: "Keep them in place"); a track long enough, shown,
+    puts the playhead back there. A shot sequence's hold also lasts through a track of under two keyframes.
+  - The playhead never goes back without a reason in sight: the Timeline's note says what time is kept and what its
+    return waits for, and an orange "Poses kept at ..." on its toolbar (hover for why) stays shown while it's kept.
+  - The CAMERA tab's Timeline button tip and the Timeline's take note say a playing shot sequence gives the poses its
+    own time.
+  - Also: the Timeline's keys are held again when it is reopened, and neither a right click ending a key drag outside
+    it nor a click in the frame it appears lets them go (1a.4). The path overlay draws an off-screen picked keyframe's
+    handle up to 62,952 vertices (0.4.2's nit).
+  - Known: the toolbar's "Poses kept at ..." also shows when nothing is held at that time (the camera off, the track
+    under two keyframes, or no posed character on its clock); its hover text is right. To be reworded next round. At
+    the window's first size it takes a toolbar line of its own, so the rows move down while it shows.
+  - Four rounds (2a, 2a.1, 2a.2, 2a.3), each checked independently, and the sequencer session's own tests (a real
+    two-shot sequence played through CameraManager's pose-time lines; every way into a shorter track; 3,000-step
+    random walks: every put-back of the playhead had its reason shown). The playhead's hand-off has its own small lock;
+    the camera lock is never taken inside it.
+  - 2a and 2a.1 in build **BE474E287D1D** (2026-12-01 01:16); 2a.3 (which replaces 2a.2, never installed) in build
+    **CFB6F57A62CB** (2026-12-01 14:58). Both installed with the game closed. Not tested in game.
+  - The toolbar label now reads a neutral "Kept at ...", in the canvas's top-left cell (2c.1, build **A811C97A3309**).
+
+- **CAMERA > Timeline...: an Animation row for each posed character, saved with its keyframes** (Part 2c of
+  Research_Sequencer_UX_2026-11-30.md; the user, 2026-12-01: "add a animation tab under posed models so they can
+  crossfade animations play different animations under the same timeline etc").
+  - Every posed character gets an Animation row with a "+" by its name: the clips already read (the Pose window's, any
+    row's, the game's own) and the Cinematic Tools\Animations files. The Pose window's Clip and Game animations tabs get
+    "Add to the Timeline".
+  - Sections show the clip's name, rate, loops and eases. Drag moves them; the edges trim, loop past the clip's end, or
+    with Ctrl set the play rate; the top corners set the eases. Snapping as for keyframes; Delete, Ctrl+Z / Ctrl+Y and
+    the toolbar's Undo / Redo.
+  - Its menu: Properties (start, length, offsets, first run, rate, reverse, weight, eases, shape, hips, when finished,
+    the hips match), Split at the playhead (only where it keeps the look), Auto size, Continue the hips from the clip
+    before, Delete, Add, the row off / on.
+  - Overlapping ends crossfade; a weight below 1 or an ease from nothing blends with what's under (the pose taken, or
+    the frame held by the section that ended last). A time parked exactly on a cut shows one section alone. While a row
+    plays, the Pose window's clip waits and says so.
+  - Saved with the keyframes file (Save, Save as, the autosave, Let go): an "animrow" line and an "animsection" line per
+    section, written to read back bit for bit in any locale. Load restores the row as one Timeline Undo step; its clips
+    are read in the background, one at a time ("(reading)", or "(no clip)" with the reason and "Read its clip again").
+    Older builds skip these lines. A file saved with an empty row empties the row it's loaded onto (Timeline Undo puts
+    it back), as a file with no keyframes empties the keyframes.
+  - Keys: while the window holds the track's keys, its Delete makes Freeze time wait, and Ctrl is taken only on a
+    section's edge, in a play-rate drag, for Ctrl+Z / Ctrl+Y here, or for about 0.3 s after a press with picks; then
+    the camera's Move down goes on (the note names it).
+  - Known, for the next round: Let go says the row was saved even when a section was left out (a clip file name starting
+    with a space can't be written; Save says so). Two input lines the window tests can't reach are explained wrongly in
+    the sequencer's note (folding); the code is right.
+  - Rounds 2c.1, 2c.1.1, 2c.1.2, 2c.1.3 and 2c.2 (three review rounds of its own), each checked independently, with the
+    sequencer session's math, engine, window and keys harnesses and their mutants. In build **A811C97A3309**
+    (2026-12-06 05:48, installed with the game closed). Not tested in game.
+
+- **CAMERA > Timeline...: the game's animations on an Animation row, lanes, several cameras and a Camera cuts row**
+  (Parts 3a and 3b of Plan_Part3_2026-12-06.md, with the fix round 3b.1).
+  - An Animation row's "+" has two tabs: Custom animations, and Game animations (the game's own clips, with Search,
+    Group and Show greyed; a greyed one says why it can't play on this character).
+  - The arrow by a row's name opens four lanes under it: Travel (a click switches it), Weight, Play rate and Eases (a
+    click opens that value in Properties). Properties also sets the Hips.
+  - Grips inside each section's ends trim it; a handle on each top corner sets its ease (diagonal cursor); the body
+    moves it.
+  - "+ Add" on the toolbar: Camera (a new camera track at the free camera's view) or the Camera cuts row. Every other
+    camera gets a row with its keyframes; a click on it makes it the camera edited.
+  - The Camera cuts row (as Unreal's Camera Cuts track): which camera is seen when. Its "+" adds the first cut from 0 s,
+    later ones at the playhead; drag a cut's start or the end; right-click for its camera, Split and Delete. With the
+    tick on, Play plays the cuts on one clock and moving the playhead makes the cut's camera there the one edited. The
+    status bar, the CAMERA tab and the time-lapse follow the cuts. Each change is one Undo step.
+  - A cut is placed at once, not held at a wall on the way (with Stop at walls on).
+  - Saved in the .camtracks file as new lines; older builds skip them.
+  - Known, for the next round: on an empty cuts row that is ticked on, the tick's tip says Play plays the cuts (it plays
+    the camera edited); a few message wordings and small-font grip pixels.
+  - Checked independently twice (3a + 3b, then 3b.1: grips measured at every font from 8 to 54 px) with the sequencer
+    session's window and engine harnesses and their mutants. In build **D4F0FA19342B** (2026-12-06 17:17, installed with
+    the game closed). Not tested in game.
+
+- **CAMERA > Timeline...: the Looks row: the VISUALS effects changed for a time** (Part 3c of Plan_Part3_2026-12-06.md,
+  with the fix round 3c.1).
+  - "+ Add > Looks" adds the Looks row. Its "+" adds a section at the playhead; a section changes the effects it ticks
+    for its length only: colour (brightness, contrast, saturation, hue), depth of field, grain, vignette, exposure and
+    bloom, chromatic aberration, lens distortion, distance blur and motion blur.
+  - Each section has eases in and out and a weight; overlapping sections mix, the later over the earlier. Drag its body,
+    its ends (grips) or its ease corners; double-click for its Properties, where "Take from VISUALS now" fills a value
+    from what is shown. Each change is one Undo step.
+  - The looks show on the Timeline's clock (the camera on, with a track playing or the window open); outside a section,
+    and when the row is off, the game's values and your VISUALS settings come back as they were.
+  - Fog is not offered for new sections (the city's physical sky most likely leaves it out); a section that has it can
+    untick it, and files with fog values keep them.
+  - Saved in the .camtracks file as new lines; older builds skip them. A file with a non-number in a look line is refused,
+    as for keys and cuts.
+  - Also: the empty Camera cuts row's tick tip now says Play plays the camera edited until the first cut; the Undo / Redo
+    tip can no longer stop the game on a very long key name; the section grips are easier to hit at small fonts.
+  - Known, for the next round: five small cases (a one-frame look glitch if two game threads overlap, a diagnostics-only
+    read, a wording about fog fields, one stale value for one click after a level change, a drawing skip rule).
+  - Checked independently (the game's state copy read from the game image; the sequencer session's harnesses and mutants).
+    In build **80E2B973D07E** (2026-12-06 19:38, installed with the game closed). Not tested in game.
+
+- **GAME > Pose > Spawn a character: any number, and the 12 "Not offered" kinds** (the user, 2026-12-06: "Remove every limit
+  from every spawner", "the 12 not offered all become offered no matter what").
+  - Any number at once, made one at a time; the list shows the newest first, the queue and what it waits for. Remove all,
+    Cancel queued, Clear ended. Many at one place go on rings 0.9 m apart, off Faith. What is queued ends when the level is
+    unloaded.
+  - Cat, Construction worker 01, the three Echoes, the Enforcer dummy, Gabriel, Low-caste man 02, the Omnistat agent, the
+    Protector without helmet and baton, Icarus and Icarus without glasses: each one's bundle is loaded by itself (10 to
+    353 MB) and let go after the last one made from it, the Echoes' once the level is reloaded or left. Several from one
+    load.
+  - A bundle still held when the game unloads its level (a quit to the menu or the desktop) is let go about 1 s after the
+    level is gone; before, a desktop quit with a Protector (no helmet) alive could wait 30 s.
+  - A full AI pool takes out the game's own far heli-drop and alert KSEC, never a spawned one. At the game's player cap (70)
+    later extra characters with no AI are taken out; the kinds read need no player.
+  - 100 far zones can be held (was 4). The Who list shows the nearest 40, the held ones in reach always.
+  - Unchanged: 8 posed at once (those past 8 aren't taken by themselves), the replay's 32.
+  - Checked independently twice; the first check sent it back (a quit to the main menu with an Echo alive hung the game).
+    In build **A22E70272E58** (2026-12-08 00:54, installed with the game closed).
+    Not tested in game: back up your saves before spawning the 12 kinds.
+
+- **GAME > Pose > Spawn a character: right bodies** (the user, 2026-12-08: "Cats bones are all messed up find out why",
+  "most previously not offered spawns now all have messed up bones").
+  - Cat, Gabriel, Icarus, Icarus (no glasses), Low-caste man 02 and Construction worker 01 are made on their own bodies:
+    passive, unarmed, their bundle kept till the level is reloaded or left.
+  - A heli drop of the game's own puts back what is lent first. [Pose] OwnBodies and OwnBodyKeep in config.ini.
+  - The warning that the game's save may keep lent characters is gone: as far as read, a save keeps none.
+- **Weapons in the hand** (the user: "Characters that spawn in and hold something don't hold them properly fix it as well").
+  - The Omnistat agent's knife is in his right hand, posed or not. A baton, shotgun or rifle that isn't in the hand is put
+    there when the pose is taken.
+  - Clips and pose files leave a held weapon in the hand; the right fingers then stay as taken. [Pose] WeaponsFollow in
+    config.ini.
+- **Faces** (the user: "make sure that their faces are correct same with when faith uses another character pose").
+  - A game clip, pose file or keyframe file of another character keeps the face's own shape. From a face that isn't known
+    only the eyes and the parts that move in the clip play. The eyes look at most 35 degrees off straight ahead, 20 up.
+  - A spawned character's pose waits for a blink to end (1.5 s at most). Taken about 10 m or more from the camera, or out of
+    view, its row says its face may be off.
+  - Saved Animation rows and keyframes over a game clip play this way too: eyes, right fingers or a weapon bone turned by
+    hand to mend a clip may now need a Reset. Bone lengths > The clip's own plays the face as stored.
+  - An older keyframe file of someone other than Faith, with face bones but no eye in it, can load a few mm off in the face
+    if the expression is another one.
+  - Pose window: its tabs get a scroll bar across where something is wider than the tab.
+- **The Timeline, small fixes**
+  - Tab in a value box goes on to values out of sight, and a right click while typing a value no longer sets it.
+  - Menus open by the mouse; the "+" list keeps one size, and its rows can be clicked at their length too.
+  - The free camera no longer sinks after Ctrl + wheel on a light's dot.
+  - All four checked independently, with the two sessions' harnesses.
+    In build **0CBB25F429B5** (2026-12-08 15:46, installed with the game closed).
+    Not tested in game: back up your saves before spawning the kinds whose bundle is loaded.
+
+- **CAMERA > Timeline...: an exponential height fog, its volumetric part, and posed characters' keys** (Parts 3n and 3o
+  of the sequencer session, with the volumetric fog session's work and the weather session's go for the wet look).
+  - "+ Add > Exponential height fog": the Timeline's own fog (one), keyed like a light, with Unreal's settings: density,
+    falloff, height, colour, opacity, start, cutoff, a second fog layer and a glow round the game's sun. It is drawn
+    over the frame, not over the pause menu, the map, loading screens or failed shaders.
+  - A fog key's "Volumetric fog" tick adds a volumetric fog near the camera (Unreal's Volumetric Fog settings: view
+    distance 60 m, scattering, albedo, emissive, extinction, ambient / sun / lamp scattering); the height fog goes on
+    from its view distance. It switches the game's own light volume on while it is used (a hitch when it switches).
+  - The wet look (rain, snow, ice, flakes) is fogged by the same fog, once, and the sky colour it lights snow and ice
+    with is read through the fog.
+  - Posed characters' keyframes get rows on the Timeline: on the track's clock as the track's, on their clip's clock
+    through the clip, on the game's or real time from 0 s (dimmed).
+  - Known limits: the game's own effects drawn without depth (its Weather rain, the HUD) take the fog of what is behind
+    them; lightning bolts, drips, drainpipe water and splashes are not fogged yet; a few small biases in the sky colour
+    under dense fog. For a later round, with the volumetric part's eight small points.
+  - Checked independently in six rounds (3n to 3o4), with the sequencer session's harnesses and WARP shader checks.
+    In build **0AA059DBFBE7** (2026-12-13 22:58, installed with the game closed). Not tested in game.
+
+- **Pose window > Keyframes: more human while they play** (the user, 2026-12-12: "Improve the keyframe tab on the pose
+  editor still it feels too robotic we need to make it more human like"; the user picked soft stops, alive in holds and
+  staggered arrivals). All while keyframes play; the keys themselves stay exact at their times.
+  - Soft stops (0.5): a part carries a little past a stop and settles.
+  - Loose timing (0.5) now staggers more (the head and arms follow the chest), and "Left and right a little apart" (on)
+    has the right arm arrive a little after the left.
+  - Breathing (0.5) and Drift (0.5): the chest and shoulders breathe and the upper body drifts a little, most in holds.
+  - At the end of a play the pose eases out instead of freezing on the last frame; a hand on something stays put while
+    its arm moves.
+  - Feet stay put between keyframes: Foot lock has its own weight, so an edit mid-play no longer lifts a planted foot;
+    an edit that moves where a foot stands eases it there over 0.25 s. A change of the keys' Length mid-play with Loop
+    on eases the layers out and back instead of jumping.
+  - Every layer at 0 (and Foot lock off) gives exactly the pose as before. Settings are saved in the config; older
+    builds ignore them.
+  - Five rounds, each checked independently (HF1 to HF5), with the pose session's harness (113 checks for these
+    layers, 12,175 in all) and 87 mutants. Known, smooth only: a few small eases listed in HF5's NOTE.
+    In build **8959BCD3F35B** (2026-12-13 23:42, installed with the game closed). Not tested in game.
+
+- **VISUALS > Exponential height fog** (the user, 2026-12-14: "Please also add the exponesial fog in the visuals tab as
+  an option"; Part 3q of the sequencer session). The Timeline's height fog without a track.
+  - A section after Green screen with an On tick (off at first) and the same settings as a Timeline fog key: the fog,
+    the second fog, the glow round the sun, and the "Volumetric fog" tick with its settings. Its tips always show.
+  - The Timeline's fog wins while a fog row is on and a track plays or is previewed; otherwise the VISUALS fog shows,
+    with the free camera on or off. Switching between the two, when only one has Volumetric fog ticked, has the same
+    short hitch as that tick.
+  - The wet look is fogged by it the same way; it is hidden over the pause menu, the map and loading screens.
+  - Its settings are saved in the config's new [HeightFog] section; its On tick is not (the user's choice), so it is
+    off at each start. Older builds ignore the section.
+  - While the Timeline's fog row drives the fog, the section says so.
+  - Checked independently, with the sequencer session's harness (Parts 3q and 3q1).
+    In build **A09454BA2E3F** (2026-12-14 01:22, installed with the game closed). Not tested in game.
+
+- **Pose window > Spawn: more than four special characters out at once** (the user, 2026-12-08: "Yes, look").
+  - A special kind borrows one of four of the game's heli-drop spawners, so a fifth different kind had to wait. Now it
+    takes over a borrowed one, and what that one made before stays.
+  - Only once that is safe, and not within 60 s of a city heli drop. [Pose] HandOver = false: the fifth waits as before.
+  - A replay notes such a character by its own kind, also after its spawner was put back or taken over.
+  - Checked independently. In build **22D71809605E** (2026-12-08 18:45, installed with the game closed). Not tested in game:
+    back up your saves first.
+
+- **Pose window: easier to get around** (the user, 2026-12-08: "this part of the pose editor sucks to navigate through make
+  it better UX and also remove any hover tip when hovering over the spawning in characters").
+  - The tabs run across the whole window, and Spawn is a tab of its own that works with nobody held.
+  - The lists fill the height, with find boxes for characters, clips and sounds.
+  - The keyframes take only the room they need. The line above KEYFRAMES drags (double click: the usual height), kept as
+    [Pose] KeyframesRoom.
+  - No hover tips on the characters, the spawned ones and their buttons, or the people under Who. Details are on the (?)
+    marks.
+  - The Omnistat agent's knife is no longer left off his hand because his body has a dead one's old address.
+  - Checked independently. In build **B6A19A019643** (2026-12-08 17:13, installed with the game closed). Not tested in game.
+
+- **The billboards' videos always play** (the user, 2026-12-08: "find out why billboards videos don't play now? is it
+  because of the spawn system?"). It isn't: the game never sets two numbers of its video streamer. At a game start they
+  are added to the videos' memory budgets, and with leftovers in them the budgets could come out as 0; then every
+  billboard kept its still picture until a restart.
+  - The tools now put such a number to 0 and give the budget back, every time, with no setting. CT.log says so
+    ("Billboard videos: their memory budget was 0 bytes ...").
+  - In build **E482F6C7F689** (2026-12-08 16:26, installed with the game closed). Seen in CT.log on 2026-12-08 22:48: both
+    budgets were 0 at that start and were set. The user: the videos played.
+
+- **The Timeline's menus and Properties scroll instead of running off the game's window** (the user, 2026-12-08: "some of
+  the menu properties go outside of the window at a scroll bar in case there are any").
+  - A menu or Properties popup that grows past the bottom gets a scroll bar. The big ones open higher up near the bottom.
+  - Long lists of cameras, clips and voice files, a look's effects, a narrow camera Properties window and the main menu's
+    tabs get a bar across when something is wider than its place.
+  - A few long lines in FOLLOW, GAME and VISUALS are on two lines now, so they fit the menu at its default width.
+  - Ctrl + wheel and Shift + wheel work over the rows' scroll bar too.
+  - Checked independently, with the sequencer session's harness.
+    In build **08B654307BC2** (2026-12-08 03:41, installed with the game closed). Not tested in game.
+
+- **The Timeline: the mouse wheel scrolls all the rows** (the user, 2026-12-08: "We need scrolling to work with the
+  timeline"). Before, only the rows under the edited camera's scrolled, and only with the mouse over their names.
+  - A scroll bar at the rows' right, to drag or click.
+  - Ctrl + wheel zooms, and so does the wheel over the times at the top or the bar at the bottom. Shift + wheel moves along
+    the time.
+  - Ctrl is the free camera's Move down key too: with the mouse over the Timeline, Move down waits 0.3 s, so a zoom doesn't
+    move the camera. No wait with the mouse on a camera's "+" or while a track plays.
+  - Another camera picked goes to the top of the list; a light, Looks row or Camera cuts row just added comes in sight.
+  - Checked independently, with the sequencer session's harness.
+    In build **CA6F1CF45701** (2026-12-08 02:46, installed with the game closed). Not tested in game.
+
+- **The Timeline: each value beside its row's name, changed there** (the user, 2026-12-07: "Values should be editable
+  through the time line window and be next to the text (like the second image i attatched from the unreal level
+  sequencer)").
+  - Drag a value sideways (Shift faster, Alt finer, a right click puts it back) or click it and type. At a keyframe that
+    keyframe changes; between two, one is added there with the track's other values.
+  - The keyframes on the value rows are dots on a line, without numbers.
+  - A light's rows have the same boxes; its place and aim are now Position X, Y, Z, Turn and Tilt.
+  - Show the track's path: a keyframe dot's right-click menu no longer closes as it opens.
+  - Checked independently twice, with the sequencer session's harness and mutants.
+    In build **11D7B8863B44** (2026-12-07 19:42, installed with the game closed). Not tested in game.
+
+- **The Timeline: keyframes in each camera's Properties** (the user, 2026-12-07: "remove the whole keyframe tab from the
+  front of the camera settings and move to the cameras properties inside the timeline also each camera inside the
+  timeline should have a "+" that adds a keyframe also no need for tooltips inside the timeline hovers").
+  - A double click on a camera's name or on a keyframe opens that camera's Properties: name, delete, the keyframes,
+    Keyframe options. CAMERA > Camera tracks no longer has them; its first button opens the Timeline.
+  - Each camera's "+" adds a keyframe at the camera's view, at the playhead (on a keyframe there, or with Shift: after
+    the last one). It never changes a keyframe that exists.
+  - No hover tips in the Timeline; a click on a faint button says why it's off. What worked is said only where there is
+    room under the rows.
+  - The Timeline's Undo / Redo take the steps made in Properties, by the track's keys and on the drawn path too.
+  - Checked independently twice, with the sequencer session's harnesses and mutants.
+    In build **E0E91406D2FC** (2026-12-07 17:03, installed with the game closed). Not tested in game.
+
+- **CAMERA > Timeline...: lights, characters, voices and one file** (Parts 3d to 3h of Plan_Part3_2026-12-06.md, with the
+  user's feedback of 2026-12-06 and four fix rounds).
+  - "+ Add > Sphere light / Spot light": lights of the Timeline's own, 64 at most, with keys for brightness, colour or
+    temperature, radius, size, cone, shadows, place and aim. They show on the Timeline's clock, as the Looks row does.
+  - "+ Add > Character..." opens the Pose window at its list of the game's characters.
+  - A posed character's "+" > Voices: your sound files as sections on a Voices row (move, trim, volume, mouth, feeling).
+  - "Game lines" there: the game's own English voice lines (8,028; 1,642 with subtitles), searched by name or subtitle. A
+    picked line is made into a sound file in Cinematic Tools\Voices. GameVoicesHelper.exe (Cinematic Tools\GameVoices)
+    reads them from the game's files, outside the game; whether Windows lets it while the game runs isn't known yet.
+  - Save, Save as and Load on the Timeline: one .camtracks file with the cameras, cuts, looks, lights and each posed
+    character (8 at most). Load > Only the posed characters takes those alone. Save asks for another file when a
+    character the file holds isn't posed any more. Older builds skip the new lines.
+  - Looks sections are layers (the upper one wins); animation sections that travel go on from the place and facing of the
+    one before; a camera's keyframes can be added on the Timeline.
+  - The VISUALS Lights tab's lights and Dogen's lamps are checked before each send, so one whose place in the game's
+    light list was taken by another light is made anew.
+  - Known, for a later round: a voice's feelings set stretch by stretch are in no file and not in Undo; a looping track
+    snaps "Follows its travel" back at each loop; a few wordings and rare cases.
+  - Checked independently in every round, with the sequencer session's harnesses and mutants.
+    In build **77FE1F31E996** (2026-12-07 03:13, installed with the game closed). Not tested in game.
+
+- **Pose window > Spawn: no lifetime count of the game's spawners used up** (stage A of the pose
+  session's FINAL 6 and its round A.1, from the independent checks of 2026-12-01 to 2026-12-06).
+  - A plain Spawn asks only spawners with no lifetime limit, AutoSpawn off, nothing on its way, not cancelled, in free
+    roam, in no story place and with room in their list. Each Pose Spawn is read again just before it is sent.
+  - Drone Works' world gives its spawners only once its spawner fence has closed, and reads its own mission before it
+    is streamed out (running or starting: left to the game).
+  - At the game's quit, spawns are taken out and takes given back; their zones, sets, mission world and lone bundles are
+    left to the game. A close taken as cancelled lets them go.
+  - The window's rows, tips and help say the new rules; a "Not now" row says why (a lifetime limit, full, not read).
+  - A character the tools made or hold, alive when the game saves, may be written into the save [inferred]: back up
+    the save before trying spawns.
+  - Known, for the next round (none worse than before): the Spawn help is taller than the screen, so its last bullets
+    can't be read; at a menu quit the game may remove a lone spawn's character before the tools see the quit, and its
+    bundle is then released during the shutdown, as before; a few CT.log wordings.
+  - In build **4A35EFB0A4A2** (2026-12-06 09:58, installed with the game closed). Not tested in game.
+  - A.2 (the checks' leftovers fixed):
+    - the Spawn help is in 4 parts, one mark each ((?), (? 2), (? 3), (? 4)), so each part shows whole;
+    - no lone bundle is released and no new Pose Spawn is sent while the game quits; a window close the tools
+      can't read counts as cancelled after 30 s (was 10 s);
+    - a place the tools can't read in full is never taken as free roam, and Drone Works' world gives only spawners
+      that were read;
+    - the Sentinel's row says it is made from memory (no bundle); a kind whose spawners with no lifetime limit are off
+      says so; a long failure message says the rest is in CT.log.
+    - Known, for the next round (none seen in game): after such an unread close that is then cancelled, a lone bundle
+      may be released late, when the rain sound's 15 s guard is over; in small windows at Extra large text some help
+      parts are still taller than the screen; a few CT.log wordings.
+    - Checked independently (no must, no should); the pose session's 168 deliberately broken versions all caught.
+    - In build **053268778C9D** (2026-12-07 01:53, installed with the game closed). Not tested in game.
+
+- **Pose window > See through its eyes: the camera from a posed character's own eyes** (asked of the pose session by
+  the user, 2026-12-01; PoseFirstPerson_2026-12-01\).
+  - A tick under the Pose window's Who: with the camera on (CAMERA tab), the view is the held character's eyes (from
+    its eye bones, or placed from its head when it has none), moving as the pose moves (keyframes, clips, voice, idle
+    movement). The near plane may be raised, never below the game's own.
+  - The free camera waits where it was and is back exactly there on untick; while it follows something (FOLLOW tab)
+    it keeps the same offset and framing from it. DoF auto-focus measures from the eyes; the dolly zoom waits.
+  - Dragging that character's own bones (dots, arrows, rings, the look-at point) holds the eyes still until the mouse
+    is let go. Closing the Pose window with its X unticks it (hiding the menu doesn't).
+  - From an NPC's eyes, Faith is drawn without her head unless CAMERA > Show Faith's body is ticked (the tick's
+    status line says how).
+  - Checked independently twice (the first delivery, then FP.1: following, focus, the drag and the window fixed).
+    Tests: math 30,131, state 114, menu harness 78 at 3 sizes, Pose harness about 11,300 at 3 sizes, 54 mutants.
+  - In build **4CF800A2484B** (2026-12-01 19:59, installed with the game closed). Not tested in game.
+
+- **Pose window > Spawn: three more "Not offered" characters can be spawned** (the user, 2026-11-29: "Do more
+  decompiling to find out how we can spawn in the not offered even if their level is not offered or it's a cutscene
+  one", then "you can implement them as well"; NotOffered_Decompile_2026-11-29\).
+  - **Birdman (sitting)** and **Icarus (injected, collision)**: the game's cutscene stand-ins for them have no body, but
+    the game re-dresses its hub person with a look of its own. The tools take the hub person, then send the game's own
+    Apply to that look, check his parts became exactly that look's and place him. Remove puts his own look back first
+    (Icarus's from a cleared copy of his spawn's look; `[Pose] LookBackByCopy`, on). With a mission or its world in, the
+    give-back waits and is sent once the missions allow it.
+  - **Protector (no helmet)**: his bundle (Encroachment, 39.5 MB) is loaded by itself (no world, no mission logic) and
+    his template lent, for his life, to one of the city alert's heli-drop Protector spawners (no lifetime limit, so no
+    saved spawn is used). It's put back after his destructors, then the bundle is let go. Memory and job-queue checks
+    before the load; a bundle still loading is let go at a mission start or a loading screen; the quit is handled. No
+    lend without the characters' destructor hooks. If another spawner shares that spawner's data, or more than 32 are
+    made, the lend ends and the bundle is kept till a loading screen with the donor spawner destroyed (the window says
+    so).
+  - With Diagnostics on, "Load its bundle (test)" for Icarus, Cat and Low-caste man 02 loads and lets go (they stay Not
+    offered). 12 kinds stay Not offered, each with its reason.
+  - Not built: four more kinds through the Drone Works spawner (that route needs proving in game first); Cat and
+    Gabriel have no donor.
+  - Reviewed by its own session in rounds, then independently four times (FINAL 3, 3.1, 3.2, 4). Tests: spawn 457,
+    pose_lone 226 and the rest of its set; Pose window harness 10,770 checks at 3 sizes.
+  - In build **4D05DB37691E** (2026-11-30 18:07, installed with the game closed; GameAnimsHelper.exe 98B4A45A88DA).
+  - FINAL 4, in build **3E1805C36D0C** (2026-11-30 21:50, installed; the helper unchanged): a rare first-step timing
+    race in the spawn steps (there since the first Pose spawn build: a spawn could fail at once with a wrong reason) is
+    guarded; the Protector row's tooltip, the kept bundle's texts and the ended line's counts say what is really still
+    waited for; a loading screen counts only if it comes after the hold.
+  - FINAL 5, in build **FD754B99CAC2** (2026-11-30 23:04): the same race on the Pose window's side (PoseEditor.cpp)
+    guarded; the Spawn row says what a kept bundle waits for; a loading screen whose end the game never sends is taken
+    as gone after 300 s (before, every later loading screen was missed and a kept bundle could stay till quitting).
+  - The load-the-bundle tests WORKED in game on 2026-12-01 (by CT.log: Cat three times, Icarus twice; loaded in 0.1 s,
+    let go about 6 s later, the story unchanged). On 12-01 at 03:11 Birdman was dressed by the game's Apply but given
+    back: the tools waited for parts in his client copy's + 0x100 list, which is the first-person (RenderIn1p) list
+    and reads 0 for NPC looks.
+  - FINAL 6a.1, in build **4CF800A2484B** (2026-12-01 19:59): his client copy is judged by its look ids (as many as
+    the look's parts, at least one new since the Apply, their indexes in the game's unlock map those of the look's
+    parts) and its built bit; a copy that already shows the look is taken as it is. The 3 s limit and the give-back
+    when the look really fails stay. A crash path in the client-list reads (signed bounds: a huge copy if game memory
+    held garbage; also in the installed code) is closed. Checked independently twice (6a, then 6a.1); a rarer wrong
+    "shows the look already" (needs the game's unlock map to number his own parts as the look's) is queued for the
+    next round.
+  - Not tested in game since 6a.1.
+
+- **Pose window > Game animations: eight follow-ups from the independent check** (2026-11-29/30): a helper.log line cut
+  by the read limits is dropped, so no path reaches CT.log half-masked; a path followed by non-ASCII punctuation is
+  masked; `\\?\` folders are matched and a drive-root game shows `<game>\Data`; the tab names the folder when Windows
+  can't name the drive; Play is greyed out on the clip's clock for a single game pose; long paths in index.bin are no
+  longer cut at 512 bytes, a repeated long text is stored once and the long-text check is fast (50,000 in 30 ms); a
+  helper.lock still being deleted counts as another reading. In build **4D05DB37691E** with GameAnimsHelper.exe
+  98B4A45A88DA. Not tested in game.
+
+- **Pose window > Game animations: the game's own animations, played on a held character** (the user, 2026-11-25:
+  "add a new tab for the poser called game animations that has only the in-game animations just like the custom
+  animation ones").
+  - A sixth tab of the Pose window, between Clip and Voice. Read (once) starts GameAnimsHelper.exe, which comes with
+    the tools: outside the game, at idle priority, it reads the single clips of the game's animation banks from the
+    game's own files on this PC, changing nothing there, and writes a list and the clips to Cinematic
+    Tools\GameAnimations (about 427 MB; 1.4 to 2.8 s with the game closed and its files already in Windows' cache, on
+    the tools' test PC; a first read from disk wasn't timed). None of the game's animations are in the tools' download.
+  - Picking a clip plays it on the held character with the Clip tab's controls, plus Hips Stay / Follow, Bone
+    lengths, Face from the clip and Its bones; it takes the place of a file clip and the other way round. Bones are
+    matched by name; nothing is retargeted. Clips the tools can't play (stored as curves, additive, empty, or with
+    none of the held character's bones) are listed greyed, with why.
+  - A check run starts by itself when the list exists and the game's files changed, or the game was started with
+    another data root (-dataPath) than the list's; the tab says which.
+  - Beside the running game: the helper reads the game's cas files through file mappings and closes each file at once,
+    so the game can still open them (a share-0 open of a cas file being read succeeded 165 of 165 times offline). It
+    runs in a job that ends it with the game. CT.log gets no local paths from it: the game folder is written as
+    <game>, another data root as <data root>, the profile folder as %USERPROFILE%.
+  - 2,741 clips on the tools' test PC (2,628 playable). The helper's decoders match a reference decode bit for bit on
+    all of its 2,722 clips, on both data roots; the Pose window harness passes at 13, 17 and 29 px.
+  - Reviewed by its own session and then independently (beside the game, Pose window regressions, build, release and
+    privacy): one privacy problem (full paths in CT.log), four should-fixes and eight nits fixed (2026-11-29); two
+    optional nits left (a crash mid-read leaves clips.tmp until the tab is next opened; clips.tmp isn't written
+    through).
+  - In build **8C30CBA7A1D3** (2026-11-29 15:50; GameAnimsHelper.exe 3FA7FD5E7DA6), installed 16:14 with the game
+    closed (game folder and dist, hashes checked twice; 8934CE32B796 kept in `Playthrough_2026-11-23\builds\`). Not
+    tested in game.
+
+- **Replay playback: the stand-ins no longer use up the game's spawners** (the user, 2026-11-25: "While at it check if
+  the replays broke anything with the game spawners"; Research_Replay_Spawners_2026-11-25.md). The playthrough was
+  clean, but a playback could harm the game's spawners: each stand-in from a spawner with a lifetime limit used up
+  one of its spawns for good (the game counts it and nothing lowers it), so its OnAllKilled could never fire.
+  - The replay now asks only spawners with no lifetime limit (MaxCount below 0); one whose limit has a property
+    connection or can't be read is left to the game too.
+  - It leaves out spawners whose auto-spawn the level cancelled (a Spawn would turn it on again), idle auto-spawn
+    spawners (a Spawn would start them again), and spawners with a Spawn of the level's on its way (the replay would
+    take the level's character). It waits for a spawner busy with one of the tools' own stand-ins.
+  - No Spawn is sent while the spawner's AI pool is full (the game would take one of its AIs out first), read as the
+    game's own handler asks it.
+  - Free roam only: no stand-in comes from a spawner in any mission's world or its approach world (open-world
+    opportunities, hubs and deliveries count as missions), so the spawners' outputs can't touch a mission. Those
+    people are played by a live one of the same data or template within 3000 m, or not shown, and CT.log says why.
+  - A spawner the game destroys before it makes one is followed by another 1 s or more later (addresses come back);
+    what came of each Spawn is read and logged (taken, turned down, held by the AI pool, a spawn on its way); a
+    turned-down one is tried on another spawner. The hand-back at the playback's end is safe against re-entry.
+  - While recording, only the recorded mission's worlds are held (before: every mission's StreamOut).
+  - New config key `[Replay] StandIns` (on): off asks no spawner at all. The menu and CT.log say when stand-ins are
+    off, or when the game's spawner code isn't the code the tools know (then none are asked).
+  - Made in four rounds, each adversarially reviewed and verified against the game image, with harnesses (life 178,
+    limits 210, free roam 334, worlds 58 checks). In build **8C30CBA7A1D3** (2026-11-29, installed 16:14). Not tested
+    in game.
+
+- **Two false lines found in the playthrough's CT.log fixed** (2026-11-25, Research_Playthrough_2026-11-25.md 6.2 #2
+  and #4):
+  - "The game outgrew its positioned / distanced model instance list while using it" came at every unload and at the
+    quit. The game frees the lists to room for 0 then, which isn't a growth. The warning now needs the list to have
+    grown (CameraManager.cpp, WatchInstanceLists).
+  - The 10 s "Frame (performance)" line gave the tools' CPU too high after the drawing stopped for a while (40 s in
+    the playthrough): the camera hook runs on game frames, which went on. When fewer than 20 frames a second were
+    drawn, the line now says so (Perf.cpp).
+  - In build **8934CE32B796** (2026-11-29, installed 03:03). Not tested in game.
+
+- **Playthrough log: everything mission- and event-wide in its own file, for a full playthrough** (the user, 2026-11-23:
+  "can you write a logger that logs everything mission wide / event wide for everything we need?"; see
+  Playthrough_2026-11-23\README.md).
+  - Off unless config.ini has `[Debug] PlaythroughLog = true` (hidden, testing). Then every game start writes
+    Cinematic Tools\Playthrough\PT_<date>_<time>_<pid>.jsonl, a readable .summary.txt and an index.jsonl across starts;
+    MISC shows a status line and a *Mark this moment* button.
+  - What it holds: the game's own messages (about 67 categories on the client and server managers, named from a
+    664-type catalog whose hashes all check out), every CT.log line, missions (seen, gone, abort, worlds, over),
+    sub-levels, bundles (with Diagnostics), spawners, characters / drones / vehicles gone, destroy requests, deaths,
+    Faith's damage, voice lines, Faith's place once a second, pauses, loads, the game's City Alert messages,
+    hitches and stalls.
+  - Written by its own thread from lock-free rings, with caps, disk-space checks, crash and exit paths; when off,
+    each hook-up is one test of a bool. Reviewed (design twice, files, hook-ups); built 2026-11-24 03:16 in
+    491229D5514B, installed. Not tested in game. Offline tools: Playthrough_2026-11-23\tools\check_playthrough.py.
+  - **Used for the user's 4-hour playthrough (2026-11-24): the log was clean** (Research_Playthrough_2026-11-25.md).
+  - **Phase 2 and privacy (2026-11-25 to 11-29, the user's "Yes, fix them"; Research_Playthrough_2026-11-25.md
+    section 7):**
+    - Fewer, better lines: a gate per message type and manager, and a budget per manager. ProcessedInput and
+      PlayerStatsUpdated are left out (they made most of the lines).
+    - Loading: a state taken from the game's own messages. While it lasts, hitches say so (L, load_msgs), and stalls
+      are still written. Decoders for CS_RUN and LevelSetup (play_time_s), and mission flags kept up to 120.
+    - frame.stall now gives the game's frames during the stop.
+    - **Privacy:**
+      - 340 message types are private: only a few known number fields are kept from them. These are the types
+        about other players, accounts, friends, blocked lists, leaderboards, shared and player-made content, the
+        clipboard and connections. The clipboard's type is not logged at all.
+      - Types whose layout isn't known get no payload copy and no text read.
+      - The header writes no paths: the exe, the DLL and each module by file name and location type (game, program
+        files, profile, other), and the log folder relative to the game's.
+      - Config text, CT.log lines and message texts have the profile folder masked as %USERPROFILE%, and any
+        \Users\<name> as \Users\<user>.
+      - The two test harnesses check that no file of a run holds the profile folder.
+    - Reviewed three times (correctness twice, privacy three times). Every problem found was fixed except the round
+      below. Generator, checker and both harnesses pass. In build **8934CE32B796** (2026-11-29, installed 03:03 with
+      the game closed; game folder and dist, hashes checked twice; 491229D5514B kept in
+      `Playthrough_2026-11-23\builds\`). Not tested in game.
+    - **Round 3 (2026-11-29), in build 8C30CBA7A1D3:**
+      - The header names no folder when the game sits at a drive root or a share root.
+      - Types not in the table get no payload at all (raw is empty).
+      - Profiles outside \Users\, the account's folder name anywhere in a path, the Windows user name and its 8.3
+        name are masked; Documents, Pictures and the like outside the profile become %DOCUMENTS% and so on.
+      - The player's persona names are learned from the game's own messages and masked as <persona> in every text,
+        CT line and [CRASH] line, also where a text is cut.
+      - The old research files that held them were rewritten with the names masked (22 places in 3 files).
+      - Other players' names (a time trial's maker, a rival, a friend) are not masked; the log's labels say so.
+      - Reviewed twice more (crash, privacy); harnesses: sources 115, main 73, kill 18, caps 28 checks; 24 mutants.
+
+- **Reflections: 64 instead of the game's 32** (the user, 2026-11-22: "Can we find a workaround to improve the 32
+  limit?", then "ok let's raise it to 64"; Research_Cubemaps_2026-11-22.md section 8).
+  - **GAME > Detail > 64 reflections** (new tick, on, config `ReflectionCubemaps64`). The game keeps a cubemap for
+    each of up to 64 reflection boxes around the camera instead of 32. It still captures the 32 it ranks highest; the
+    others keep theirs until a slot is needed. Lines under the tick say how many are in use now, and why not 64.
+  - **How:** when the game makes its cubemap array, the tools have it made for 64 cubes (two small changes to the
+    sizes in that code, chosen for that one array only), then give the game a list of 64 free slots instead of its 32.
+    The game makes the array when a level loads, before the tools' settings are read, so the tools then ask the game
+    to set its reflections up again, as it does itself after the graphics device is reset (every reflection captured
+    again). The same happens when the tick is turned on or off while playing (at most 3 asks, 5 s apart).
+  - **Only when it fits:** with the game's compute filtering (its pixel-shader filtering keeps a table of 32), on
+    graphics cards with cube arrays, and at 256 x 256 reflections or less (the game's own is 256; at 512, 64 of them
+    would take 1 GB). If an array of 64 can't be made, the game's 32 are made again.
+  - **Back to 32:** turning the tick off (or the game making its array again bigger, or with its pixel shaders) first
+    gives back every slot past 31: those reflections are captured again into slots under 32, as the game's own
+    removal does. If that can't be done safely, 64 are kept and CT.log says why.
+  - **Cost:** about 128 MB more video memory at 256 x 256. Capturing costs the same.
+  - **A guard:** a cubemap past what its array holds is never filtered (the game would write past the array).
+  - CT.log says how the array was made each time ("the game made its cubemap array ...: 64 cubemaps") and each ask
+    to set the reflections up again.
+  - **Reviews:** three rounds read offline against the game's code (39 byte checks, the code changes disassembled).
+    Fixed from them: the array made before the tools' settings were read (the ask above), video memory at bigger
+    sizes (the 256 limit), slots past 31 left handed out on the way back to 32, two arrays made at once on two threads,
+    hooks made in a batch not checked afterwards, an ask left over from the previous level.
+  - Not tested in game yet. Whether the game's lighting shaders take cubemaps 33 to 64 can only be seen in the game.
+  - Build **811AA8441480** (11-22 15:09, Idle priority, the whole shared tree: also the pose session's "every
+    character" spawn). **INSTALLED 15:10:37** with the game
+    closed (game folder and dist, hashes checked; FFC819B60CDB kept in `Cubemaps_2026-11-22\builds\811AA8441480\`).
+    E358B85AD3BE (14:31) was a check build only, never installed. Not committed.
+  - Now in **2900470B6161** (11-22 17:21, the pose session's "take the game's own NPC" added; INSTALLED 17:21:53,
+    hashes checked; 811AA8441480 kept in `Cubemaps_2026-11-22\builds\2900470B6161\`). No cubemap change in it.
+  - **Fix (2026-11-25, from the full playthrough's CT.log, Research_Playthrough_2026-11-25.md 6.2 #1):** at the
+    front end the game made its array at 256 (64 handed out), then again at 512. The give-back to 32 was refused as
+    "the volume list isn't readable" because the front end has no reflection boxes yet. So the 512 array was made
+    with 64 (about 1 GB of video memory) until the city loaded about 10 s later. No list or an empty one now means
+    no box holds a slot: all 32 are free and the 512 array is made with 32. A list that really can't be read still
+    refuses as before. CT.log then says "back to the game's 32 cubemaps (no reflection held a slot past 31; 32 slots
+    free)". Reviewed: no bugs; it confirmed from the game's code that only volumes in that list hold slots, and the
+    list is made before the capture manager and freed after it. Checked offline: the give-back and the array's
+    making taken from Hooks.cpp against a fake game. All ok for: the front end (256 -> 64, then 512 -> 32), broken
+    lists (64 kept, as before), no device info, a level's list, 4 channels with the Dynamic record, the Enlighten
+    refusal, stale records, the tick off, a 64 that isn't made. Hooks.cpp compiled alone with the project's Release
+    settings (no warnings). In the camera session's whole-tree build **8934CE32B796**, installed 2026-11-29 03:03
+    (game folder and dist; hash and the new line checked). Not tested in game.
+
+- **Reflections: the Regatta Bay terrace's broken reflection is hidden** (the user's screenshots, 2026-11-22: "this
+  weird cube map only in this place", then "reflection still looks bad can we hide it?").
+  - Read in the running game: the terrace's reflection box (71 x 13 x 14 m) is captured from a point the level puts
+    inside the curved glass building next to it. So its glass and floor reflected that building's dark, purple-lit
+    inside, with a hard edge where the flat box crosses the curved glass. The tools don't cause it; it's the level's
+    own data.
+  - First try (FFC819B60CDB, 12:33): the box captured from the terrace instead. Seen in game at 18:02 (CT.log: moved,
+    and captured again twice from the menu): it still showed a dark blur on the glass.
+  - **Now GAME > Detail > Hide broken reflections** (the same tick and config `ReflectionCaptureFixes`, on by
+    default): that box is never captured or drawn, and its cubemap slot goes back to the others. The glass there shows
+    the district's distant reflection, as the glass next to it does. Off: the game captures and shows it again.
+  - How (read offline): the game draws a box only while it's marked captured, and captures one only while it's marked
+    waiting and ranked in its top 32. The tools take both marks off that box each frame before the game picks, and
+    rank it last.
+  - Checked offline: the hide's code on its own against test volumes (hide, kept hidden when the game marks it again,
+    shown again, other boxes left alone, a new level). Not tested in game yet.
+  - Two more boxes of the same kind continue east along that building (60 and 62 m long, captured from the level's
+    own point). They're left as they are.
+  - Build **451F1CDB498E** (11-22 18:13, Idle, the whole shared tree), **INSTALLED 18:14:05** with the game closed
+    (game folder and dist, hashes checked; 2900470B6161 kept in `Cubemaps_2026-11-22\builds\451F1CDB498E\`).
+
+- **GAME > Pose window: spawn a character from the game to pose it** (the user, 2026-11-22: "make it possible to spawn
+  characters from the game to animate them however you like (idle animations etc should work as it should)";
+  Research_Pose_Editor_2026-11-08.md section 39).
+  - **Who > Spawn a character from the game** (new): the kinds are the spawn templates the level's own spawners have,
+    each with how many of its spawners are on with room for one more. Pick one and press *Spawn*:
+    - it's made by one of the level's spawners, as the game makes its own (the replay's stand-ins, now with an owner),
+      checked first against the game's AI pool (2 places kept for the game's own squads);
+    - it's put with the game's own teleport on the floor where the camera looks (in front of a wall, under a ceiling),
+      or *next to Faith*, facing the camera, after checks for a floor and room for a body;
+    - with *Take its pose* ticked, its pose is taken as soon as its client copy is found there. One the game doesn't
+      animate (far from Faith) is switched on first, as the replay does, and handed back when it's let go.
+  - Its AI is left as its spawner makes it: the level's monster closets make theirs in stasis (they stay where they're
+    put). While it has no enemy, its animation is set relaxed with the game's own "enemy lost" step
+    (a ready one stands stiff, with no idle moves; that relaxed gives the idle isn't tested yet).
+  - Each spawned one is listed with what it's doing (being made, put in place, in place, woken by the game, moved, gone
+    and why), with *Take*, *Remove* and *Remove all*. At most 8, one on its way at a time. The game's auto-despawn
+    checks don't take them out (its other ways out still can: a level unloading, its AI pool making room).
+  - The stand-ins now have owners (the replay, the Pose window): the replay's playback stop takes out only
+    its own, and removing one goes at the next server update instead of up to a second later.
+  - Downloaded FBX / OBJ models can't be spawned this way (they aren't game characters); see the research section.
+  - Tried in game 2026-11-22: 4 spawns made and put in place (CT.log 12:11-12:12).
+
+- **GAME > Pose window: every character the game has, in the Spawn list** (the user, 2026-11-22: "You should be able to
+  spawn every character you want not only nearby ones"; Research_Pose_Editor_2026-11-08.md section 40).
+  - The list now has all 86 character spawn templates in the game's data (its 92 less Faith's 4 and the 2 runner
+    projections, read offline from its patched data), in four groups, each line's tooltip saying where it lives, how
+    often it can be made and why:
+    - *Can be made now*: spawners of it are in the level, on, with room for one more (as before);
+    - *Its zone is asked for on Spawn* (16 civilian looks, the "balcony" people, when no spawner of it is noted): its
+      spawners live in zones of the city that aren't loaded, it's thought. Its button asks the zone streaming for the
+      nearest of its zones to the camera (a streaming point of the tools' inside it, as for the Shard), waits for it
+      (up to 45 s) and for its spawners (10 s more), then spawns as before, and holds that zone while the spawned one
+      lives (later spawns of the kinds that zone has share it; 4 zones at most), but not while Faith is dead or
+      loading, in a district set to Never, or when the streaming has no room;
+    - *Not now*: the district KSEC (while Faith is in their district) and kinds whose spawners have no room now;
+    - *Not offered* (shown with its tick): the ones the game makes itself as their place loads (one each), the story's
+      own, mission-only and cutscene-only ones.
+  - The spawners are listed by the template they really make: the tools read it as the game's spawner does (its
+    template index, then the template its zone feeds it) with the game's own read-only steps, on the server update,
+    only while the Spawn list is open or a Pose spawn is on its way. The citizen spawners' data names an "error
+    template" while their zone gives them their look; that the list now shows those looks isn't tested in game.
+    A spawner picked for a spawn is checked again when Spawn is sent: if it makes another character by then, another
+    spawner is asked. The replay's stand-ins still choose spawners by the template in the data, as
+    before.
+  - About 25 kinds can be had from anywhere this way (4 KSEC always, 5 KSEC in their districts, 16 civilian looks).
+    Taking the game's own one (the open-world people, the ones made once) isn't built.
+  - Not tested in game yet: whether a zone brought in far from Faith makes its spawners, and how long one takes.
+
+- **GAME > Pose window: the game's own people taken and given back** (the user, 2026-11-22: "Yes, build it", for the
+  kinds the Spawn list didn't offer; Research_Pose_Editor_2026-11-08.md section 41).
+  - **The game's own: taken on Take** (new group in the Spawn list): 29 kinds the game makes only once itself, as their
+    place loads: the vendor, the safehouse runners and the Black November HQ people (by their city zone), and the
+    open-world people (high- and mid-caste, scientists, runners, Dogen's henchmen, Black November: by their character
+    set). Pick one and press *Bring its zone in and take the game's own* (or *its set*): the nearest of its places to
+    the camera is brought in and held, the game's own one there is found, checked to stand still, and moved where the
+    camera looks (or next to Faith) and posed as a spawned one is. Its AI is left as the game had it (not relaxed).
+  - A set is brought in by holding its camera trigger "in", as if the camera were there (the 16 sets the story doesn't
+    switch; never while a loading screen is up or Faith isn't spawned; nothing is sent to the trigger).
+  - *Remove* gives it back: put back exactly where the game had it (its pose let go first, its bones as they were), then
+    its zone or set is let go. The tools never make one of these, nor take one out. A failure after it was moved gives it
+    back too; a loading screen is waited for (nothing is moved during one).
+  - Left out, with the reason in the list: Aline (a story person), Mid-caste woman 02, Noah and Runner 01 (only in sets
+    the story switches).
+  - Some of these people give opportunity missions (those from a set); whether a moved one's offer moves with it isn't
+    known. The game may take a moved one back (its spawner's take-control flag is read and said).
+  - The made-once, open-world and story kinds are no longer offered a plain Spawn (it would use up the game's one-shot
+    spawner).
+  - Not tested in game yet: whether holding a set's trigger in streams the set, and whether its people spawn far from
+    Faith.
+  - In build 2900470B6161 (the whole folder, Idle), installed 2026-11-22 17:21 with the game closed (game folder and dist,
+    hashes checked). The Spawn list's "every character" entry above is in it too (first in 811AA8441480, 15:10).
+
+- **GAME > Pose window: a taken person held in place; look-alikes; Aline (prisoner); the story's state read** (the user,
+  2026-11-22, after trying the takes: the Vendor went back after each move; then "make it possible to spawn in the "Not
+  offered" ones as well even in freeroam" and "Do the necessery decompiling to make these possible";
+  Research_Pose_Editor_2026-11-08.md section 42).
+  - **Held in place:** some of the game's own people (the safehouse and Black November people, the story people) stand
+    in places whose looping animation keeps putting them back at their spot. While one is taken, those animation moves
+    are skipped for it (nothing else of its is stopped), and let go when it's given back. Not with MECMP in the game
+    (MECMP checks the game's code); the Take tooltip says when holding is off. CT.log says how many of the game's moves
+    were held back, so the first try tells whether this keeps them in place.
+  - **Can be made now as a look-alike** (new group in the Spawn list): Enforcer (distant) and Enforcer with baton
+    (cutscene) are made as Enforcer 01, SubProtector v0 (high health) as SubProtector v03, Protector (no baton) as
+    Protector: the same look, and what differs in the game's data is said (the distant one: only its name; the
+    cutscene one: a baton for the gun; v0: its health and 3 melee timings; no baton: its weapon and 2 melee timings).
+    Their button says which kind it makes, and so does the message after it.
+  - **Aline (prisoner)** is taken by her zone like the other people the game makes once, with her warnings in the
+    tooltip (the story may hide her in free roam, two copies of her spawner stand at one spot, her cell's animation may
+    take her back, her zone is the heaviest).
+  - **The story's state and the missions' worlds read (log only):** CT.log gets "Progression (read only)" (Plastic's,
+    Icarus's and the other story people's states, the active mission) and "Missions (read only)" (which runs, which
+    world is in) once a level while the Spawn list shows. Nothing is refused by them yet: the next build uses them to
+    keep the story people safe (Plastic's and Icarus's story states would be reset if their place were let go at the
+    wrong time) once this log shows they read right.
+  - "It went back to where the game had it each time" is now said only when it did each time (and was put away from
+    there). The Spawn help now says what the 11-22 game test showed (zone spawns work; set takes stay; zone takes were
+    taken back).
+  - Not tested in game. In build 5A36ED9C14C1 (the whole folder, Idle), installed 2026-11-22 23:31 with the game closed
+    (game folder and dist, hashes checked twice, the new strings in the DLL).
+
+- **GAME > Pose window: clips and the voice on the spawned people** (the user, 2026-11-22: "also clips fbx .anim animations
+  don't work on spawned character voice overs (probably too) fix it no mistakes"; Research_Pose_Editor_2026-11-08.md
+  section 43).
+  - **Clips (FBX and Unity .anim) play on the game's low-detail people**: the zone citizens the Spawn list makes (the
+    balcony people, the Error templates) have the game's low-detail skeletons, which the tools had no rest pose for, so
+    every clip stopped there. Their rest poses are now in the tools, read from the game's data (and low-detail KSEC's).
+    A woman gets her own (flat or in heels) by her own skeleton; a finger's last joint and a planted toe are aimed as on
+    the full skeletons (they have no fingertip or toe-tip bones). CT.log says how close the body's bone lengths are to the
+    rest used.
+  - **The voice on them moves the head**: they have no face bones at all, so no mouth, eyes or brows can move; with A
+    living face their head now nods, dips at phrase ends, drifts and breathes with the voice. The Voice tab says so, and
+    shows only the head's settings for them.
+  - KSEC and the full-skeleton people (the taken ones, the story people) have their face bones: nothing in the tools
+    stopped the voice on them.
+  - Not tested in game. In build 5A36ED9C14C1 (the whole folder, Idle), installed 2026-11-22 23:31 with the game closed
+    (game folder and dist, hashes checked twice, the new strings in the DLL).
+
+- **GAME > Pose window: posed people no longer shake while their pose moves** (the user, 2026-11-22: "animating spawned in
+  characters have weird flickering"; Research_Pose_Editor_2026-11-08.md section 44).
+  - **The cause, read in the game's code:** the game animates at 30 steps a second and blends its last two steps in
+    every frame between them. A pose handed at weight 1 switches that blend to its reduced one, which blends only a short
+    list of bones (people 15: the hips, spine, neck, head and the right arm; KSEC 16; the low-detail people 4; Faith 27).
+    The tools handed every pose at weight 1, so on a posed person the left arm, the legs, the fingers and the face held
+    each step and jumped at the next, while the torso glided: a 30 Hz shake of the moving limbs. Faith's limbs are in her
+    list, so it hardly showed on her.
+  - **The fix:** the pose is handed at weight 0.99999994 (the largest number below 1). The game then keeps its full blend
+    for every bone; the 0.00000006 of its own animation mixed in can't be seen.
+  - **Let go and idle movement still tell the tools' pose from the game's animation:** with the full blend the game writes
+    a mix of the tools' last two passes into every bone between steps. The tools now take such a mix as their own (also
+    for very slow turns, and when the game skips a step now and then for a far person), so Let go still puts back only
+    what the game doesn't animate. Let go now waits for 2 passes of the game's, so the game's blend can't carry the pose
+    on. A limit, modelled offline: if the game skips every other step for a far person while it runs under about 40 fps,
+    a free-moved bone can still stay partly posed after Let go (that skipping has never been seen).
+  - CT.log: once a hold, the game's list of bones as read and which of them the pose holds; every 10 s while a pose
+    moves, how many frames moved and how many passes the game blended the pose in (the first try tells whether the shake
+    is gone).
+  - **Not changed:** the replay still hands its people at weight 1 (it may shake the same way; not seen in game).
+  - Not tested in game. FINAL handed 2026-11-24 03:16 to the camera session for its whole-tree build (Idle) and its install with the game closed; built 03:16 as 491229D5514B and installed with the game closed (game folder and dist, hashes checked twice)
+
+- **GAME > Pose window: the story people, the Lair's runners and Drone Works' two are offered** (the user, 2026-11-22:
+  "not offered are still not offered in the free world when they should", "tldr "not offered" should be spawnable
+  everywhere"; Research_Pose_Editor_2026-11-08.md section 45).
+  - **Taken from their story places (Take):** Beatrix, Birdman, Plastic, Aline (with Plastic's place), Rebecca, Icarus
+    (collision) and Mid-caste woman 02 (Trainstation). Their place is brought in by holding in the camera trigger the
+    story has on now, as the zone and set takes do.
+  - **The story is read first, and the take refused when it's not safe:** while a mission runs or is being started or
+    stopped, while a mission linked to the place has its world in, where the place makes nobody at this point of the
+    story (Birdman before his route, Icarus outside his states 1-17, Aline before Kingdom Debriefing), and where letting
+    the place go would make the game write the story (Plastic at her story state 3, Icarus's #58 at 8). The take reads it
+    all again when asked; a story person is given back when a mission starts.
+  - **Given back safely:** a place whose let-go would make the game write the story is kept in until that changes, and
+    Plastic's place also while Grid Node Anchor (whose world its trigger sends an event into when it goes) runs or has a
+    world in. Only while the tools can hold it: not through a loading screen, Faith's death or respawn, or the game's
+    exit. 10 s after a story place goes, CT.log compares the story's flags with before and warns if the place's own
+    changed.
+  - **Icarus's trigger #10 (his story states 5-6) is never held:** its going sends an event into Back in the Game's
+    world, read in the game's data to go on to a story write there. At 5-6 he is taken with the tick below, by his other
+    trigger (#1).
+  - **"Also the places the story has off (story-wrong)"** (new tick under the list, off at start, never saved): Nomad,
+    Noah and Runner 01 have their place switched off by the story on this save (also the other runners' Lair homes,
+    Rebecca at 3, Icarus at 5-6 or 8). Ticked, Take switches that place's camera trigger on with the game's own Enable
+    (as the Unbroken Shard tick does), takes its person, and switches it off again once no take holds it, unless the
+    story has it on by then. Story-wrong: they stand where the story had them at another point of it. The tools write
+    nothing to the save.
+  - **Spawned by bringing their mission's world in (Spawn):** Scientist 01 (woman) and the Protector dummy, which only
+    Drone Works' world makes (20.6 MB). Only while no mission runs or is being started or stopped, with Faith more than 60
+    m from its streaming sphere, the game's job queue not full, no loading screen and no replay playing; the world is let
+    go when its spawn goes, when Faith comes within 30 m, when another mission starts (its own mission's start leaves it
+    to the game), and CT.log compares the story's flags after it goes. Its spawners are kept from the replay and the
+    other spawns while it's in.
+  - **Still not offered (15):** Birdman (sitting) and Icarus (injected) need a re-dress the tools have never run on the
+    game's people (an in-game test first); Protector (no helmet), Icarus, Low-caste man 02 and Cat need a mission bundle
+    loaded for their look (after that test); Icarus (no glasses), Gabriel, Construction worker 01 and the Omnistat agent
+    are only in mission bundles of 85-133 MB; Protector (no helmet, no baton), the Enforcer dummy and the 3 Echos can't
+    be made right (a look can't take the baton away; the dummy's lights aren't applied by a look; the Echos' world is
+    353 MB).
+  - Every Not now and Not offered line says why; the tooltips say what's read and what isn't known.
+  - **Reviews:** a review of the whole change (6 reviewers, 3 skeptics: 21 confirmed, 15 depending on the game, all fixed
+    but one, the replay's weight), then two checks of the fixes (17 problems, fixed; the last round checked (4 checkers, 3 skeptics: 5 problems, 4 confirmed, all small: a CT.log text, two tests, a report line; fixed and tested again; 1 refuted)). Offline tests on the
+    final tree: story 152, holds 29, spawn 310, clips 178, head 66, sets 198, fence 38, world 214, the Pose harness 8590 /
+    8590 / 8589, all 0 failed.
+  - Not tested in game. FINAL handed 2026-11-24 03:16 to the camera session for its whole-tree build (Idle) and its install with the game closed; built 03:16 as 491229D5514B and installed with the game closed (game folder and dist, hashes checked twice)
+
+- **The time of day's clock is found where the game keeps it** (B12). VISUALS > Time of day, camera tracks, the
+  replay's time of day, the time-lapse and road traffic's night share all reached the level's clock through a pointer
+  chain that only got there while the game made its updaters in a certain order; made in another order (a
+  quick start could), the tools would have read some other object and written the time into it. Now the clock is read
+  from the game's own holder of the server's time of day clock updater, and taken only when it is the server's clock;
+  the old chain is used only when the holder gives none, with a warning in CT.log, and only when it too reaches the
+  server's clock. Nothing changes where the old chain was right. With Diagnostics on, CT.log says for each level's
+  clock which way found it ("Time of day (diagnostic): the server clock is ...").
+
+- **The start's own hooks go on in two batches** (B8). MinHook stops every thread of the game each time it turns a
+  hook on, and the start turned about 145 on one by one (with Diagnostics on), about 88 of them in util::hooks::Init.
+  Now util::hooks::Init's go on in two batches, one stop each: dxgi's Present and the cursor functions (5), then the
+  game's own code (75 with Diagnostics on, now with the replay bundles' loader hook, which used to be made at the
+  camera's first frame and held it up to 1.9 s). The tools' own code caves (the far lens flares and their draw skip,
+  the reflection captures and their copy, the mission clean-up guard, the job queue) still go on by themselves at
+  once, as before. About 69 stops instead of about 145 (counted from the source, not measured). The modules' hooks, the first frame's,
+  the SSR diagnostic's and every later one still go on one by one, as before. CT.log gets one line at the end of
+  util::hooks::Init: "Hooks: N of the start's own hooks (dxgi's Present, user32's cursor functions, the game's code)
+  went on together in 2 MinHook applies ...". A hook made off (ModelSetTransformBody) stays off. If MinHook can't queue
+  or apply them, they go on one by one as before.
+  - A hook whose first bytes changed before its batch's end (another program hooked that code meanwhile) is made
+    again on top of that hook, so both run, as when that program's hook was there before the tools' (a warning in
+    CT.log). The tools' code caves can't be made again on another hook, which is why they aren't in the batches.
+  - A hook that notes what another one's hook drops never stays on without that one, whether that one was left off
+    or couldn't be made: the spawners (and the stand-ins made from them), the replay's kept people, the culling
+    boxes, the mission worlds, the sound entities, the model groups, the MagRope line and the timelines each need
+    their destructor's hook; the kept mission worlds and kept sub-levels also need the loading screen's hook. A
+    destructor's hook left on alone stays on, as before batches.
+  - What a hook left off at its batch's end had set goes back to what a hook that couldn't be turned on left before
+    batches: the time of day reset, the renderer's add, the camera triggers, the mission worlds, the replay bundles.
+
+- **Reflections: faster after a change, follow the light changed in VISUALS, and fixes to the fast captures** (the
+  user, 2026-11-22: "find improvements to cubemaps"; Research_Cubemaps_2026-11-22.md in the project root).
+  - **What the game does.** It keeps 32 reflection cubemaps for the reflective surfaces around the camera and captures
+    them one at a time, one face every second frame: 12 frames each, about 4 s for all of them at 100 fps. More than 32
+    isn't possible (the number is fixed in the game's GPU resource).
+  - **GAME > Detail > Reflections** (new, config `ReflectionCaptures`):
+    - *Faster after a change* (default): after a camera cut, a change of Outdoor light or Clouds in VISUALS, or the
+      button below, each is captured whole every second frame (2 frames each) until those captures are done.
+    - *Always faster*: like that whenever the game captures one.
+    - *The game's pace*: as the game does.
+    - A *Capture the reflections again* button, and a line when the level has paused its reflections.
+  - **Reflections follow VISUALS > Outdoor light and Clouds.** The game captures them again only when its own checksums
+    of the sun or the sky change, and those are worked out before the tools write their values, so a change made in
+    the menu never reached the reflections. Now they're all captured again 0.6 s after such a change settles.
+  - **Fixed: every reflection captured fast (after a time of day jump, in a time-lapse) had one side showing the
+    previous one's picture** (since 2026-10-23). The game plans a frame's faces twice and copies the second plan back
+    over the first. Its copy writes every face onto the same place, which is right only for its own one face a frame.
+    So with a whole cubemap a frame the first face was never drawn. The tools now make that copy go face by face.
+  - **Fixed: switching to fast between those two plans** counted faces that weren't set up. Now the second plan of a
+    frame gives what the first gave.
+  - While the level has paused its reflections, the tools leave the captures to the game and the time-lapse doesn't
+    wait for them.
+  - **Fixed: after a time of day jump the fast captures stopped after 4 s even mid-round** (below about 21 fps). They
+    now go on while the game is still capturing, up to 30 s.
+  - **Fixed: CAMERA > Time-lapse counted a minimized game window as time waiting for the reflections.**
+  - The catch-up's CT.log lines now say reflections are captured faster only when the tools' hook on them is in place.
+  - With the diagnostics on, CT.log gets the game's capture settings once a level and a line after each faster round
+    (frames, volumes, the frames' average time against before).
+  - Build 2C2AB0B68A1E (the whole folder, Idle), installed 2026-11-22 05:18 with the game closed (game folder and dist,
+    hash checked). Built without errors; not tested in game yet.
+
+- **GAME > Faith in the streets > Solid street: the Black November HQ is solid, and the Sky City station is cleaned up**
+  (the user, 2026-12-08: "this part of the ground level (check faith pos) should be solid as well", "the shard ground
+  floor is still a little messy to navigate around fix it").
+  - The HQ in the Omnistat tunnels: the ring tunnel, its side rooms and the corridor had almost no collision. Floors,
+    walls and ceilings are now solid, doorways open.
+  - The station at the Shard's foot: boxes fitted to what is drawn, so the invisible walls and lips are gone. Both
+    stairs are ramps. Benches, signs and ad columns have their own shape.
+  - The game's own collision of the upper walkways stood 17 cm over the drawn floor, the outside pools' 34 cm: lowered
+    while Solid street is on, and put back when it goes off and she isn't on them.
+  - Checked offline (simulated runs, independent reviews).
+  - In build **C9E0CC2BB3FC** (2026-12-08 22:09, installed with the game closed). Not tested in game.
+
 ## Version 2.1.0
 
 - **Release 2.1.0: diagnostics off for users, no local paths in the DLL, the emotion model a separate download**
@@ -1912,7 +2790,7 @@ finding checked against the code before it was fixed.
       shader. Its puddle sheen also goes from 0.4 to 0.44.
   - Checked before the change: all 12 compiled wet-look headers were byte-identical to their sources, compiled again
     with fxc 10.0.22000 at Idle. After it, only GbufferWetPs.h, WetLookPs.h and WetLookRainPs.h differ, with the same
-    temps and instruction counts. Their disassembly differs only in those constants (-0.30 → -0.33, 0.40 → 0.44).
+    temps and instruction counts. Their disassembly differs only in those constants (-0.30 to -0.33, 0.40 to 0.44).
     Puddle shapes, coverage, the Puddles slider and Faith's steps in them are untouched.
   - Build 209F32FAE109, made by the tattoo session at 23:42:47 (Idle, whole folder, after these files), is INSTALLED in the
     game folder and dist (23:43:58). I checked its DLL: each of the three new shaders' bytecode is in it once, and none
@@ -1981,7 +2859,7 @@ finding checked against the code before it was fixed.
       `Faith_Arms_NoTattoo` (NameHash 4240144052, in the main city's MeshVariationDb) swaps them for
       `t_arms_notattoo_dao / _nrs / _ex`.
     - Decoded and compared: the two colour maps (BC7 and BC3, 2048 x 2048) differ only in the tattoo, in one arm's
-      part of the texture (pixels x 356 – 625, y 174 – 1097; the AO in alpha is the same). The SSS maps differ only in
+      part of the texture (pixels x 356-625, y 174-1097; the AO in alpha is the same). The SSS maps differ only in
       its shape. SkinUpper's UVs cover 60,840 of the tattoo's 60,847 pixels, in every LOD.
     - The other meshes using those maps show none of it. Her top's arm guard (faith_upperbody, gloveArmguard) uses
       t_arms_dao, but its UVs touch no tattoo pixel: they sit on the dark band, which is the same in both maps. The
@@ -2036,7 +2914,7 @@ finding checked against the code before it was fixed.
       translation at + 0x20). The map is the third argument's + 0x20; the list is item + 0x158, the count + 0x14C.
     - It writes the blend to another buffer. So at the function's entry, those records are the animation as the game
       made it that frame, under the pose.
-  - **The tick** (off by default, not saved; with an Amount slider, 0 – 2):
+  - **The tick** (off by default, not saved; with an Amount slider, 0-2):
     - A hook at the blend's entry copies the held bones' records, only for held poses with the tick on. It matches by
       the override's bone buffer (item + 0x130) and the body's slot (item + 0x150; Faith's box pose shares the
       buffers). The other characters' blends just pass through.
@@ -2065,13 +2943,13 @@ finding checked against the code before it was fixed.
     - Its body's local bone 1, world pose and 3x4 matrices stayed 14.5 cm away, where the weapon was before. Nothing
       the game runs while frozen copies a moved entity into a weapon's pose: for the baton (body + 0xB8 = 0) the
       placement only clears the pose's placement flags (0x1432EA220 -> 0x142FD0830) [offline].
-    - CT.log 17:49, time running: the baton was still 20 – 79 cm and the shotgun 89 cm from the posed grips.
+    - CT.log 17:49, time running: the baton was still 20-79 cm and the shotgun 89 cm from the posed grips.
   - **What the tools do now:** they draw each weapon's body themselves, the way the replay draws bodies the game doesn't
     update (FaithReplay.cpp WriteBody).
     - When the pose takes the weapon, its slot buffers are kept.
     - Then, every frame at the camera hook (after the frame's pose jobs, where the tools' writes are drawn: Faith's size
       test), the tools write a rigid move of the kept pose to where the weapon is wanted. That covers local bone 1, bone
-      1 of both animation steps (page + 0x18 / + 0x20, local layout) and the world pose and matrices of bones 1 – n.
+      1 of both animation steps (page + 0x18 / + 0x20, local layout) and the world pose and matrices of bones 1-n.
     - The weapon's body also gets the game's own pose override (bone 1 where it's wanted, weight 1, two buffers in
       turn, the way posed characters get theirs). With time running, a game pose job that rebuilds the weapon after the
       tools' write then rebuilds it there too. If the game rebuilds the weapon's buffers, the kept snapshot is taken
@@ -2107,7 +2985,7 @@ finding checked against the code before it was fixed.
     moved it, a stale put-back after time ran, the weapon's own animation frozen, Undo bringing back a dropped weapon,
     stale log lines, and typed text carried to the next pick. The second round's are fixed too: the weapon's override
     left in its slot after a failed write, and an extreme typed Hips value stranding the weapon's entity.
-  - **The Hips' move is as good as unlimited:** up to 100 km in each axis (was ± 2 m). The city is a few km across;
+  - **The Hips' move is as good as unlimited:** up to 100 km in each axis (was +/- 2 m). The city is a few km across;
     a finite cap keeps the sums from overflowing (the second review round). Its Move is a drag field (drag sideways,
     or double-click and type a number), and dragging the Hips' dot isn't held to 2 m any more. Other bones keep 1 m,
     face bones 0.15 m.
@@ -2168,7 +3046,7 @@ finding checked against the code before it was fixed.
 - **GAME > Pose: "Her hair moves while paused"** (the user, 2026-11-08 15:0x: "faith's hair should be able to move
   when game is paused").
   - Build 470DB0C0E4F4 (11-08 15:25, Idle, whole folder: it holds Free move below and the tattoo session's
-    DA66C4674E51 sources, CameraManager.cpp / FaithOutfit.* of 15:08 – 15:10): STAGED. It installs about 15 s after the
+    DA66C4674E51 sources, CameraManager.cpp / FaithOutfit.* of 15:08-15:10): STAGED. It installs about 15 s after the
     game closes, over older builds only, hash checked twice (stager pid 29828). Dist has it. **Not tested in game.**
   - **Why her hair stopped [decompiled offline]:** the game steps every cloth from its physics step (EAClothSimUpdater
     slot 3, 0x142FA2720 -> the cloth manager's scheduler 0x142FA3A10). Freeze time sets the time scale to 0, so there
@@ -2225,14 +3103,14 @@ finding checked against the code before it was fixed.
     - With the tick, a drag is solved on the game's thread (where the sweeps can be made) at the camera hook, so the
       pose is handed the same frame.
   - **Its own body:** whether the game's sweep hits characters wasn't known. At a character's first drag with the
-    tick, 4 rays go at its chest from 0.8 m away. If 3 or 4 touch something 0.1 – 0.55 m from its middle (its own
-    capsule), what the sweeps touch within 0.5 m of where it stands is left out. The log says which ("Pose: … the
+    tick, 4 rays go at its chest from 0.8 m away. If 3 or 4 touch something 0.1-0.55 m from its middle (its own
+    capsule), what the sweeps touch within 0.5 m of where it stands is left out. The log says which ("Pose: ... the
     world's sweeps hit / don't hit its own body").
   - **The eyes:**
     - Dragging the Eyes group (or one eye, or an iris, with the face ungrouped) turns them to look at a point. That
       point starts 0.5 m in front of them and moves twice as far as the cursor does at their distance. Both eyes look
       at it, so they turn in for a near one.
-    - Each eye's gaze is taken as towards its iris, which sits 0.5 – 1.4 cm in front of the eye's middle in the bind
+    - Each eye's gaze is taken as towards its iris, which sits 0.5-1.4 cm in front of the eye's middle in the bind
       poses of Faith's, KrugerSec's and the women's skeletons [data].
 
 - **GAME > Pose: dragging bones reworked** (the user, 2026-11-08 14:1x: "Improve the UX for the dots ... not smooth at
@@ -2247,8 +3125,8 @@ finding checked against the code before it was fixed.
       them.
     - A bone at the top of its part (the spine's first, a thigh, a shoulder, the neck, a finger's first) swings about
       its own joint instead: its farthest child goes the way the cursor goes.
-    - Checked offline on Faith's and KrugerSec's skeletons, e.g. hand → forearm + arm, foot → knee + thigh, Spine2 →
-      Spine1 + Spine, thigh / spine / neck / shoulder → swing.
+    - Checked offline on Faith's and KrugerSec's skeletons, e.g. hand to forearm + arm, foot to knee + thigh, Spine2 to
+      Spine1 + Spine, thigh / spine / neck / shoulder to swing.
   - **Nearer and farther:** while holding a dot, hold Shift and move the mouse up (farther) or down (nearer), along
     the view, from where it is; let go of Shift to move across the picture again from there, with no jump either way.
     The wheel still works. A hint by the cursor says so.
@@ -2318,8 +3196,8 @@ finding checked against the code before it was fixed.
     - The dots and rings are drawn from the pose as it is that frame, so they follow the mouse at once.
   - The two-bone solve was checked offline (scratchpad twobone_test.py): 2000 random reachable targets were hit
     exactly, the bend side never flipped, and an out-of-reach target gets the limb stretched straight toward it.
-  - **The 13:39 build's test (1CCB0E0956EE, the log 13:43 – 13:47):** the game takes the pose with Freeze time on
-    (1626 – 1759 of every 10 s's frames, 0.0 cm). With time running it took it in 1690 of 1690 and 1530 of 1530 when
+  - **The 13:39 build's test (1CCB0E0956EE, the log 13:43-13:47):** the game takes the pose with Freeze time on
+    (1626-1759 of every 10 s's frames, 0.0 cm). With time running it took it in 1690 of 1690 and 1530 of 1530 when
     the pose was left alone; 1401 of 1502 and 1701 of 1923 when it changed in between (the most off 0.8 cm).
 
 - **Fixed: GAME > Pose's bones not on the model** (the user, 2026-11-08 13:3x: "bones are not in the correct pivot as
@@ -2504,7 +3382,7 @@ finding checked against the code before it was fixed.
     |---|---|---|
     | Behind a 20 m/s object | 4 m | 0.07 m (the 2 cm wobble it was given) |
     | Behind a steady turn | 12 degrees | 0 degrees |
-    | Acceleration from the wobble and the swarm's held steps | 103 m/s² | 6 m/s² |
+    | Acceleration from the wobble and the swarm's held steps | 103 m/s^2 | 6 m/s^2 |
     | Braking from 10 m/s over 1 s | stops 2 m short, then creeps up | runs 0.5 m past, then settles back |
 
     At 1, it runs 2.1 m past instead. The menu's help text says so.
@@ -2643,9 +3521,9 @@ finding checked against the code before it was fixed.
       would let a plain jump through before the clock had the new time (the 2026-10-25 04:35:28 case).
   - **New: the light follows a time-lapse while it runs.**
     - From the disassembly of the game's step (0x143950920): its steps don't go by the clock. Each update adds its
-      game frames (dt × 30) to + 0x58, and a step comes every UpdateInterval (240) of them, about 8 s, lighting the
+      game frames (dt * 30) to + 0x58, and a step comes every UpdateInterval (240) of them, about 8 s, lighting the
       clock + 0, + 240 and + 480 s.
-    - So a 5-second time-lapse got one step (15:24: 00:02 → 20:19, the light changed once, at 20:19).
+    - So a 5-second time-lapse got one step (15:24: 00:02 to 20:19, the light changed once, at 20:19).
     - While the clock runs forward faster than 600 game s a real second:
       - the step count grows by how far the game's own clock went instead;
       - UpdateInterval is set to how far the clock goes in a step's time, measured as the steps come (at least
@@ -2653,7 +3531,7 @@ finding checked against the code before it was fixed.
     - So each step lights where the clock will be when it's shown.
     - It stops below 300 game s a second, on a cut (over 2 h in one update) or a pause. The game's own interval goes
       back on its data at once, and the reset after the time-lapse (as before) redoes the light at the final time.
-    - Checked by bytes before it's used: the step's interval read, its × 30 count (and that the constant is 30) and
+    - Checked by bytes before it's used: the step's interval read, its x 30 count (and that the constant is 30) and
       its progress test. A warning if they differ, then only the start and end resets, as before.
     - Log lines:
       - "Time of day lighting: the clock runs N game minutes a second: the light follows it ..."
@@ -2666,7 +3544,7 @@ finding checked against the code before it was fixed.
   looks, and dots have a right-click menu** (the user, 2026-11-06: "Improve the camera dots UX", "Orbit keyframe
   improvements (make it be able to affect the arch of the dots)", "add something to show where the camera looks").
   - Builds:
-    - 61A8A3B3B34C (11-06 15:03), installed when the game closed at 15:05. In the 15:06–15:12 run, the log shows a
+    - 61A8A3B3B34C (11-06 15:03), installed when the game closed at 15:05. In the 15:06-15:12 run, the log shows a
       keyframe's dot and its curve handle dragged on the path. Orbit dots, arches, the view outlines and the menu
       weren't checked.
     - 96C2959FDA7D (11-06 15:14), installed at 15:15 with the game closed, game folder and dist: adds the preview
@@ -2697,17 +3575,17 @@ finding checked against the code before it was fixed.
   - **Orbit keyframes on the path:**
     - Their dots are turquoise and can be dragged round the focus (before, they couldn't be moved), with Shift for up
       and down.
-    - A dragged keyframe keeps its view relative to the focus. Distance stays within 0.3–5000 m, height within 85°
-      up or down.
+    - A dragged keyframe keeps its view relative to the focus. Distance stays within 0.3-5000 m, height within 85
+      degrees up or down.
   - **The arch of each move round the focus:** a green diamond in its middle.
     - Drag it up or down to raise or dip the arc. That's the keyframe's existing Lift, which Find the best way round
       also sets.
     - Drag it out or in to take the arc further from or nearer the focus in the middle: a new Bulge, sine-shaped
       like Lift.
     - A thin line shows how far it is from the plain arc.
-    - Each is eased back as far as needed to keep the whole arc at least 0.3 m from the focus and within 85° of
+    - Each is eased back as far as needed to keep the whole arc at least 0.3 m from the focus and within 85 degrees of
       level.
-    - The keyframe's row says "rising/dipping … in the middle" and "… m further from/nearer the focus", with a new
+    - The keyframe's row says "rising/dipping ... in the middle" and "... m further from/nearer the focus", with a new
       "Flatten the arch" button.
     - Playing the track goes through the same arch.
   - **Hints and menu:**
@@ -2785,11 +3663,11 @@ finding checked against the code before it was fixed.
   and remove the option after that"). The button, the `Cinematic Tools\Visuals test.txt` trigger and the test's code
   are gone. VISUALS > Depth of field > More settings > *Take test pictures* (and `DoF test.txt`) stays.
   - **The last test (11-05 21:43:42, 97680356920D, the camera still) was right on every step:**
-    - saturation 0.338 → 0.009; grain; exposure +2 (mean 98 → 217); vignette (corners 58 → 32);
-    - sun ×4 (mean 98 → 148, final illuminance 114.7 → 458.9); red sun (red / blue 0.74 → 1.04);
-    - sun rotation +25: a building face goes from sunlit to shade, the sun's direction y 0.760 → 0.964;
+    - saturation 0.338 to 0.009; grain; exposure +2 (mean 98 to 217); vignette (corners 58 to 32);
+    - sun x4 (mean 98 to 148, final illuminance 114.7 to 458.9); red sun (red / blue 0.74 to 1.04);
+    - sun rotation +25: a building face goes from sunlit to shade, the sun's direction y 0.760 to 0.964;
     - lens distortion, chromatic aberration 1.03 and the clouds' swapped layers all visible;
-    - Sky color ×4 nothing, as expected (the game sets it to 0 here).
+    - Sky color x4 nothing, as expected (the game sets it to 0 here).
   - **The run just before it (21:43:09) had one miss:** its red-sun step wasn't red in the picture, though the red sun
     was worked out at the step's start (114.7 / 16.6 / 16.2). The camera was still moving during that run's first
     steps. The cause wasn't found: nothing in the log, and nothing in the menu turns a change off by itself. The same
@@ -2806,16 +3684,16 @@ finding checked against the code before it was fixed.
   - **Fixed: a wet gravel roof turned into one flat mirror.**
     - The G-buffer dumps 20261105_161518 and _161520 show every gravel pixel's facing written straight up, with its
       smoothness raised to 0.70.
-    - Cause: the water's film laid the facing flat on every level surface. The stones (34° off level at the median)
-      were gone, and the game's reflections showed a smooth sheet.
-    - Now the film lies flat only where the game's facing is within 12° of the surface. That covers decals, stains
-      and the turn across a model's triangles. It fades out to nothing past 25°, which is the surface's own relief:
-      gravel, a vent's rim, a box's bevel. Puddles still lie flat.
+    - Cause: the water's film laid the facing flat on every level surface. The stones (34 degrees off level at the
+      median) were gone, and the game's reflections showed a smooth sheet.
+    - Now the film lies flat only where the game's facing is within 12 degrees of the surface. That covers decals,
+      stains and the turn across a model's triangles. It fades out to nothing past 25 degrees, which is the surface's
+      own relief: gravel, a vent's rim, a box's bevel. Puddles still lie flat.
   - Checked by modelling all three dumps:
     - The gravel keeps the game's facing.
-    - These move by more than 1° on under 1.5 % of their pixels, only at edges, a lip and grilles: the concrete path,
-      the box tops and vents of 20261105_161550, and the 11-03 roof box whose triangle lines the flattening was added
-      for.
+    - These move by more than 1 degree on under 1.5 % of their pixels, only at edges, a lip and grilles: the concrete
+      path, the box tops and vents of 20261105_161550, and the 11-03 roof box whose triangle lines the flattening was
+      added for.
   - Only GbufferWetPs changed (35 temps; 11,154 -> 11,162 slots). GbufferWetInfoPs compiles byte-identical. The new
     shader is in the DLL once, and the old one is gone.
   - **Found, not fixed (dump 20261105_161550): an open box top at the foot of a tall wall is drawn dry,** a patch with
@@ -2856,7 +3734,7 @@ finding checked against the code before it was fixed.
     Both calls are guarded (byte checks, `__try`). If either fails, it turns itself off with a line in CT.log.
   - **Removed from Outdoor light:** "Final sun luminance / illuminance" and "Outer space sun luminance / illuminance
     1 / 2". They're the results of that work, so the game overwrote whatever was typed there.
-  - **Fixed in 7D3F5332C04B: the city's sky has its own sun.** The test pictures (below) showed Sun intensity ×4 and a
+  - **Fixed in 7D3F5332C04B: the city's sky has its own sun.** The test pictures (below) showed Sun intensity x4 and a
     red sun changing nothing: the final illuminance stayed 114.29. Read live, the sky's Light 1 doesn't take Outdoor
     light's color (Light1TakesColorFromOutdoorLight 0) and has its own intensity, 200. The menu's Sun color and Sun
     intensity now scale the sky's Light 1 color and intensity, from what they were when the effect was copied from the
@@ -2868,7 +3746,7 @@ finding checked against the code before it was fixed.
     held in the menu's ranges:
     - intensity, radius, size and dimmer;
     - the shadow's cull, fade (up to the cull), radius and dimmer;
-    - the spot's outer angle 1 – 179°, the inner up to the outer;
+    - the spot's outer angle 1-179 degrees, the inner up to the outer;
     - an all-black colour is kept just above 0.
   - **New: VISUALS > *Test every effect (pictures)*** (or the file `Cinematic Tools\Visuals test.txt`). It takes 13
     pictures into `Cinematic Tools\Captures`, 1.5 s apart, each with one change on the game's own values, then puts
@@ -2876,17 +3754,17 @@ finding checked against the code before it was fixed.
   - **What the pictures showed** (11-05 16:10, outside in the city, F958B7826BB0):
     - **Works:** saturation 0, film grain, exposure +2, vignette, lens distortion, the clouds' opacity. (Chromatic
       aberration was counted here too, wrongly: see 16:50.)
-    - **Sun rotation +25 works:** the lit floor 124 → 165, final illuminance 114 → 119, the direction's y (up)
-      0.745 → 0.957. The sun's disc did not move.
-    - **Didn't work** (fixed in 7D3F5332C04B, above): Sun intensity ×4 and a red sun.
-    - **Unclear:** Sky color ×4 changed the shaded wall by +3, no more than the frames drift by themselves.
+    - **Sun rotation +25 works:** the lit floor 124 to 165, final illuminance 114 to 119, the direction's y (up)
+      0.745 to 0.957. The sun's disc did not move.
+    - **Didn't work** (fixed in 7D3F5332C04B, above): Sun intensity x4 and a red sun.
+    - **Unclear:** Sky color x4 changed the shaded wall by +3, no more than the frames drift by themselves.
   - **Again at 16:50 with 48062D8087F6** (same area, the camera a little different, so compared only within this run):
-    - **Sun intensity ×4 works:** final illuminance 114.6 → 458.3, the whole picture brighter, the sky too.
-    - **Red sun works:** final illuminance 114.6 / 110.4 / 107.4 → 114.6 / 16.6 / 16.1; the light, the sky and the
+    - **Sun intensity x4 works:** final illuminance 114.6 to 458.3, the whole picture brighter, the sky too.
+    - **Red sun works:** final illuminance 114.6 / 110.4 / 107.4 to 114.6 / 16.6 / 16.1; the light, the sky and the
       sun's disc red.
-    - **Sun rotation +25 works:** the floor between the railing and the wall goes from shadow to sunlit, 77 → 179
+    - **Sun rotation +25 works:** the floor between the railing and the wall goes from shadow to sunlit, 77 to 179
       (step 03, which changes nothing, gives 77.2).
-    - **Sky color ×4 does nothing, and that's the game:** live, the renderer copies Sky color and Ground color into
+    - **Sky color x4 does nothing, and that's the game:** live, the renderer copies Sky color and Ground color into
       its constants and then sets both to 0 (0x143736063: 0x143791B80, on the bounce light's (Enlighten's) manager).
       The state had sky (0.32, 0.34, 0.40) and ground 0.05, the constants 0. Their only other reader (0x143734D33)
       runs only with a view flag (+ 0x88276) that's 0 here. **New (in 97680356920D):** Outdoor light shows "Sky color and
@@ -2896,18 +3774,18 @@ finding checked against the code before it was fixed.
       the game's sun though its picture had the change. It's now read after the tools' write.
     - **Wrong test value, and the field fixed (in 97680356920D): chromatic aberration.** Its picture (at 16:10 too)
       was the whole frame smeared into streaks, not fringes. The scale is a factor, 1 = none. From the game's code
-      (0x1435C9E63) and its shader: the red is sampled at t.x / (1 + a (s − 1)), t.y / s from the frame's middle, the
+      (0x1435C9E63) and its shader: the red is sampled at t.x / (1 + a (s - 1)), t.y / s from the frame's middle, the
       green at half that, the blue unmoved. The city's own is 1.005 (aspect 0.5), so the test's 0.1 drew the red at a
       tenth of its size with the edges pulled in. Now:
       - the test uses 1.03 (the red about 30 px off at the top and bottom of a 4K frame);
       - the field is "Chromatic aberration scale (1 = none)";
       - its drag step is 0.0005 (it was 0.005, the city's whole effect per pixel dragged);
       - the Filmic effects help explains the scale and the aspect ratio.
-    - Everything else as at 16:10: saturation 0.282 → 0.020, vignette corners 74 → 38, the clouds' sky 103 → 85,
+    - Everything else as at 16:10: saturation 0.282 to 0.020, vignette corners 74 to 38, the clouds' sky 103 to 85,
       exposure +2, grain and lens distortion plainly visible.
   - **Again at 17:35 with 97680356920D, everything works:**
-    - every CT.log line now matches its step: rotation +25 shows the moved sun (direction y 0.760 → 0.963, light
-      114.7 → 119.4), sun ×4 458.9, red sun 114.7 / 16.6 / 16.2;
+    - every CT.log line now matches its step: rotation +25 shows the moved sun (direction y 0.760 to 0.963, light
+      114.7 to 119.4), sun x4 458.9, red sun 114.7 / 16.6 / 16.2;
     - chromatic aberration 1.03: a clean picture. The rail shows separate red, green and blue copies, and the red is
       moved 27 px at the bottom edge and 26 px at the right (the formula gives about 26 and 25 there);
     - the Sky color line's condition read live again: the renderer's sky and ground constants 0. The line itself
@@ -2959,11 +3837,11 @@ finding checked against the code before it was fixed.
     behind, which softened her shoulders by 30 % and, with Sprite, her legs by 37 %. It's now at least 0.25 m in front
     and 0.5 m behind, and fully blurred at least 0.5 m / 1 m past those.
   - **The Simple blur's width (code, the running game and the pictures):**
-    - It's a Gaussian on a half-size copy (1920 × 1027 at 3840 × 2054).
-    - It spans the filter's 3, 5, 7, 9, 15 or 31 pixels of that copy (6 – 62 screen pixels). Its spread is
-      max(Blur factor × Simple max blur, 1) of them.
+    - It's a Gaussian on a half-size copy (1920 x 1027 at 3840 x 2054).
+    - It spans the filter's 3, 5, 7, 9, 15 or 31 pixels of that copy (6-62 screen pixels). Its spread is
+      max(Blur factor * Simple max blur, 1) of them.
     - Nothing caps the filter on PC.
-    - A background edge measured 24 – 26 px wide with the button's set-up (Sprite: 36 – 45 px).
+    - A background edge measured 24-26 px wide with the button's set-up (Sprite: 36-45 px).
     - The menu line and the Blur factor help said "made N wide", which was wrong. They now give spread / taps /
       screen pixels.
     - The button uses the 31-pixel filter with max blur 5 (it was 9 pixels and 2, only about 18 px across at 4K), and
@@ -2983,8 +3861,8 @@ finding checked against the code before it was fixed.
     - **The near and far distances are offsets from the focus distance, not distances from the camera.** The game's
       own ones (near 5 / 8, far 30 / 7) keep everything sharp from 2 m in front of the focus to 30 m behind it. So a
       focus between 0 and 5 m changed nothing near the camera.
-    - **The Simple method read its near pair the other way round.** It's fully blurred at focus − near start and only
-      sharp from focus − 2 near start + near end, so a near start of 0 blurred the focused thing itself. The Sprite
+    - **The Simple method read its near pair the other way round.** It's fully blurred at focus - near start and only
+      sharp from focus - 2 near start + near end, so a near start of 0 blurred the focused thing itself. The Sprite
       method and both far pairs work the expected way: sharp up to start, fully blurred at end (its CoC shader).
   - **The menu now has its own Depth of field layout.**
     - Enable, DoF method, Focus distance, and a *Set up around this focus distance* button. The button gives a clearly
@@ -3939,13 +4817,13 @@ finding checked against the code before it was fixed.
   on 2026-11-03 from the shared folder (holds another session's FDCFC96954D9 of 16:13: the string diff shows only
   this change); INSTALLED 16:29 at game close (game folder + dist, hashes checked). **Not tested in game.**
   - **What the log showed [CT.log 16:18 - 16:20]:**
-    - The bone matrices now went in: 53,400 every 10 s, 178 bones × 300 cloth updates.
+    - The bone matrices now went in: 53,400 every 10 s, 178 bones x 300 cloth updates.
     - Her hair's anchors sat on her head: at 0.40 they were at y 66.222 - 66.307 with her head end at 66.290; at 10
       they were at 78.35 - 80.41 with the head end at 79.97.
     - But a second after 0.01 -> 10, the hair's box spanned 26.6 - 90.0 m. Ten seconds later it was 3 m.
   - **Why [decompiled, and read live]:**
-    - The hair's gravity and wind are in metres and weren't sized. Each step the solver recomputes gravity × dt²
-      from the vector at its simulation + 0x68 (0x143B76390: −8.8375 × (1/30)² = −0.0098194), and its wind from
+    - The hair's gravity and wind are in metres and weren't sized. Each step the solver recomputes gravity * dt^2
+      from the vector at its simulation + 0x68 (0x143B76390: -8.8375 * (1/30)^2 = -0.0098194), and its wind from
       + 0x74, which the game rewrites as the wind changes.
     - So a big Faith's hair moved as in a tenth of the gravity, and a small one's was pulled a hundred times too
       hard.
@@ -4897,7 +5775,7 @@ finding checked against the code before it was fixed.
       it's only taken when it is a D3D view like the game's others.
     - A kept draw whose video slot held one of a channel's recent frames is drawn with that channel's frame of the
       moment.
-    - Where the replay draws such a screen is handed back, and that channel is sized as if a 100 m² screen were there
+    - Where the replay draws such a screen is handed back, and that channel is sized as if a 100 m^2 screen were there
       (at least the game's lowest streamed level, at most level 1), so it streams.
     - The log names the draws matched to a channel ("shows video channel N's frames"), and the ones whose texture
       wasn't any channel's.
@@ -6594,7 +7472,7 @@ finding checked against the code before it was fixed.
   - **Found (read live, read only):** a static model's mesh is reachable from the entity: + 0x30 its data, + 0x98 its
     RigidMeshAsset, + 0x20 its MeshSet. The MeshSet's data has each detail level's sections (triangles, first index,
     vertex start and count, vertex elements, vertex size). For each loaded level, the MeshSet keeps its vertex and
-    index buffers at + 0x50 + level × 0x50, each with the bytes it was made from still in memory. Over every loaded
+    index buffers at + 0x50 + level * 0x50, each with the bytes it was made from still in memory. Over every loaded
     mesh (4474 levels) every buffer's size matched its level and its bytes were readable. The vertex format codes come
     from the game's own enum tables (position Half3, Half4, Float3 or Float4; index format 0x21 = 16-bit, 0x2E = 32-bit).
   - **While it records:** as each moving model first moves, its mesh is copied once (its most detailed level loaded
@@ -7798,7 +8676,7 @@ finding checked against the code before it was fixed.
       The look's fog stays under *Snow fog*. The Weather section's *Haze* is the rain's now.
     - **The half-frozen channel at the Anchor.** There's no render distance for the ice: all of it is drawn every
       frame, however far. The Anchor's channels are `waterplane_01` quads scaled to 1.28 - 1.3 m wide strips, and the
-      ice covers each exactly (the quad is ±2.56 m, centred on its origin). There's no second strip beside that one in
+      ice covers each exactly (the quad is +/-2.56 m, centred on its origin). There's no second strip beside that one in
       the table, so the rest of the channel looks like dry tiles under snow. If the water covers the whole channel in
       the game, an instance is missing from the table.
     - Built as ddd980ae6511 from the whole folder (the rain session's 19:56 work included). All seven shaders were
@@ -7910,7 +8788,7 @@ finding checked against the code before it was fixed.
     there turn down the grey stripes a bit", "Faiths hands get white when she interacts with the ground they shouldn't
     or should get a little snow", "You can also see faiths triangles when snow is at her shoes fix that as well",
     "Also snow on gravel and some surfaces still looks weird do the best research and fix it").
-    - **The ripples** (the grey stripes): ±1.5 % instead of 3.5, gone by 2 cm a pixel instead of 3.
+    - **The ripples** (the grey stripes): +/-1.5 % instead of 3.5, gone by 2 cm a pixel instead of 3.
     - **Her hands and shoes.** Her own box starts 12 cm above her feet, so the snow and her prints stay round them. So
       her shoes, and a hand on the ground, got the snow: on her shoes it lay on each up-facing triangle, one by one.
       And dips under half the snow's depth count as buried, so a hand on the ground was ground. Now:
@@ -8767,7 +9645,7 @@ finding checked against the code before it was fixed.
   again with the new light. While the time keeps jumping (a slider dragged, a fast time-lapse), the reset
   waits until it stops. The game's lighting reads its own copy of the clock, which gets the new time a
   moment after the tools set it; the reset now waits for that copy (at most 10 s). Before, a single jump
-  could find the lighting "already at" the old time and get no reset, so after day → night the city stayed
+  could find the lighting "already at" the old time and get no reset, so after day to night the city stayed
   lit.
 - **Game speed** (CAMERA > Time and HUD): a slider from 0.05x to 2x, with a *1x* button. The game's
   time (its 30 Hz simulation and its frame time) goes slower or faster; the free camera, camera tracks and

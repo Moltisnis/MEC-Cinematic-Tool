@@ -22,6 +22,14 @@ public:
     int Misses;           // checks in a row that found its render light gone
     float SentPlace[3];   // where it was then, and its radius (the game's
     float SentRadius;     // render light has these once it's taken it)
+    ULONGLONG QueuedAt;   // the send that put it in the game's queue (its queued byte clear before)
+    float Had[16][4];     // its place and radius at its last queues (its render light holds one of each)
+    int HadCount;
+    int HadNext;
+    float Held[4];        // what render light HeldHandle held when last found its own (kept while the game's queue waits)
+    WORD HeldHandle;
+    bool HeldSeen;
+    ULONGLONG NoAt;       // the first look that found its render light not its own (0: none waiting)
   };
 
   struct Light
@@ -67,9 +75,10 @@ public:
   // the entity's own transform (a spot shines along -row 2, the way a camera
   // looks). color null: the colour of temperatureK (the game's own Kelvin
   // table); given, that colour. intensity in lumens, attenuationRadius in
-  // metres. Like the menu's lights, one the game drops (a full rebuild of its
-  // lights, a loading screen) is made again (see CheckHandles). Returns its
-  // id, 0 when the light manager is off.
+  // metres. Like the menu's lights, one the game drops or whose render light
+  // goes to another light (a full rebuild of its lights) is made again: a
+  // still one by CheckHandles, a changing one before its next send. Returns
+  // its id, 0 when the light manager is off.
   int AddFixedLight(LightType type, float const rows[16], float const color[3], int temperatureK,
     float intensity, float attenuationRadius);
   void RemoveFixedLight(int id);
@@ -78,6 +87,27 @@ public:
   // Intensity property, data + 0xA8, each time it builds the light). False if
   // it isn't one, or it's being removed. Unchanged, nothing is sent.
   bool SetFixedLightIntensity(int id, float intensity);
+  // All of a fixed light's settings at once (the Timeline's lights), kept within the menu's ranges: rows as
+  // AddFixedLight's; TemperatureK 0: Color, else that temperature's colour; the angles a spot's only. Sent with the
+  // next update when any changed. False if it isn't one, it's being removed, or the game couldn't update it.
+  struct FixedLightSettings
+  {
+    float Rows[16];
+    float Color[3];
+    int TemperatureK;
+    float Intensity;            // lumens
+    float AttenuationRadius;    // m
+    float Size;                 // m
+    float OuterAngle;           // degrees, the whole cone
+    float InnerAngle;
+    float ShadowDimmer;
+    bool CastShadows;
+    bool EmissiveShape;
+    bool On;
+  };
+  bool SetFixedLight(int id, FixedLightSettings const& settings);
+  // The colour of a temperature as the game's own lights have it (1000 - 10000 K; any thread)
+  static void ColorOfTemperature(int kelvin, float color[3]);
 
 private:
   // The main render view's camera: rows right, up, backward, position, and
@@ -209,6 +239,8 @@ private:
   int m_ListHoverId{ 0 };
   // When the cursor was last on a light's dot (DrawOverlay; for HoldsCtrl)
   std::atomic<ULONGLONG> m_CursorOnDotAt{ 0 };
+  // ... with Ctrl held
+  std::atomic<ULONGLONG> m_CtrlOnDotAt{ 0 };
   // The menu's "Move" sliders: how far each has been dragged since it was
   // grabbed, 0 when let go (render thread, under m_Mutex)
   float m_Nudge[3]{};

@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>15.0</VCProjectVersion>
+    <ProjectGuid>{7C2D4E91-5A3B-4F68-B0D2-8E61A9C4F357}</ProjectGuid>
+    <RootNamespace>GameAnimsHelper</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>GameAnimsHelper</TargetName>
+  </PropertyGroup>
+  <!-- Release links whole (no .ilk, no incremental-link padding) -->
+  <PropertyGroup Condition="'$(Configuration)'=='Release'">
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <ConformanceMode>true</ConformanceMode>
+      <!-- a program apart from the tools' DLL (C++14): C++17 here -->
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <!-- ufbx's asserts off, as in the DLL: the C assert() would put the build folder's path in the program -->
+      <PreprocessorDefinitions>UFBX_NO_ASSERT;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreaded</RuntimeLibrary>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
+      <Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/PDBALTPATH:GameAnimsHelper.pdb %(AdditionalOptions)</AdditionalOptions>
+      <OptimizeReferences Condition="'$(Configuration)'=='Release'">true</OptimizeReferences>
+      <EnableCOMDATFolding Condition="'$(Configuration)'=='Release'">true</EnableCOMDATFolding>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="Sb.cpp" />
+    <ClCompile Include="Cas.cpp" />
+    <ClCompile Include="Gd.cpp" />
+    <ClCompile Include="Decode.cpp" />
+    <ClCompile Include="Rows.cpp" />
+    <ClCompile Include="Build.cpp" />
+    <ClCompile Include="..\CT_MirrorsEdge\ufbx\ufbx.c" />
+    <ClCompile Include="..\CT_MirrorsEdge\Camera\GameAnimsCache.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Sb.h" />
+    <ClInclude Include="Cas.h" />
+    <ClInclude Include="Gd.h" />
+    <ClInclude Include="Decode.h" />
+    <ClInclude Include="Rows.h" />
+    <ClInclude Include="Build.h" />
+    <ClInclude Include="..\CT_MirrorsEdge\ufbx\ufbx.h" />
+    <ClInclude Include="..\CT_MirrorsEdge\Camera\GameAnimsFormat.h" />
+    <ClInclude Include="..\CT_MirrorsEdge\Camera\GameAnimsCache.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

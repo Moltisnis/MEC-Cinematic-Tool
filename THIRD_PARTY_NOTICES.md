@@ -9,7 +9,7 @@ licenses are below.
 | [MinHook](https://github.com/TsudaKageyu/minhook) 1.3.3 by Tsuda Kageyu | `minhook/` (one line changed by `build.ps1`, see `minhook/src/buffer.c`) | BSD 2-Clause, below |
 | [Dear ImGui](https://github.com/ocornut/imgui) 1.61 by Omar Cornut | `CT_MirrorsEdge/imgui/` (with the `stb_*` headers by Sean Barrett) | MIT, below (stb: public domain / MIT) |
 | [inih](https://github.com/benhoyt/inih) by Ben Hoyt | `CT_MirrorsEdge/inih/` | New BSD, below |
-| [ufbx](https://github.com/ufbx/ufbx) 0.23.1 by Samuli Raivio (commit 26a482ae, unchanged) | `CT_MirrorsEdge/ufbx/` (reads the animation clips' FBX files) | MIT or public domain (Unlicense), its own choice of two; below |
+| [ufbx](https://github.com/ufbx/ufbx) 0.23.1 by Samuli Raivio (commit 26a482ae, unchanged) | `CT_MirrorsEdge/ufbx/` (reads the animation clips' FBX files; also compiled into `GameAnimsHelper.exe` and `GameVoicesHelper.exe`, which use its zlib inflate to read the game's compressed files) | MIT or public domain (Unlicense), its own choice of two; below |
 | ProggyClean.ttf by Tristan Grimmer (Dear ImGui's default font) | in `CT_MirrorsEdge/imgui/imgui_draw.cpp` | MIT (as stated there) |
 | [C++/WinRT](https://github.com/microsoft/cppwinrt) by Microsoft | the Windows SDK's `cppwinrt` headers (not in this repository), compiled into `EmotionHelper.exe` only | MIT, below |
 

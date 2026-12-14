@@ -1,6 +1,6 @@
 #pragma once
 // The game's own face poses that the feeling layer is made of. Made by gen_feel_tables.py from the game's data
-// (the ANT bank sp_maincity_win32_antstate, FacePoseLibraryAsset, as decoded by the game-data research into
+// (one of the game's animation banks, its FacePoseLibraryAsset, as decoded by the game-data research into
 // facepose_tables.tsv): not to be edited by hand. Two libraries whose bind pose is exactly a rest pose of the tools:
 // Faith (on her rest pose) and Gabriel (on the man's). Per pose, the LEFT side's bones and the middle's, each as a
 // move (mm along the head's Right / Up / Forward, added to the bone's local translation) and a turn (a rotation

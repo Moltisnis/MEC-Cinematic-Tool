@@ -232,6 +232,7 @@ namespace
   const float ReachBase = 0.5f;
   const float ReachPerMetre = 0.8f;
   const float ReachMax = 2.5f;
+  const float SlopeNy = 0.7f;                     // a sloped box she can stand on (its top's normal up this much)
   const float NearDistance = 0.75f;               // a tile or prop this close to her: her capsule and a frame or two
   const float MakeTolerance = 0.03f;              // a new tile near her: its top no more than this over her feet
   const float LeadDistance = 0.3f;                //   anywhere within this of her (a frame or two at a sprint)
@@ -311,7 +312,8 @@ namespace
   // Street level's plan round her handed over with all of it made (each frame's), since when (0: not)
   std::atomic<bool> g_PlanAllMade{ false };
   ULONGLONG g_PlanAllMadeSince = 0;
-  // The props data has the Sky City reshape's stand-ins (skycity::DataProbes): 1 the base block's, 2 the hull's
+  // The props data has the Sky City reshape's stand-ins (skycity::DataProbes): 1 the base block's, 2 the hull's, 4 the
+  // upper walkways' and outside pools'
   int g_SkyDataHas = 0;
   // The tools' bodies in the game's physics, for the hit hook: how many, their hknpWorld, each id's surface
   // (SurfaceDecls; 0: not one of the tools')
@@ -2493,6 +2495,25 @@ namespace
     d = sqrtf(dx * dx + dz * dz);
   }
 
+  // Whether her body (feet + MakeTolerance to her head, NearDistance round) is clear of the turned box i along one of
+  // the box's axes, or her feet are over its sloped top (SlopeNy: up to 45 degrees; a ramp she's on)
+  bool ClearOfHer(unsigned i, float fx, float fy, float fz)
+  {
+    Props::Box const& b = g_Props.Boxes[i];
+    float const* half = &g_Props.Halves[(size_t)b.Shape * 3];
+    float dx = fx - b.Rows[9], dz = fz - b.Rows[11], y0 = fy + MakeTolerance - b.Rows[10], y1 = fy + PropHeight - b.Rows[10];
+    for (int a = 0; a < 3; ++a)
+    {
+      float const* r = &b.Rows[a * 3];
+      float at = dx * r[0] + dz * r[2], reach = half[a] + NearDistance * sqrtf(r[0] * r[0] + r[2] * r[2]);
+      if (at + (std::min)(y0 * r[1], y1 * r[1]) > reach || at + (std::max)(y0 * r[1], y1 * r[1]) < -reach)
+        return true;
+      if (fabsf(r[1]) >= SlopeNy && (at + y0 * r[1]) * (r[1] < 0.f ? -1.f : 1.f) >= half[a])
+        return true;
+    }
+    return false;
+  }
+
   // Whether box i (b: it, or its copy in the cache) is wanted with her feet at fx, fy, fz, and its distance
   template <class B>
   bool Wanted(B const& b, unsigned i, float fx, float fy, float fz, std::vector<unsigned __int64> const& made, Near& out)
@@ -2506,7 +2527,7 @@ namespace
     // Never made round her (her feet to her head against its box), unless its top is at or under her feet (a
     // floor she's on: it can't hold her inside it)
     bool make = !(d <= NearDistance && fy + PropHeight > b.Min[1] && fy - 0.1f < b.Max[1]) ||
-      b.Max[1] <= fy + MakeTolerance;
+      b.Max[1] <= fy + MakeTolerance || ClearOfHer(i, fx, fy, fz);
     // (made looked at only for those it decides: most are within reach)
     if ((d > PropRadius || dy > PropReachY || !make) && !Contains(made, (unsigned __int64)i))
       return false;
@@ -3979,10 +4000,12 @@ namespace
     };
 
     // Its members (their Rows and Box unused): the shapes are in their physics
-    const int MemberCount = 2;
+    const int MemberCount = 4;
     const gates::Piece Members[MemberCount] = {
       { "skycity_building_01_mesh", 1, 7225, 2, 0, {}, {} },
-      { "skycity_buildings_trainstation_exterior_mesh", 1, 6753, 3, 0, {}, {} } };
+      { "skycity_buildings_trainstation_exterior_mesh", 1, 6753, 3, 0, {}, {} },
+      { "skycity_buildings_trainstation_interior_mesh", 1, 7746, 1, 0, {}, {} },
+      { "skycity_buildings_trainstation_exterior_water_mesh", 1, 14001, 1, 0, {}, {} } };
     struct Shape
     {
       const char* Name;             // in the log
@@ -3995,7 +4018,9 @@ namespace
       int OpenedCount;
       bool Tops;                    // Faith on a top of that space is out of it (false: the shape's own rest is over it)
       int DataBit;                  // g_SkyDataHas: the props data has its stand-ins
+      bool Quiet;                   // one of many alike: only the first is logged
     };
+#include "SkyCityLow.h"
     // An object's header (+ 0x30 .. + 0x4F: its arrays' counts and offsets, the offsets the same in both images) and its
     // arrays after it
     const int HeaderStart = 0x30, DataStart = 0x50;
@@ -4089,7 +4114,7 @@ namespace
       { 0.2915865f, -0.0001613f, -0.9565444f, -3097.1066919f },
       { -0.0034228f, 0.9999312f, 0.0112210f, -107.2883378f },
     };
-    const int ShapeCount = 6;
+    const int ShapeCount = 6 + LowCount;
     const Shape Shapes[ShapeCount] = {
       { "Sky City's base block (its west face to the station hall's east end)", 0, { 2406608, 2408624 }, 400, BlockFile,
         BlockTools, BlockOpened, 6, true, 1 },
@@ -4102,17 +4127,20 @@ namespace
       { "Sky City's leaf 72679 (the hall's low ceiling over its east end, its south edge)", 0, { 2420768, 2422784 }, 400,
         Ceiling72679File, Ceiling72679Tools, Ceiling72679Opened, 8, false, 1 },
       { "Sky City's leaf 72656 (the hall's low ceiling over its east end, its east edge)", 0, { 2407568, 2409584 }, 960,
-        Ceiling72656File, Ceiling72656Tools, Ceiling72656Opened, 22, false, 1 } };
+        Ceiling72656File, Ceiling72656Tools, Ceiling72656Opened, 22, false, 1 },
+      SKYCITY_LOW };
     static_assert(sizeof(BlockFile) == 400 - 0x10 && sizeof(BlockTools) == 400 - 0x10 && sizeof(WedgeFile) == 496 - 0x10 &&
       sizeof(WedgeTools) == 496 - 0x10 && sizeof(Ceiling72657File) == 880 - 0x10 && sizeof(Ceiling72657Tools) == 880 - 0x10 &&
       sizeof(Ceiling72678File) == 400 - 0x10 && sizeof(Ceiling72678Tools) == 400 - 0x10 &&
       sizeof(Ceiling72679File) == 400 - 0x10 && sizeof(Ceiling72679Tools) == 400 - 0x10 &&
       sizeof(Ceiling72656File) == 960 - 0x10 && sizeof(Ceiling72656Tools) == 960 - 0x10, "an image is its object from + 0x10");
-    // Points only the stand-ins hold (inside a box of the new props data; in none of GroundProps v12's): the fill's
-    // three parts at h 90, three of the hull's stand-in boxes' middles (reshape/cconsts.py, hullprobes.py)
-    const float DataProbes[6][3] = {
-      { 729.596f, 124.545f, -2855.316f }, { 787.863f, 126.890f, -3046.458f }, { 748.936f, 125.323f, -2918.759f },
-      { 685.742f, 161.299f, -2912.637f }, { 743.831f, 166.318f, -2896.568f }, { 760.598f, 168.919f, -2891.555f } };
+    // Points inside the stand-ins' boxes: three of the fill's, three of the hull's
+    const int ProbeCount = 9;
+    const float DataProbes[ProbeCount][3] = {
+      { 741.183f, 124.545f, -2876.385f }, { 792.303f, 126.890f, -3044.084f }, { 752.800f, 125.323f, -2914.496f },
+      { 685.742f, 161.299f, -2912.637f }, { 743.831f, 166.318f, -2896.568f }, { 760.598f, 168.919f, -2891.555f },
+      // the walkways' rims (made with the lowered walkways)
+      { 697.927f, 147.265f, -2898.292f }, { 707.371f, 147.720f, -2940.363f }, { 723.806f, 147.679f, -2927.254f } };
     const float Middle[2] = { 740.f, -2950.f };       // the station's (x, z)
     const float SearchDistance = 600.f;              // its zone's group looked for while she's this near
     const ULONGLONG SearchMs = 3000;
@@ -4125,7 +4153,7 @@ namespace
     // facing up, TopNy or more): her feet no more than OnTopBelow under it
     const float BodyAt[5] = { 0.15f, 0.6f, 1.05f, 1.5f, 1.85f };
     const float BodyRadius = 0.35f;
-    const float TopNy = 0.7f, OnTopBelow = 0.1f;
+    const float TopNy = 0.7f, OnTopBelow = 0.1f, LowOnTopBelow = 0.02f;   // (the lowered tops are 0.17 and 0.34 m down)
     // The records' (DogenDoor.cpp's)
     const int RecordWorldOffset = 0x30;
     const int StaticRecordHavokIdOffset = 0x50;
@@ -4198,12 +4226,12 @@ namespace
     // Which of the stand-ins the props data has (DataProbes in a box of it): g_SkyDataHas's bits
     int DataHas(Props const& props)
     {
-      bool in[6] = {};
+      bool in[ProbeCount] = {};
       for (Props::Box const& b : props.Boxes)
       {
         if (b.Min[0] > 1e29f)
           continue;
-        for (int k = 0; k < 6; ++k)
+        for (int k = 0; k < ProbeCount; ++k)
         {
           float const* p = DataProbes[k];
           if (in[k] || p[0] < b.Min[0] || p[0] > b.Max[0] || p[1] < b.Min[1] || p[1] > b.Max[1] || p[2] < b.Min[2] ||
@@ -4217,7 +4245,7 @@ namespace
           in[k] = inside;
         }
       }
-      return (in[0] && in[1] && in[2] ? 1 : 0) | (in[3] && in[4] && in[5] ? 2 : 0);
+      return (in[0] && in[1] && in[2] ? 1 : 0) | (in[3] && in[4] && in[5] ? 2 : 0) | (in[6] && in[7] && in[8] ? 4 : 0);
     }
 
     // An image's bytes at an object's offset (image byte 0 is the object's + 0x10)
@@ -4292,7 +4320,8 @@ namespace
       }
       for (int i = 0; i < s.OpenedCount && s.Tops; ++i)
         onTop |= s.Opened[i][1] >= TopNy &&
-          s.Opened[i][0] * feet[0] + s.Opened[i][1] * feet[1] + s.Opened[i][2] * feet[2] + s.Opened[i][3] >= -OnTopBelow;
+          s.Opened[i][0] * feet[0] + s.Opened[i][1] * feet[1] + s.Opened[i][2] * feet[2] + s.Opened[i][3] >=
+            -(s.DataBit == 4 ? LowOnTopBelow : OnTopBelow);
     }
 
     // A body of the component: its Havok world, id and shape (the record's, DogenDoor.cpp's), and its world's index in
@@ -4785,7 +4814,7 @@ namespace
             ss.Changed = asTools > 0;
             seen = true;
           }
-          if (a.Now[k])
+          if (a.Now[k] && !s.Quiet)
           {
             if (asTools && !asFile && !unknown)
               util::log::Write("Street level: %s changed in the game's collision (%d of its zone's bodies; Faith at %.1f %.1f "
@@ -4818,7 +4847,7 @@ namespace
             util::log::Write("Street level: %s: %d of its zone's bodies aren't as the tools know them (left as they are)%s%s",
               s.Name, unknown, read, bytes);
           }
-          if (a.OtherBytes[k] && !ss.OtherBytesLogged && util::DiagnosticsOn())
+          if (a.OtherBytes[k] && !ss.OtherBytesLogged && !s.Quiet && util::DiagnosticsOn())
           {
             ss.OtherBytesLogged = true;
             char list[300] = "";   // (all 48 of them fit: 6 characters each)
@@ -4829,7 +4858,7 @@ namespace
             util::log::Write("Street level (diagnostic): %s: the game has bytes of it the tools don't go by that aren't as "
               "its file has them (left as they are):%s", s.Name, list);
           }
-          if (a.Other[k] && !ss.OtherLogged)
+          if (a.Other[k] && !ss.OtherLogged && !s.Quiet)
           {
             ss.OtherLogged = true;
             util::log::Write("Street level: %s: %d of its zone's bodies are in another world with their own copy of its "
@@ -4916,7 +4945,7 @@ namespace
         if (ms.Ps.Group && !gates::StillPiece(Members[m], ms.Ps))
         {
           for (int k = 0; k < ShapeCount; ++k)
-            if (Shapes[k].Member == m)
+            if (Shapes[k].Member == m && !Shapes[k].Quiet)
               util::log::Write("Street level: %s: its zone's model group is gone (streamed out)%s", Shapes[k].Name,
                 g_State[k].Changed ? "; it comes back as its file has it" : "");
           ForgetMember(m);
@@ -5061,8 +5090,10 @@ void ground::Init()
     g_SkyDataHas = skycity::DataHas(g_Props);
     util::log::Write("Street level: the props data %s the stand-ins for Sky City's base block (and the station hall's low "
       "ceiling over its east end) and %s the Sky City station's north wedge's: %s", (g_SkyDataHas & 1) ? "has" : "hasn't",
-      (g_SkyDataHas & 2) ? "has" : "hasn't", g_SkyDataHas == 3 ? "both are reshaped while Solid street is on" :
-      g_SkyDataHas ? "only that one is reshaped" : "neither is reshaped");
+      (g_SkyDataHas & 2) ? "has" : "hasn't", (g_SkyDataHas & 3) == 3 ? "both are reshaped while Solid street is on" :
+      (g_SkyDataHas & 3) ? "only that one is reshaped" : "neither is reshaped");
+    if (!(g_SkyDataHas & 4))
+      util::log::Write("Street level: the props data hasn't the rims of the station's upper walkways: those stay as they are");
   }
   skycity::CheckImages();
   g_Shapes.assign(TileShapeCount + g_Props.Halves.size() / 3, 0);
@@ -5392,7 +5423,7 @@ void ground::Update(bool hasFaith, float const* feet)
     sprintf_s(text, "Going off once Faith is out of the Sky City station's space the tools opened (its collision comes "
       "back then); %d tiles and %d props round her", notes.Tiles, notes.Props);
   else
-    sprintf_s(text, "%d ground tiles and %d props round Faith%s, %d bodies in the game's physics. Under her: %s",
+    sprintf_s(text, "%d ground tiles and %d props round Faith%s, %d bodies in the game's physics.\nUnder her: %s",
       notes.Tiles, notes.Props, notes.PropsCapped ? " (the nearest)" : "", g_BodyCount.load(), under);
   SetStatus(text, false);
 }

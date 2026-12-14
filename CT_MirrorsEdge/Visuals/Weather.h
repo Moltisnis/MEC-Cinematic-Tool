@@ -107,6 +107,8 @@ namespace weather
     float Depth;              // HeightFogDepth (+ 0x94)
     float SeenUpTo;           // HeightFogVisibilityRange (+ 0x98)
     float MinTransmittance;   // the sky's MinHeightFogTransmittance (sky block + 0x24C)
+    bool SunKnown;            // SunDir read
+    float SunDir[3];          // toward the sun, unit length (state + 0x1B90, worked out from the sun's rotation by 0x1436E9990)
   };
   FogParams GetFog();
   // The wet surfaces (render thread): where it's dry, under the roofs found

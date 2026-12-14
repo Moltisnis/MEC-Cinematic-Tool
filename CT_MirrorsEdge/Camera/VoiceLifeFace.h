@@ -27,6 +27,11 @@ namespace voice_face
     bool Brows = false;                    // the six eyebrow bones: brow raises
     // [CHECK 2] (off too when the eye bones lie the other way round against the nose: left and right not known)
     bool Head = false;                     // the Head bone: nods, turns, tilts
+    // [HEAD ONLY] (2026-11-22) The game's low-detail people (skeleton_*_balc: no Face bone, no eyes, lids or brows):
+    // FindHeadRig's. The head's axes below are then in the Head bone's own frame (not the Face bone's), made from the
+    // Head's rest rotation in the model, HeadRestQ; only the head part is there.
+    bool HeadOnly = false;
+    float HeadRestQ[4] = { 0.f, 0.f, 0.f, 1.f };
     int Face = -1, HeadBone = -1;
     int Neck1 = -1;                        // the Head's parent when it is Neck1 (-1: the Head takes the whole turn)
     int EyeBone[2] = { -1, -1 };           // [ALIVE] LeftEye, RightEye (on the Face bone; the axes are taken from them)
@@ -60,6 +65,16 @@ namespace voice_face
   // no Face bone, no eye bones to take the axes from), or the bones lie where no axes can be made of them.
   bool FindLifeRig(int bones, char const* const* names, short const* parents, float const* locals, LifeRig& rig);
 
+  // [HEAD ONLY] The head alone, on a skeleton with no Face bone (the game's low-detail people): in the Head bone's own
+  // frame, Up from it to HeadEnd (as posed: locals), Right the character's right at rest (its model -X, PoseRest.h,
+  // carried into the Head's frame by restHeadModelQ, the Head's rest rotation in the model) made square to Up, Forward
+  // Up x Right; the signs as FindLifeRig's; Neck1 for its share as there. False, Ok false: a Face bone is there (that is
+  // FindLifeRig's rig), no Head with a parent, no HeadEnd on it, a bone's pose not numbers, HeadEnd nearer than 5 cm or
+  // further than 50 cm, the rest rotation none (null, or no rotation), or the rest's right within 60 degrees of Up.
+  bool FindHeadRig(int bones, char const* const* names, short const* parents, float const* locals,
+    float const* restHeadModelQ, LifeRig& rig);
+  const float HeadEndNear = 0.05f, HeadEndFar = 0.5f;
+
   // What the voice's analysis gives for one moment (voice_life::Frame)
   struct LifeShape
   {
@@ -89,7 +104,7 @@ namespace voice_face
 
   // The shape's offsets APPENDED to out (from out.Count on, never over MaxDriven; never one of the mouth's bones; a
   // part that does nothing this moment adds nothing). headLocalQ, faceLocalQ: the Head's and the Face bone's local
-  // rotations as they are posed now, before this layer. neck1LocalQ: Neck1's, if the caller has it (else the one
+  // rotations as they are posed now, before this layer (a HeadOnly rig: faceLocalQ isn't used, and may be null). neck1LocalQ: Neck1's, if the caller has it (else the one
   // the rig was found with is used: it only carries the axis of Neck1's small share).
   // [CHECK 3] The rotations are made unit length here; a head or face rotation that is no rotation (not numbers,
   // or far from unit length) leaves the head alone, a Neck1 rotation that is none is taken as not handed.

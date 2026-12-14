@@ -47,3 +47,20 @@ CT_MirrorsEdge/Resources/GroundProps.bin
 
 # Private research notes, kept outside the repository
 MEC_Reverse_Notes.md
+
+# What GameAnimsHelper.exe writes (the game's animations read from the user's own files: never committed)
+index.bin
+clips.bin
+helper.lock
+progress.txt
+progress.tmp
+Read with the game closed.cmd
+
+# What GameVoicesHelper.exe writes (the game's voice lines read from the user's own files: never committed)
+list.tsv
+result.txt
+decode.mp3
+Read the voice lines with the game closed.cmd
+
+# Crash dumps of the shell tools
+*.stackdump
