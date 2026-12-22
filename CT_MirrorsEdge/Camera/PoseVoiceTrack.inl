@@ -456,7 +456,7 @@ namespace
     }
     // (the one in Held::Voice heard only while the track moves: its player opened then, again if an open failed; none
     // made while it stands, so a trim dragged there copies nothing)
-    bool moving = h.KeyTrackMoving && !g_TrackPreview;
+    bool moving = h.KeyTrackMoving && !(g_TrackPreview || g_TrackPaused);
     if (r.Live >= 0 && moving)
       OpenSectionPlayer(r.Sections[(size_t)r.Live], h.Voice);
     // The ones starting within VoiceRunIn while the track moves: their players asked for from before their start;

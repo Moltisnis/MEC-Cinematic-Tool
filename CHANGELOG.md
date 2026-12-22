@@ -1,5 +1,53 @@
 # Changelog
 
+## Version 2.2.1
+
+- **Release 2.2.1** (2026-12-22). The Collision Editor's live link is not in this release.
+
+- **VISUALS > Images in first person**: your pictures now show in first person too, not only with the free camera, and
+  they stay in place while you move and look around.
+  - The depth they are drawn against is taken from the game's own G-buffer and first lit pass, not from another target
+    of the same shape.
+  - The game leaves stray numbers in the w column of its first person camera. The tools now set it to 0 0 0 1 as the
+    game does, so pictures, the green screen and replay shapes no longer move with the camera.
+
+- **VISUALS > Images: Opacity** fades a picture. It brightened it before.
+
+- **Crash with other overlays loaded late** (GridNode and MECMP): their hooks on the game's Present could call each other
+  in a circle through the tools until the stack ran out. After 4 rounds in one frame the tools show the frame with
+  Present1, and CT.log says so once.
+
+- **Pose keyframes: hands, feet and breathing**.
+  - With Loose timing a hand gets to its last key at its keys' speed. It went on at half speed.
+  - While a key is dragged on the Pose timeline a standing foot goes with its keys at once.
+  - "Feet stay put between keyframes" also works on the Track clock while the playhead is dragged, the track is paused or
+    Time-lapse holds it.
+  - Undo through steps with no keys no longer makes the breathing jump, and one close pair of keys no longer cuts the
+    loose timing for the whole clip.
+
+- **VISUALS and the Timeline: height fog and volumetric fog**.
+  - Roof drips, drainpipe water and splashes are fogged by the Timeline's fog at their own distance, and lightning bolts
+    fade in it.
+  - The sky colour the haze uses is read more exactly: bright clouds, the sun's disc and cables in front of the sky no
+    longer pull it off.
+  - A slow frame no longer drops the height fog or switches the game's light volume off and on. The game's volume settings
+    are put back while the fog isn't drawn.
+  - The height fog starts at the volumetric part's View distance only while that part can draw.
+  - The default fog and sun colours are sRGB-encoded (0.699 0.82 1 and 0.537 0.537 0.389) to match Unreal's look. Saved
+    tracks and settings keep their own colours.
+
+- **GAME > Faith in the streets > Solid street: every street prop's collision rebuilt**.
+  - Real shapes (round and shaped pieces) in place of boxes, stairs as a slope, open doors and windows, corners within
+    10 cm.
+  - Less game memory (about 173 MB, was 252 MB). The DLL is about 35 MB bigger, as the shapes' points barely pack.
+  - A lowered Sky City walkway piece stays under Faith after a physics fault until she steps off.
+
+- The voice player and the thunder load Windows' audio files only from Windows' own folder.
+
+- `build.ps1` uses the 64-bit compiler: the 32-bit one can run out of memory on GroundLevel.cpp.
+
+- Checked offline. The pictures were also run in the game; the rest has not been tested in game.
+
 ## Version 2.2.0
 
 - **Release 2.2.0** (2026-12-14).

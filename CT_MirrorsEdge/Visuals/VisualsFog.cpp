@@ -81,8 +81,10 @@ namespace visfog
     std::string before = ConfigText(s);
     ImGui::PushID("VisualsFog");
     ImGui::PushTextWrapPos(0.f);
-    ImGui::TextDisabled("Unreal's exponential height fog over the game's picture, as the Timeline's fog key. The "
-      "Timeline's own fog shows instead while its track plays or is previewed with a fog row on.");
+    ImGui::TextDisabled("Unreal's exponential height fog over the game's picture, as the Timeline's fog key. A Timeline "
+      "fog row that is on drives the fog instead while it shows on the Timeline's clock: the camera on, the track with "
+      "two keyframes or more (or the camera cuts on), and a track playing or the Timeline window open and unfolded "
+      "(none where its key is off).");
     ImGui::PopTextWrapPos();
     ImGui::Checkbox("On", &on);
     ImGui::ItemTooltip("The fog shown, with or without the camera. Off again at each start; its settings are kept.");

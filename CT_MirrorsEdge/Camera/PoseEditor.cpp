@@ -1210,6 +1210,7 @@ namespace
     unsigned KeysAppliedRevision;             // their Revision then
     bool KeysAppliedOk;                      // false: make the pose from them next frame
     unsigned KeysSavedRevision;               // the keys' Revision at the last autosave
+    unsigned KeysDragRevision;                // ... after a keyframe's last drag on the Pose timeline (FootLock)
     unsigned AnimSavedRevision;               // its Animation row's Revision and On then
     bool AnimSavedOn;
     unsigned VoicesSavedRevision;             // its Voices row's Revision and On then
@@ -1245,6 +1246,8 @@ namespace
     bool MotionRising;                       // the layers coming in or on (not fading)
     float CarryNow[MaxBones];                // each bone's soft stops' carry laid in now (LooseLocal),
     int CarrySeg[MaxBones];                  // and the key it's past (a new move: all of it)
+    double LooseDelay[MaxBones];             // each bone's loose timing delay last frame (LooseLocal)
+    double LooseMost[MaxBones];              // and the most it could be by the keys around (-1: none)
     unsigned CarryRevision;                  // the keys' Revision those keys were found in
     double LifeWrapped;                      // a loop's wraps as its rhythm eases in (the non-loop rhythm's time goes on)
     bool KeysWrapped;                        // the keyframes' time came to where it is by a loop's wrap (not set or
@@ -1253,8 +1256,9 @@ namespace
     double KeysTail, KeysTailAt;             // (KeysTailAt: the layers' time it started at)
     unsigned KeysTailRevision;
     double LayersLength;                     // the keyframes' Length the layers last read (KeepKeys)
-    float FootWeight;                        // Foot lock's own weight: as MotionWeight, but the layers stopping doesn't
-                                             // take it
+    float FootWeight;                        // Foot lock's own weight: in as the keyframes play or the track holds
+                                             // them (UpdateMotionWeight)
+    bool FootFading;                         // it changed this frame
     pose_keys::Anim FootKeys;                // the keyframes Foot lock last read (FootKeysOk, FootRevision) and when
     double FootTime;                         // (FootTime): the feet ease from them as the keys go off or an edit moves
     unsigned FootRevision;                   // where a foot stands
@@ -1263,7 +1267,8 @@ namespace
                                              // set between frames)
     float FootFromPlace[2][3];               // each foot's stand as shown when an edit moved it (FootFromIn: the
     float FootFromTurn[2][4];                // lock's share of it then), and how far the ease from it has come
-    float FootFromIn[2], FootBlend[2];       // (FootBlend; 1: none);
+    float FootFromIn[2], FootBlend[2];       // (FootBlend; 1: none); FootFromShare: a keyframe drag's change of the
+    float FootFromShare[2];                  // share alone (FootFromIn under 0);
     float FootGap[2][3], FootGapTurn[2][4];  // what the edit moved the foot by where the lock didn't hold it
     float FootRaw[2][FloatsPerBone];         // each foot before its lock, the last frame Foot lock worked on it
     bool FootRawOk[2];
@@ -1503,7 +1508,7 @@ namespace
   bool g_HelpersFollow = true;               // roll and twist bones follow their elbow, knee, hand or upper bone
   float g_LooseTiming = 0.5f;                // while the keyframes play: the head and arms follow the chest a moment later
   float g_FollowThrough = 0.5f;              // while the keyframes play: the head, arms and hands lag and settle
-  bool g_FootLock = true;                    // while the keyframes play: a foot still at the keys either side stays put
+  bool g_FootLock = true;                    // as the keys play or the track holds them: a foot still at both keys stays put
   float g_SoftStops = 0.5f;                  // while the keyframes play: a part carries a little past a stop and settles
   bool g_SidesApart = true;                  // loose timing: the right arm a little after the left
   float g_Breathing = 0.5f;                  // while the keyframes play: the chest and shoulders breathe
@@ -1518,6 +1523,7 @@ namespace
   // The keyframes (PLAN.md 2.2 - 2.5); all called under g_Mutex.
   bool PlayingKeys(Held const& h);
   bool ClipUsable(Held const& h);
+  bool KeyRefDiffers(Held const& h, int bone);
   bool TrackHoldsTime(Held const& h);
   bool KeysCurrent(Held const& h);
   void PushKeyUndo(Held& h, bool merge = false);
@@ -3243,6 +3249,7 @@ namespace
     h.KeysAppliedOk = true;
     h.KeysWrapped = false;
     h.KeysSavedRevision = 0;
+    h.KeysDragRevision = 0;
     h.AnimSavedRevision = 0;
     h.AnimSavedOn = true;
     h.VoicesSavedRevision = 0;
@@ -7474,10 +7481,10 @@ namespace
     VoicePlay const& v = h.Voice;
     if (!v.Sound || !v.On)
       return false;
-    // (the Timeline window's playhead dragged: the mouth follows it, no sound: a drag would play bursts, and play
-    // forwards while dragged back; 2026-11-30)
+    // (the Timeline window's playhead dragged, or a paused track's moved: the mouth follows it, no sound: a drag would
+    // play bursts, and play forwards while dragged back; 2026-11-30)
     if (v.Clock == VoiceTrackTime)
-      return h.KeyTrackMoving && !g_TrackPreview;
+      return h.KeyTrackMoving && !(g_TrackPreview || g_TrackPaused);
     if (v.Clock != VoiceKeysTime)
       return v.Playing;
     // The keyframes' playhead: moved on by its own clock only while there are keyframes (KeepKeys), whether or not
@@ -7485,10 +7492,10 @@ namespace
     if (h.Keys.Channels.empty() || !h.Keys.Playing)
       return false;
     if (h.Keys.Clock == pose_keys::Clock_Track)
-      return h.KeyTrackMoving && !g_TrackPreview;
+      return h.KeyTrackMoving && !(g_TrackPreview || g_TrackPaused);
     if (h.Keys.Clock == pose_keys::Clock_Clip)
       return ClipUsable(h) && h.Clip.Playing && !AnimRowOn(h) &&
-        !(h.Clip.Clock == ClipTrackTime && g_TrackPreview);
+        !(h.Clip.Clock == ClipTrackTime && (g_TrackPreview || g_TrackPaused));
     return true;
   }
 
@@ -8243,6 +8250,18 @@ namespace
       }
   }
 
+  // The pose changes every frame by itself: a clip, the Animation row, the keyframes playing (or their time moved last
+  // frame: that pose is the one checked), a playing layer or Foot lock fading (only while switched on: with all off the
+  // pose is the keys'), a voice
+  bool PoseMoves(Held const& h)
+  {
+    return ClipLive(h) || (AnimRowOn(h) && h.Anim.Moving) || PlayingKeys(h) || h.KeysTimeMoved ||
+      (h.MotionWeight > 0.f && (LayersAsked() || g_FollowThrough > 0.f)) ||
+      (g_FootLock && (h.FootFading || h.FootBlend[0] < 1.f || h.FootBlend[1] < 1.f)) || (h.Voice.Sound &&
+      h.Voice.On && (h.Voice.Rig.Ok || (h.Voice.Life && h.Voice.LifeRig.Ok) || (h.Voice.FeelRig.Ok && (h.Voice.Life ||
+      h.Voice.Feel >= 0))) && h.Voice.Moving);
+  }
+
   // Every frame for a held pose: its slots found again, the check of what the
   // game made of last frame's pose, the world pose for the dots, and this
   // frame's pose handed. Game thread.
@@ -8308,10 +8327,7 @@ namespace
     // (not while a clip, the keyframes or a voice change the pose every frame: the game can be a frame behind a
     // changing pose, and a jaw that opens fast would count as "not taken"; Voice.Moving is still the frame
     // before's here, the frame whose hand-over is checked)
-    bool poseMoves = ClipLive(h) || (AnimRowOn(h) && h.Anim.Moving) || PlayingKeys(h) || h.MotionWeight > 0.f ||
-      h.FootWeight > 0.f || h.FootBlend[0] < 1.f || h.FootBlend[1] < 1.f || (h.Voice.Sound && h.Voice.On &&
-      (h.Voice.Rig.Ok || (h.Voice.Life && h.Voice.LifeRig.Ok) || (h.Voice.FeelRig.Ok && (h.Voice.Life || h.Voice.Feel >= 0))) &&
-      h.Voice.Moving);
+    bool poseMoves = PoseMoves(h);
     // [FLICKER] While it moves: whether the game's local pose changed since the frame before, for its held bones in the
     // game's reduced list and for the others (with the full frame blend every bone changes every frame; with the
     // reduced one the others only at the game's 30 Hz steps)
@@ -9711,7 +9727,7 @@ namespace
     h.LayersLength = a.Length;
     bool wasPlaying = a.Playing;
     pose_keys::Advance(a, g_ClipRealDt, g_ClipGameScale, g_ClipTrackTime, c.Time, ClipUsable(h));
-    h.KeysTimeMoved = a.Time != timeBefore;
+    h.KeysTimeMoved = a.On && a.Time != timeBefore;
     // How far it moved (the follow-through's springs step by it): a loop's wrap is time going on, not back
     double dt = a.Time - timeBefore;
     if (dt < 0.0 && a.Loop && a.Length > 0.0 && timeBefore - a.Time > 0.5 * a.Length)
@@ -14074,8 +14090,9 @@ namespace
       "at 1), most where it holds still, so a held pose isn't a statue. It repeats with a loop. Half once Idle movement "
       "is in; not with an animation clip or the Animation row on. 0: off.");
     configChanged |= ImGui::Checkbox("Feet stay put between keyframes", &g_FootLock);
-    ImGui::HelpMarker("While the keyframes play, a foot that's in the same place at the keyframes either side stays there "
-      "instead of sliding. Not with an animation clip on.");
+    ImGui::HelpMarker("While the keyframes play, a foot that's in the same place at the keyframes either side stays "
+      "there instead of sliding. On the Track clock also while the Timeline window shows its time or the track is "
+      "paused, except while a leg or the Hips have a change not keyframed yet. Not with an animation clip on.");
 
     ImGui::SubHeading("On the picture");
     configChanged |= ImGui::Checkbox("The picked bone's path over the keyframes", &g_ShowTrail);
@@ -16144,7 +16161,7 @@ namespace
         ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "This character has no mouth bones the tools know (Faith, "
           "KrugerSec and people with a full skeleton have them): no mouth moves.");
       // (a Timeline section's player opens only while the track plays)
-      if (v.Player < 0 && live && !(h.KeyTrackMoving && !g_TrackPreview))
+      if (v.Player < 0 && live && !(h.KeyTrackMoving && !(g_TrackPreview || g_TrackPaused)))
         ImGui::TextDisabled("%s", v.Heard ? "Its sound is heard while the track plays (its player opens then)." :
           "Its player opens while the track plays (The sound is heard is off: only the mouth moves).");
       else if (v.Player < 0)
@@ -17033,7 +17050,7 @@ namespace
         if (g_KeyDrag.Bone == -2)
         {
           pose_keys::MoveKeysAt(h.Keys, g_KeyDrag.StartTime, time);
-          ++h.Keys.Revision;
+          h.KeysDragRevision = ++h.Keys.Revision;
           g_KeyDrag.LastTime = time;
           if (!TrackHoldsTime(h))
             SetPlayhead(h, time);
@@ -17050,7 +17067,7 @@ namespace
           else
           {
             pose_keys::MoveKey(h.Keys, g_KeyDrag.Bone, key, time);
-            ++h.Keys.Revision;
+            h.KeysDragRevision = ++h.Keys.Revision;
             g_KeyDrag.LastTime = time;
             if (!TrackHoldsTime(h))
               SetPlayhead(h, time);

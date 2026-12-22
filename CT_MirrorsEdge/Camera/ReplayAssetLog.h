@@ -65,7 +65,7 @@ namespace replay_assetlog
   // .cpp's "The Pose window's mission world" says how). A kind only its mission's world makes (pose_spawn_catalog::
   // Worlds: Drone Works', for Scientist 01 (woman) and the Protector dummy) is spawned by bringing that world in: the
   // mission entity's own 0x143A7A0A0(entity, true) on the server's thread, as the replay's mission world asks, only
-  // while its gates pass; its spawners fenced from the replay, KSEC in the streets and plain spawns; let go by the plain
+  // while its gates pass; its spawners fenced from the replay and plain spawns; let go by the plain
   // StreamOut event alone (never 0x143A7A0A0(entity, false): it writes 3 mission fields). One world at a time. Not
   // tried in game.
   enum { PoseWorld_None, PoseWorld_Asked, PoseWorld_In, PoseWorld_Going, PoseWorld_Refused, PoseWorld_Lost,

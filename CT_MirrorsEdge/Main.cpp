@@ -1161,6 +1161,8 @@ void Main::OnPresent(IDXGISwapChain* pSwapChain)
         // frame's depth
         worldimages::Apply(pSwapChain, g_d3d11Device, g_d3d11Context);
       }
+      else
+        volfog::Shutdown();   // (the game's light volume settings back while it isn't drawn)
       greenplane::Apply(pSwapChain, g_d3d11Device, g_d3d11Context);
       // The snow's copies of the game's G-buffer are this frame's only (GameFrame.h)
       gameframe::FrameEnd();

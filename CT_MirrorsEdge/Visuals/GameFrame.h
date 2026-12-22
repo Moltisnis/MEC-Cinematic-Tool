@@ -32,6 +32,9 @@ namespace gameframe
   // (the facing, WetLook.hlsl's GameSurfaceAt: the wet look's in the rain,
   // a third less to copy; 2026-11-01, the weather session)
   void Want(ID3D11DeviceContext* pImmediate, bool copies, bool all = true);
+  // Render thread: the passes watched (the hook put in once), no copies
+  // asked for (the scene's depth for GreenPlane's users, from its G-buffer and lit passes)
+  void WatchPasses(ID3D11DeviceContext* pImmediate);
   // Render thread (the replay's render target hook): the immediate
   // context's pass changes from -> to (ReplayGameDraws' Pass: -1 none, 0 the
   // G-buffer, 1 its decals, 2 the lit, others), with the targets about to be

@@ -22,9 +22,8 @@
 #include <string>
 #include <vector>
 
-// See PoseSpawn.h. The game's code below is what the KSEC streets code reads and calls (the KSEC session's reads,
-// 2026-11-14 .. 11-22; Research_KSec_Chases_2026-11-14.md), copied with its byte checks (the user kept KSEC streets out
-// of the release, so this doesn't lean on its file), each checked again here before anything is called.
+// See PoseSpawn.h. The game's code below (read 2026-11-14 .. 11-22) is copied with its byte checks, each checked again
+// here before anything is called.
 namespace
 {
   // ---- The game's code
@@ -78,7 +77,7 @@ namespace
   // movzx eax, byte [rcx + 0x171]; ret
   const BYTE BrainStasisGetterBytes[] = { 0x0F, 0xB6, 0x81, 0x71, 0x01, 0x00, 0x00, 0xC3 };
 
-  // Relaxed (the KSEC session's read, 2026-11-22): the server's AI animation manager ([brain + 0x1D0]) replicates a
+  // Relaxed (read 2026-11-22): the server's AI animation manager ([brain + 0x1D0]) replicates a
   // "ready" byte (+ 0x74) that the client turns into its ReadyBinding (1) or RelaxedBinding (0); idle fidgets need
   // Relaxed [inferred from the names]. Only the brain's slot 59 (0x1439367D0: the manager's look-at cleared,
   // 0x14398A480, then ready 0, 0x14398A4B0) sets it back to 0, and the game calls it on its "enemy lost" path
@@ -93,15 +92,15 @@ namespace
   const BYTE ReadySetBytes[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB6, 0xFA, 0x48, 0x89, 0xCB,
     0x48, 0x83, 0xC1, 0x48, 0xBA, 0x0F, 0xA2, 0x4F, 0xC3, 0x8D, 0x92, 0x01, 0x5E, 0xB0, 0x3C, 0xE8, 0x4C, 0x3F, 0xAF, 0xFF, 0x40,
     0x88, 0x7B, 0x74, 0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3 };
-  // Only while it has no enemy, as KSEC streets relaxes its own (RelaxStep): the tree's "no enemy" test, [brain +
-  // 0x100] slot 26 (0x142CB41A0: [+ 0x48] and its first entry not null), read as the game's own does it
+  // Only while it has no enemy: the tree's "no enemy" test, [brain + 0x100] slot 26 (0x142CB41A0: [+ 0x48] and its
+  // first entry not null), read as the game's own does it
   const __int64 HasEnemyRva = 0x2CB41A0;
   const int HasEnemySlot = 26, BrainEnemiesOffset = 0x100, EnemyListOffset = 0x48;
   // mov rcx, [rcx + 0x48]; xor eax, eax; test rcx, rcx; je +0xB; mov rcx, [rcx]; test rcx, rcx; setne al; ret
   const BYTE HasEnemyBytes[] = { 0x48, 0x8B, 0x49, 0x48, 0x31, 0xC0, 0x48, 0x85, 0xC9, 0x74, 0x0B, 0x48, 0x8B, 0x09, 0x48, 0x85,
     0xC9, 0x0F, 0x95, 0xD0, 0xC3 };
 
-  // The game's AI pool (read in the game's code 2026-11-16 by the KSEC session): a spawn from
+  // The game's AI pool (read in the game's code 2026-11-16): a spawn from
   // a spawner is checked against its group's pool; at its max the game first takes out an AI of that pool with no
   // enemy, far from the player and out of view: never the Pose window's (Util/Hooks.cpp's hPoolPicker). Read for the logs.
   const __int64 PoolCoordinatorRva = 0x2548710, PoolClassRangeRva = 0x28577E8;
@@ -152,10 +151,10 @@ namespace
   const ULONGLONG LoneFreshMs = 1100;   // the hooks' notes of the spawners are newer than this (their SpawnedNoteMs)
   const ULONGLONG LoneQueueWaitMs = 60000;   // a big load's wait for the game's job queue under a quarter full
   const ULONGLONG LoneWaitsEveryMs = 250;   // why the queued lone kinds wait, read again
-  const ULONGLONG CheckAfterMs = 500;         // its place read this long after a teleport (as KSEC streets does)
+  const ULONGLONG CheckAfterMs = 500;         // its place read this long after a teleport
   const int MaxTeleports = 3;
   const float StayHorizontal = 1.5f, StayBelow = 1.f, StayAbove = 1.f;   // m: "it stayed where it was put"
-  const float LiftOnPut = 0.05f;              // m over the ground it's put on (KSEC streets' PutOn)
+  const float LiftOnPut = 0.05f;              // m over the ground it's put on (PutOn)
   const ULONGLONG PlacedEveryMs = 500;
   const ULONGLONG RelaxEveryMs = 5000;
   const int MaxRelaxes = 5;
@@ -1157,7 +1156,7 @@ namespace
     }
   }
 
-  // Its feet on the spot, facing (x, z) (KSEC streets' PutOn: rows right, up, forward, place)
+  // Its feet on the spot, facing (x, z) (rows right, up, forward, place)
   bool PutOn(__int64 character, float const* spot, float const* facing)
   {
     float fx = facing[0], fz = facing[1], fl = sqrtf(fx * fx + fz * fz);
@@ -1225,7 +1224,7 @@ namespace
     }
   }
 
-  // Whether it has an enemy (KSEC streets' HasEnemy): true (left to the game) when it can't be read
+  // Whether it has an enemy: true (left to the game) when it can't be read
   bool HasEnemy(__int64 brain)
   {
     __int64 base = (__int64)g_gameHandle;
@@ -1259,8 +1258,7 @@ namespace
     }
   }
 
-  // The game's own "enemy lost" relax (KSEC streets' CallRelax): readiness 1, then the brain's slot 59; ready and
-  // readiness after (-1 unread)
+  // The game's own "enemy lost" relax: readiness 1, then the brain's slot 59; ready and readiness after (-1 unread)
   bool CallRelax(__int64 brain, int* readyAfter, int* readinessAfter)
   {
     __int64 base = (__int64)g_gameHandle;
@@ -1550,7 +1548,7 @@ namespace
       s.BrainLogged = true;
       return;
     }
-    // (the game's "enemy lost" step only on one with no enemy, as KSEC streets does: one that fights is left to the game)
+    // (the game's "enemy lost" step only on one with no enemy: one that fights is left to the game)
     if (HasEnemy(brain))
     {
       if (!s.EnemyLogged)
@@ -2538,8 +2536,8 @@ namespace
         Say(s, "Looking for a spawner of it...");
         return;
       }
-      // Its spawners busy with other stand-ins (the replay's, KSEC streets', or one removed here while it was being
-      // made): each is free again once made or given up, within the hooks' 15 s (timed from when the wait started).
+      // Its spawners busy with other stand-ins (the replay's, or one removed here while it was being made): each is
+      // free again once made or given up, within the hooks' 15 s (timed from when the wait started).
       // Then, for RoomWaitMs, one that has no room just after it was busy (the removed one's character, made then, being
       // taken out: when its place frees isn't known)
       if (busy > 0)
@@ -7343,8 +7341,8 @@ int pose_spawn::Kinds(Kind* out, int most)
 {
   if (!g_Available || !out || most <= 0)
     return 0;
-  // (notes built for another owner - the replay, KSEC streets - list the spawners by their data's template: none then,
-  // till the next update builds them for this window)
+  // (notes built for another owner (the replay) list the spawners by their data's template: none then, till the next
+  // update builds them for this window)
   if (!util::hooks::SpawnerNotesForPose())
     return 0;
   const int MaxRead = 128;
@@ -8123,7 +8121,7 @@ void pose_spawn::ServerUpdate()
     return;
   ULONGLONG now = GetTickCount64();
   g_ServerSeenAt.store(now, std::memory_order_relaxed);
-  // (with spawning not available too: KSEC in the streets and the hooks' sends read Quitting)
+  // (with spawning not available too: the hooks' sends read Quitting)
   ServeQuit(now);
   if (!g_Available)
     return;

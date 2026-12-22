@@ -68,7 +68,8 @@ namespace
   // the next frame's camera while the depth was still this frame's: the wet
   // surfaces' puddles, their dry patches and the flash swam and flickered
   // as the camera moved (the user, 22:0x). Given up at the end of each Present
-  // (FrameEnd); without a clear in a frame the hook's last one is used.
+  // (FrameEnd); also taken as the frame's G-buffer pass begins when no clear
+  // was seen first; without either the hook's last one is used.
   bool g_FrameViewOk = false;
   float g_FrameViewTransform[16]{};
   float g_FrameViewProjection[16]{};
@@ -105,15 +106,22 @@ namespace
   D3D11_TEXTURE2D_DESC g_DepthCopyDesc{};
   UINT g_FrameWidth = 0, g_FrameHeight = 0;
   int g_ClearsThisFrame = 0;   // the scene depth's depth clears since the last Present
-  int g_CopiedAt = -1;         // this frame: -1 not yet, 0 at Present, n before its nth clear
+  int g_CopiedAt = -1;         // this frame: -1 not yet, 0 at Present, CopiedAtLitPass, n before its nth clear
+  // This frame: the scene's depth is its G-buffer pass's (OnScenePass), or
+  // its lit pass's other one (OnSceneLit); the frame's camera taken (at a
+  // clear or that pass)
+  bool g_PassThisFrame = false, g_LitTarget = false, g_CameraTaken = false;
   // This frame's, once taken (TakeFrameDepth before Apply): Apply uses the same
   bool g_FrameTaken = false;
   ComPtr<ID3D11ShaderResourceView> g_FrameView;
   D3D11_TEXTURE2D_DESC g_FrameDesc{};
   int g_FrameClears = 0, g_FrameCopiedAt = -1;
+  int g_FrameSource = greenplane::DepthFromClears;
   // Diagnostic (temporary): what was seen, logged once a second while it's on
   int g_DepthClearsSeen = 0, g_LastClears = 0, g_LastCopiedAt = -1;
   bool g_LoggedFound = false, g_LoggedCopyFailed = false;
+  bool g_LoggedLitCopy = false, g_LoggedNoLit = false, g_LoggedLitTaken = false, g_LoggedLitKept = false;
+  int g_LoggedDropped = 0;
   // Diagnostic (temporary): the game's depth at three places (the top middle,
   // the middle, the bottom middle), read back a frame or more later
   ComPtr<ID3D11Texture2D> g_Probe;
@@ -132,6 +140,34 @@ namespace
   bool g_Hooked = false;
   ULONGLONG g_LoggedAt = 0;
   D3DStateBackup g_Backup;   // big: its class instance lists
+
+  // The frame's camera (see g_FrameViewOk): the hook's last one now. Not
+  // under g_DepthMutex (never both held)
+  void TakeFrameCamera()
+  {
+    std::lock_guard<std::mutex> lock(g_Mutex);
+    g_FrameViewOk = g_ViewOk;
+    memcpy(g_FrameViewTransform, g_ViewTransform, sizeof(g_ViewTransform));
+    memcpy(g_FrameViewProjection, g_ViewProjection, sizeof(g_ViewProjection));
+    if (util::DiagnosticsOn())   // diagnostics only (see TakeFrameDepth)
+      g_FrameViewSeq = g_ViewSeq;
+  }
+
+  // Under g_DepthMutex: a G-buffer pass's depth taken for the scene's, told
+  // once each (the first few: the game may take turns with two)
+  void NotePassDepth(ID3D11Texture2D* pTexture, D3D11_TEXTURE2D_DESC const& desc)
+  {
+    static void* s_told[8] = {};
+    static int s_toldCount = 0;
+    for (int i = 0; i < s_toldCount; ++i)
+      if (s_told[i] == pTexture)
+        return;
+    if (s_toldCount >= 8)
+      return;
+    s_told[s_toldCount++] = pTexture;
+    util::log::Write("Green screen: the scene's depth taken from the game's G-buffer pass: 0x%p, %u x %u, format %d (the frame %u x %u)",
+      pTexture, desc.Width, desc.Height, (int)desc.Format, g_FrameWidth, g_FrameHeight);
+  }
 
   // A depth format's typeless family and the view that reads its depth
   bool DepthFormats(DXGI_FORMAT format, DXGI_FORMAT& typeless, DXGI_FORMAT& view)
@@ -200,10 +236,11 @@ namespace
   // G-buffer pass isn't told apart yet, or clears its depth some other way):
   // those are given up on (gameframe::ForgetSceneDepths), so the scene's
   // depth is taken the old way and the wet look, the haze, the puddles and
-  // the snow never wait on a target that isn't cleared any more
-  void NoteStaleDepth(int sceneClears)
+  // the snow never wait on a target that isn't cleared any more. A frame
+  // whose G-buffer pass was seen (scenePass) isn't one of them
+  void NoteStaleDepth(int sceneClears, bool scenePass)
   {
-    if (sceneClears == 0 && g_OtherClearsThisFrame > 0)
+    if (sceneClears == 0 && !scenePass && g_OtherClearsThisFrame > 0)
     {
       if (++g_StaleFrames == StaleDepthFrames)
       {
@@ -328,7 +365,7 @@ namespace
   }
 
   // A render view's camera transform and projection (false: no camera in the
-  // world, near the origin: a loading screen, a respawn)
+  // world, near the origin: a loading screen, a respawn); w column set to 0 0 0 1
   bool ReadView(__int64 pRenderView, float* transform, float* projection)
   {
     __try
@@ -342,6 +379,8 @@ namespace
     {
       return false;
     }
+    transform[3] = transform[7] = transform[11] = 0.f;
+    transform[15] = 1.f;
     return fabsf(transform[12]) + fabsf(transform[13]) + fabsf(transform[14]) > 2.f;
   }
 
@@ -467,18 +506,54 @@ bool greenplane::GetPlace(float* center)
 
 namespace
 {
+  // Render thread, once: the game's depth clears and its render target
+  // changes (its G-buffer pass gives the scene's depth) watched
+  void HookOnce(ID3D11DeviceContext* pContext)
+  {
+    if (g_Hooked)
+      return;
+    g_Hooked = true;
+    if (!util::hooks::HookDepthClears(pContext))
+      util::log::Warning("Green screen: the game's depth clears couldn't be hooked, its depth is taken at Present only");
+    gameframe::WatchPasses(pContext);
+  }
+
   // Under g_DepthMutex, render thread: the scene's depth for this frame,
-  // copied now unless it was before a second clear; taken once a frame (the
-  // first of TakeFrameDepth and Apply), the second gets the same
+  // copied now unless it was at its first lit pass or before a second clear;
+  // taken once a frame (the first of TakeFrameDepth and Apply), the second
+  // gets the same
   void TakeDepthOnce(ID3D11DeviceContext* pContext, D3D11_TEXTURE2D_DESC const& back, ComPtr<ID3D11ShaderResourceView>& view,
-    D3D11_TEXTURE2D_DESC& desc, int& clears, int& copiedAt)
+    D3D11_TEXTURE2D_DESC& desc, int& clears, int& copiedAt, int& source)
   {
     if (!g_FrameTaken)
     {
       g_FrameWidth = back.Width;
       g_FrameHeight = back.Height;
+      // One taken by its clears that isn't shaped like this frame (a loading
+      // screen's) isn't its depth: let go, nothing drawn with it
+      if (g_SceneDepth && !g_PassThisFrame && !IsSceneShaped(g_SceneDepthDesc))
+      {
+        if (g_LoggedDropped < 4)
+        {
+          ++g_LoggedDropped;
+          util::log::Write("Green screen: the depth target taken before (0x%p, %u x %u) isn't shaped like the frame (%u x %u): let go",
+            g_SceneDepth.Get(), g_SceneDepthDesc.Width, g_SceneDepthDesc.Height, back.Width, back.Height);
+        }
+        g_SceneDepth.Reset();
+        g_SceneDepthDesc = D3D11_TEXTURE2D_DESC{};
+        g_CopiedAt = -1;
+        g_LoggedFound = false;
+      }
       if (g_SceneDepth && g_CopiedAt < 0 && CopyDepth(pContext))
+      {
         g_CopiedAt = 0;
+        if (g_PassThisFrame && !g_LoggedNoLit && util::DiagnosticsOn())
+        {
+          g_LoggedNoLit = true;
+          util::log::Write("Green screen (diagnostic): a frame had a G-buffer pass and no lit pass after it: the scene's depth "
+            "copied at Present in it");
+        }
+      }
       g_FrameView.Reset();
       g_FrameDesc = D3D11_TEXTURE2D_DESC{};
       if (g_CopiedAt >= 0)
@@ -490,15 +565,35 @@ namespace
         Probe(pContext, g_CopiedAt >= 0);
       g_FrameClears = g_ClearsThisFrame;
       g_FrameCopiedAt = g_CopiedAt;
+      g_FrameSource = g_LitTarget ? greenplane::DepthFromLitPass :
+        (g_PassThisFrame ? greenplane::DepthFromGbufferPass : greenplane::DepthFromClears);
       g_ClearsThisFrame = 0;
       g_CopiedAt = -1;
+      g_PassThisFrame = g_LitTarget = g_CameraTaken = false;
       g_FrameTaken = true;
     }
     view = g_FrameView;
     desc = g_FrameDesc;
     clears = g_FrameClears;
     copiedAt = g_FrameCopiedAt;
+    source = g_FrameSource;
   }
+}
+
+char const* greenplane::SourceText(int source)
+{
+  if (source == DepthFromLitPass)
+    return "the game's lit pass's (another than its G-buffer pass's)";
+  return source == DepthFromGbufferPass ? "the game's G-buffer pass's" : "taken by its clears (no G-buffer pass seen)";
+}
+
+char const* greenplane::CopiedAtText(int copiedAt)
+{
+  if (copiedAt < 0)
+    return "not at all";
+  if (copiedAt == 0)
+    return "at Present";
+  return copiedAt == CopiedAtLitPass ? "as the first lit pass began" : "before a clear";
 }
 
 void greenplane::WantDepth(bool want, unsigned user)
@@ -513,12 +608,7 @@ bool greenplane::TakeFrameDepth(IDXGISwapChain* pSwapChain, ID3D11Device* pDevic
 {
   if (!g_DepthWanted.load(std::memory_order_relaxed) || !pSwapChain || !pDevice || !pContext)
     return false;
-  if (!g_Hooked)
-  {
-    g_Hooked = true;
-    if (!util::hooks::HookDepthClears(pContext))
-      util::log::Warning("Green screen: the game's depth clears couldn't be hooked, its depth is taken at Present only");
-  }
+  HookOnce(pContext);
   ComPtr<ID3D11Texture2D> pBack;
   if (FAILED(pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)pBack.GetAddressOf())) || !pBack)
     return false;
@@ -550,10 +640,10 @@ bool greenplane::TakeFrameDepth(IDXGISwapChain* pSwapChain, ID3D11Device* pDevic
   }
   ComPtr<ID3D11ShaderResourceView> pDepthView;
   D3D11_TEXTURE2D_DESC depthDesc{};
-  int clears, copiedAt;
+  int clears, copiedAt, source;
   {
     std::lock_guard<std::mutex> lock(g_DepthMutex);
-    TakeDepthOnce(pContext, back, pDepthView, depthDesc, clears, copiedAt);
+    TakeDepthOnce(pContext, back, pDepthView, depthDesc, clears, copiedAt, source);
   }
   if (!view || !pDepthView || !back.Width || !back.Height)
     return false;
@@ -578,6 +668,8 @@ bool greenplane::TakeFrameDepth(IDXGISwapChain* pSwapChain, ID3D11Device* pDevic
   out.Height = back.Height;
   out.DepthWidth = depthDesc.Width;
   out.DepthHeight = depthDesc.Height;
+  out.Source = source;
+  out.CopiedAt = copiedAt;
   return true;
 }
 
@@ -638,50 +730,141 @@ void greenplane::OnDepthClear(ID3D11DeviceContext* pContext, ID3D11DepthStencilV
   // remove the snow shader": the disrupted drone's screen distortion is the
   // likeliest, not seen in a log yet) took its place: the snow, the wet look
   // and the green screen then had another pass's depth, nothing or the sky.
-  int scene = gameframe::IsSceneDepth((__int64)pTexture.Get());
-  if (scene == 0)
+  // (this frame's own, see OnScenePass and OnSceneLit, whatever the list says)
+  if (!g_PassThisFrame || g_SceneDepth.Get() != pTexture.Get())
   {
-    ++g_OtherClearsThisFrame;
-    NoteOtherDepth(pTexture.Get(), desc);
-    return;
-  }
-  if (g_SceneDepth.Get() != pTexture.Get())
-  {
-    // The biggest one shaped like the frame is the scene's (the G-buffer's
-    // own, once known, whatever its size)
-    if (scene < 0 && g_SceneDepth && (UINT64)desc.Width * desc.Height < (UINT64)g_SceneDepthDesc.Width * g_SceneDepthDesc.Height)
-      return;
-    g_SceneDepth = pTexture;
-    g_SceneDepthDesc = desc;
-    g_ClearsThisFrame = 0;
-    g_CopiedAt = -1;
-    // (the first few times: the game may take turns with two)
-    static int s_switchesLogged = 0;
-    if (!g_LoggedFound || (scene > 0 && s_switchesLogged < 8))
+    int scene = gameframe::IsSceneDepth((__int64)pTexture.Get());
+    if (scene == 0)
     {
-      g_LoggedFound = true;
-      s_switchesLogged += scene > 0;
-      util::log::Write("Green screen: the game's depth target taken for the scene's: 0x%p, %u x %u, format %d (the frame %u x %u)%s",
-        pTexture.Get(), desc.Width, desc.Height, (int)desc.Format, g_FrameWidth, g_FrameHeight,
-        scene > 0 ? " (the G-buffer pass's)" : "");
+      ++g_OtherClearsThisFrame;
+      NoteOtherDepth(pTexture.Get(), desc);
+      return;
+    }
+    // This frame's is its G-buffer or lit pass's: no other one taken in its place
+    if (g_PassThisFrame)
+      return;
+    if (g_SceneDepth.Get() != pTexture.Get())
+    {
+      // The biggest one shaped like the frame is the scene's (the G-buffer's
+      // own, once known, whatever its size)
+      if (scene < 0 && g_SceneDepth && (UINT64)desc.Width * desc.Height < (UINT64)g_SceneDepthDesc.Width * g_SceneDepthDesc.Height)
+        return;
+      g_SceneDepth = pTexture;
+      g_SceneDepthDesc = desc;
+      g_ClearsThisFrame = 0;
+      g_CopiedAt = -1;
+      g_CameraTaken = false;
+      // (the first few times: the game may take turns with two)
+      static int s_switchesLogged = 0;
+      if (!g_LoggedFound || (scene > 0 && s_switchesLogged < 8))
+      {
+        g_LoggedFound = true;
+        s_switchesLogged += scene > 0;
+        util::log::Write("Green screen: the game's depth target taken for the scene's: 0x%p, %u x %u, format %d (the frame %u x %u)%s",
+          pTexture.Get(), desc.Width, desc.Height, (int)desc.Format, g_FrameWidth, g_FrameHeight,
+          scene > 0 ? " (the G-buffer pass's)" : "");
+      }
     }
   }
   ++g_ClearsThisFrame;
-  first = g_ClearsThisFrame == 1;
-  // Cleared again in the same frame (a pass drawn on top, the first-person
-  // one say): the scene's depth is copied before it's gone
-  if (g_ClearsThisFrame >= 2 && g_CopiedAt < 0 && CopyDepth(pContext))
+  first = !g_CameraTaken;
+  g_CameraTaken = true;
+  // Cleared again in a frame with no G-buffer pass seen (a pass drawn on top,
+  // the first-person one say): the scene's depth is copied before it's gone.
+  // With one it's copied as the lit pass begins: a clear before that is the
+  // pass's own (bound, then cleared) or one on another context
+  if (!g_PassThisFrame && g_ClearsThisFrame >= 2 && g_CopiedAt < 0 && CopyDepth(pContext))
     g_CopiedAt = g_ClearsThisFrame;
   }
-  // The frame's camera (see g_FrameViewOk), after the depth's lock (never both held)
+  // The frame's camera, after the depth's lock (never both held)
   if (first)
+    TakeFrameCamera();
+}
+
+void greenplane::OnScenePass(ID3D11Texture2D* pTexture)
+{
+  if (!DepthActive() || !pTexture)
+    return;
+  bool first;
   {
-    std::lock_guard<std::mutex> lock(g_Mutex);
-    g_FrameViewOk = g_ViewOk;
-    memcpy(g_FrameViewTransform, g_ViewTransform, sizeof(g_ViewTransform));
-    memcpy(g_FrameViewProjection, g_ViewProjection, sizeof(g_ViewProjection));
-    if (util::DiagnosticsOn())   // diagnostics only (see TakeFrameDepth)
-      g_FrameViewSeq = g_ViewSeq;
+    std::lock_guard<std::mutex> lock(g_DepthMutex);
+    if (g_PassThisFrame)
+      return;
+    g_PassThisFrame = true;
+    if (g_SceneDepth.Get() != pTexture)
+    {
+      D3D11_TEXTURE2D_DESC desc{};
+      pTexture->GetDesc(&desc);
+      g_SceneDepth = pTexture;
+      g_SceneDepthDesc = desc;
+      g_ClearsThisFrame = 0;
+      g_CameraTaken = false;
+      NotePassDepth(pTexture, desc);
+    }
+    // (a copy made before this, at a clear, has no G-buffer in it)
+    g_CopiedAt = -1;
+    first = !g_CameraTaken;
+    g_CameraTaken = true;
+  }
+  if (first)
+    TakeFrameCamera();
+}
+
+void greenplane::OnSceneLit(ID3D11DeviceContext* pContext, ID3D11DepthStencilView* pDepth)
+{
+  if (!DepthActive() || !pContext)
+    return;
+  ComPtr<ID3D11Texture2D> pLit;
+  D3D11_TEXTURE2D_DESC litDesc{};
+  if (pDepth)
+  {
+    ComPtr<ID3D11Resource> pResource;
+    pDepth->GetResource(pResource.GetAddressOf());
+    if (pResource && SUCCEEDED(pResource.As(&pLit)) && pLit)
+      pLit->GetDesc(&litDesc);
+  }
+  std::lock_guard<std::mutex> lock(g_DepthMutex);
+  if (!g_PassThisFrame || g_FrameTaken)
+    return;
+  // The depth the game lights with: the scene's when it isn't the first
+  // G-buffer pass's (that one may be a first-person pass's own)
+  if (pLit && g_SceneDepth && pLit.Get() != g_SceneDepth.Get())
+  {
+    DXGI_FORMAT typeless, view;
+    bool usable = litDesc.ArraySize == 1 && litDesc.SampleDesc.Count == 1 && litDesc.Width == g_SceneDepthDesc.Width &&
+      litDesc.Height == g_SceneDepthDesc.Height && DepthFormats(litDesc.Format, typeless, view);
+    if (usable)
+    {
+      if (!g_LoggedLitTaken)
+      {
+        g_LoggedLitTaken = true;
+        util::log::Write("Green screen: the game's first lit pass draws with another depth target (0x%p, %u x %u, format %d) "
+          "than its G-buffer pass (0x%p): the lit pass's taken for the scene's", pLit.Get(), litDesc.Width, litDesc.Height,
+          (int)litDesc.Format, g_SceneDepth.Get());
+      }
+      g_SceneDepth = pLit;
+      g_SceneDepthDesc = litDesc;
+      g_LitTarget = true;
+    }
+    else if (!g_LoggedLitKept)
+    {
+      g_LoggedLitKept = true;
+      util::log::Write("Green screen: the game's first lit pass draws with another depth target (0x%p, %u x %u, format %d, %u "
+        "samples) than its G-buffer pass (%u x %u): not one the copy can be made of, the G-buffer pass's kept", pLit.Get(),
+        litDesc.Width, litDesc.Height, (int)litDesc.Format, litDesc.SampleDesc.Count, g_SceneDepthDesc.Width,
+        g_SceneDepthDesc.Height);
+    }
+  }
+  // (any copy made before this, at a clear, replaced)
+  if (!CopyDepth(pContext))
+    return;
+  g_CopiedAt = CopiedAtLitPass;
+  if (!g_LoggedLitCopy)
+  {
+    g_LoggedLitCopy = true;
+    util::log::Write("Green screen: the scene's depth copied as the game's first lit pass began (%u x %u, format %d, the target "
+      "%s)", g_SceneDepthDesc.Width, g_SceneDepthDesc.Height, (int)g_SceneDepthDesc.Format,
+      SourceText(g_LitTarget ? DepthFromLitPass : DepthFromGbufferPass));
   }
 }
 
@@ -711,11 +894,13 @@ void greenplane::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11
       {
         std::lock_guard<std::mutex> lock(g_DepthMutex);
         // (the scene's own clears this frame, wherever they were counted)
-        NoteStaleDepth(g_FrameTaken ? g_FrameClears : g_ClearsThisFrame);
+        NoteStaleDepth(g_FrameTaken ? g_FrameClears : g_ClearsThisFrame,
+          g_FrameTaken ? g_FrameSource != DepthFromClears : g_PassThisFrame);
         if (!g_FrameTaken)
         {
           g_ClearsThisFrame = 0;
           g_CopiedAt = -1;
+          g_PassThisFrame = g_LitTarget = g_CameraTaken = false;
         }
         g_FrameTaken = false;
         g_FrameView.Reset();
@@ -732,12 +917,7 @@ void greenplane::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11
   FrameEnd end;
   if (!g_Made && !Make(pDevice))
     return;
-  if (!g_Hooked)
-  {
-    g_Hooked = true;
-    if (!util::hooks::HookDepthClears(pContext))
-      util::log::Warning("Green screen: the game's depth clears couldn't be hooked, its depth is taken at Present only");
-  }
+  HookOnce(pContext);
 
   ComPtr<ID3D11Texture2D> pBack;
   if (FAILED(pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)pBack.GetAddressOf())) || !pBack)
@@ -760,13 +940,13 @@ void greenplane::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11
       placeCamera.y, placeCamera.z);
   }
 
-  // The scene's depth: copied now unless it was before a second clear
+  // The scene's depth: copied now unless it was at the lit pass or before a second clear
   ComPtr<ID3D11ShaderResourceView> pDepthView;
   D3D11_TEXTURE2D_DESC depthDesc{};
-  int clears, copiedAt;
+  int clears, copiedAt, source;
   {
     std::lock_guard<std::mutex> lock(g_DepthMutex);
-    TakeDepthOnce(pContext, back, pDepthView, depthDesc, clears, copiedAt);
+    TakeDepthOnce(pContext, back, pDepthView, depthDesc, clears, copiedAt, source);
     g_LastClears = clears;
     g_LastCopiedAt = copiedAt;
   }
@@ -809,13 +989,13 @@ void greenplane::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11
         g_DepthClearsSeen = 0;
       }
       util::log::Write("Green screen (diagnostic): %s (the plane %s%s, the whole sky %s); the scene's depth %u x %u (format %d of the "
-        "copy), its depth clears last frame %d, copied %s; %d depth clears seen in the last second; the frame %u x %u; the camera "
+        "copy, %s), its depth clears last frame %d, copied %s; %d depth clears seen in the last second; the frame %u x %u; the camera "
         "%.2f %.2f %.2f looking %.2f %.2f %.2f; the projection [0][0] %g [1][1] %g [2][2] %g [2][3] %g [3][2] %g [3][3] %g, depth at "
         "1 m %g, at 100 m %g, at %.0f m %g (%s), the sky taken at %g; the game's depth at the top middle %g, the middle %g, the "
         "bottom middle %g; the plane's middle %.2f %.2f %.2f, %.2f x %.2f m, turned %.1f",
         draw ? "drawn" : "NOT drawn", drawPlane ? "shown" : "not shown", s.KeepWorld ? " over the sky only" : "",
-        s.GreenSky ? "green" : "not", depthDesc.Width, depthDesc.Height, (int)depthDesc.Format, clears,
-        copiedAt < 0 ? "not at all" : (copiedAt == 0 ? "at Present" : "before a clear"), seen, back.Width, back.Height, camera.x,
+        s.GreenSky ? "green" : "not", depthDesc.Width, depthDesc.Height, (int)depthDesc.Format,
+        SourceText(source), clears, CopiedAtText(copiedAt), seen, back.Width, back.Height, camera.x,
         camera.y, camera.z, look.x, look.y, look.z, projection[0], projection[5], projection[10], projection[11], projection[14],
         projection[15], z1, z100, SkyDistance, zSky, reversed ? "reversed" : "not reversed", skyDepth, g_ProbeValues[0],
         g_ProbeValues[1], g_ProbeValues[2], center.x, center.y, center.z, s.Width, s.Height, s.TurnDegrees);

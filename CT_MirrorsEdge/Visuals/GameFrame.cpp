@@ -1,5 +1,6 @@
 #include "GameFrame.h"
 #include "GbufferWet.h"
+#include "GreenPlane.h"
 #include "SsrOrder.h"
 #include "../Camera/ReplayGameDraws.h"
 #include "../Camera/DogenGlow.h"
@@ -56,6 +57,9 @@ namespace
   bool g_Context1Asked = false;
   bool g_LoggedCopied = false, g_LoggedFailed = false, g_LoggedSeveral = false;
   int g_LoggedDepths = 0, g_LoggedForgot = 0;
+  // This frame's first G-buffer pass's depth texture (diagnostic: told once if another pass draws with another)
+  __int64 g_FirstDepth = 0;
+  bool g_LoggedOtherDepth = false;
   // Frames in a row with no G-buffer pass (see FrameEnd)
   const int FramesWithoutGbuffer = 30;
   int g_FramesWithout = 0;
@@ -189,6 +193,15 @@ void gameframe::Want(ID3D11DeviceContext* pImmediate, bool copies, bool all)
   }
 }
 
+void gameframe::WatchPasses(ID3D11DeviceContext* pImmediate)
+{
+  if (g_Hooked || !pImmediate)
+    return;
+  g_Hooked = true;
+  replay_gamedraws::Hook(pImmediate);
+  util::log::Write("Green screen: the game's render target changes are watched (the scene's depth from its G-buffer and lit passes)");
+}
+
 void gameframe::OnPass(ID3D11DeviceContext* pContext, int from, int to, UINT count, ID3D11RenderTargetView* const* targets,
   ID3D11DepthStencilView* depth)
 {
@@ -220,7 +233,10 @@ void gameframe::OnPass(ID3D11DeviceContext* pContext, int from, int to, UINT cou
         depth->GetResource(resource.GetAddressOf());
         if (resource && SUCCEEDED(resource.As(&texture)) && texture)
         {
+          // (the scene's depth for the frame, GreenPlane.h)
+          greenplane::OnScenePass(texture.Get());
           __int64 id = (__int64)texture.Get();
+          g_FirstDepth = id;
           bool known = false;
           for (auto const& seen : g_SceneDepths)
             known = known || seen.load(std::memory_order_relaxed) == id;
@@ -247,6 +263,19 @@ void gameframe::OnPass(ID3D11DeviceContext* pContext, int from, int to, UINT cou
       g_LoggedSeveral = true;
       util::log::Write("Snow (diagnostic): the game drew a second G-buffer pass in a frame (the frame's first is the one used)");
     }
+    if (g_MainPasses > 1 && depth && g_FirstDepth && !g_LoggedOtherDepth && util::DiagnosticsOn())
+    {
+      ComPtr<ID3D11Resource> resource;
+      ComPtr<ID3D11Texture2D> texture;
+      depth->GetResource(resource.GetAddressOf());
+      if (resource && SUCCEEDED(resource.As(&texture)) && texture && (__int64)texture.Get() != g_FirstDepth)
+      {
+        g_LoggedOtherDepth = true;
+        util::log::Write("Green screen (diagnostic): a later G-buffer pass in a frame drew with another depth target (0x%I64X) "
+          "than its first (0x%I64X): the lit pass's is taken for the scene's if it's another, else the first's",
+          (__int64)texture.Get(), g_FirstDepth);
+      }
+    }
   }
   // The frame's first G-buffer pass ends: the view constants it drew with,
   // copied while they're still bound (the view's own, the same all frame)
@@ -262,6 +291,8 @@ void gameframe::OnPass(ID3D11DeviceContext* pContext, int from, int to, UINT cou
   if (to == PassLit && from != PassLit && g_MainPasses >= 1 && !g_LitSeen)
   {
     g_LitSeen = true;
+    // (the scene's depth copied here, the lit pass's when it's another, GreenPlane.h)
+    greenplane::OnSceneLit(pContext, depth);
     if (g_Wanted && g_ViewCopied)
     {
       bool ok = true;
@@ -562,6 +593,7 @@ void gameframe::FrameEnd()
   g_ViewCopied = false;
   g_LitSeen = false;
   g_MainPasses = 0;
+  g_FirstDepth = 0;
   // (the wet ground in the game's G-buffer: its frame over too)
   gbufferwet::FrameEnd();
   for (auto& source : g_Source)

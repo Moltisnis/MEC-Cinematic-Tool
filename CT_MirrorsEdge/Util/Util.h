@@ -270,8 +270,8 @@ namespace util
     bool StandInsKnown();
     void WatchSpawners(bool on);
     bool SpawnTemplateNear(float const* place, float radius, char* out, size_t size);
-    // Who asked for a stand-in (2026-11-22): the replay (AskStandIn, WatchSpawners), GAME > Faith in the streets > KSEC
-    // in the streets, GAME > Pose's "Spawn a character" (PoseSpawn.cpp). RemoveStandIns takes out the replay's only.
+    // Who asked for a stand-in (2026-11-22): the replay (AskStandIn, WatchSpawners), GAME > Pose's "Spawn a character"
+    // (PoseSpawn.cpp). RemoveStandIns takes out the replay's only.
     // AskStandInFor: AskStandIn for that owner; spawner non-zero: only that spawner is asked, once; refused (if
     // given): why 0 came back. A Pose one isn't kept for the replay (KeepGuard, HoldsAIDespawn) but by itself from the
     // game's two auto-despawn checks, whatever the replay holds (not from the game's other ways out: its AI pool making
@@ -283,7 +283,7 @@ namespace util
     // a gone one ended (the last 1024 ends). IsPoseStandIn: a server character the Pose window had made (lock-free, any
     // thread). PoseKeepHooked: both auto-despawn checks hooked. TakePoseDespawnsHeld: how many times they were held back
     // for the Pose window's since the last call.
-    enum { StandInOwner_Replay = 0, StandInOwner_Streets = 1, StandInOwner_Pose = 2 };
+    enum { StandInOwner_Replay = 0, StandInOwner_Pose = 2 };
     enum { StandInRefused_No = 0, StandInRefused_Unknown, StandInRefused_Template, StandInRefused_Full,
       StandInRefused_Stopping, StandInRefused_Names,
       StandInRefused_Kept, StandInRefused_NotThere, StandInRefused_Owned };   // (TakeGameCharacter's)
@@ -300,10 +300,6 @@ namespace util
     };
     int AskStandInFor(char const* templateName, int owner, __int64 spawner = 0, int* refused = nullptr);
     void WatchSpawnersFor(int owner, bool on);
-    // KSEC in the streets: while on (and that owner watches), the server's update reads the template each spawner with a
-    // Template2 or Template3 really makes too (EffectiveTemplate), so ListSpawnTemplates and SpawnersOfTemplate(...,
-    // effective) give it, and that owner's asks of a given spawner match it
-    void WantRealTemplates(int owner, bool on);
     int ListSpawnTemplates(SpawnTemplateInfo* out, int most);
     int SpawnersOfTemplate(char const* templateName, __int64* out, int most, int* busy = nullptr,
       __int64* busyOut = nullptr, bool effective = false);   // (effective: by the template each really makes, read while the

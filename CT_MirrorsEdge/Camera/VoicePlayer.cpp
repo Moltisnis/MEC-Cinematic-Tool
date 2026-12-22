@@ -782,9 +782,9 @@ namespace
     {
       if (!g_Create)
       {
-        HMODULE dll = LoadLibraryW(L"xaudio2_9.dll");
+        HMODULE dll = LoadLibraryExW(L"xaudio2_9.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!dll)
-          dll = LoadLibraryW(L"xaudio2_8.dll");
+          dll = LoadLibraryExW(L"xaudio2_8.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         g_Create = dll ? (tXAudio2Create)GetProcAddress(dll, "XAudio2Create") : nullptr;
       }
       hr = g_Create ? g_Create(&e.Xaudio, 0, XAUDIO2_DEFAULT_PROCESSOR) : HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);

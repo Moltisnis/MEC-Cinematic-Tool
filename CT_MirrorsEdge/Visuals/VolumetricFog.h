@@ -22,12 +22,16 @@ namespace volfog
     float SunScattering = 1.f;              // the sun's Volumetric Scattering Intensity
     float LampScattering = 1.f;             // the game's lamps' (0: the game's light volume left off)
   };
-  // The camera hook, every frame: the height fog and its volumetric fog (null: none); drawn while set within FreshMs
+  // The camera hook, every frame: the height fog and its volumetric fog (null: none); drawn while set within FreshMs,
+  // the game's light volume kept on while set within SwitchHoldMs (a slow frame doesn't switch it)
   void Set(heightfog::Params const* fog, Settings const* settings);
-  const unsigned FreshMs = 250;
+  const unsigned FreshMs = 250, SwitchHoldMs = 3000;
+  // Any thread: false while its shaders or its grid for the frame's size can't be made (the height fog keeps its start)
+  bool CanDraw();
   // Render thread, from the Present hook right after heightfog::Apply, on the game's swapchain only
   void Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11DeviceContext* pContext);
-  // Render thread, as the tools close: the game's settings put back
+  // Render thread, while Apply isn't called (MISC > Performance's paused phase): the game's settings put back now;
+  // Apply switches them on again when it next draws
   void Shutdown();
 
   // What Apply drew this frame, for the wet look to fog its own drawing the same way (VolumetricFogThrough.hlsli)

@@ -2319,10 +2319,12 @@ bool FallingHidden(float depthHere, float sceneDepth, float2 behind)
 // WetLook.cpp's drips): per stream (g_Drip) drops let go DripInfo.z a second
 // and fall as they would (from rest, 9.8 m/s^2), each a short streak that
 // stretches as it speeds up, hidden behind what's nearer (sceneDepth: the
-// pixel's view depth; see FallingHidden). How bright, 0 - 1.
-float DripsAt(float2 pixel, float sceneDepth, float2 behind, float t)
+// pixel's view depth; see FallingHidden). How bright, 0 - 1; from: the
+// brightest one's view depth.
+float DripsAt(float2 pixel, float sceneDepth, float2 behind, float t, out float from)
 {
   float total = 0.0;
+  from = 1.0;
   // (none reaches a pixel outside the box round them all, each its stream's
   // box 4 pixels out: until 2026-11-02 every pixel of the frame went through
   // all of them, 48 while it rains on the roofs)
@@ -2370,6 +2372,8 @@ float DripsAt(float2 pixel, float sceneDepth, float2 behind, float t)
       float at = 0.5 * 9.8 * age * age / height;      // how far down it is, 0 - 1
       float tail = clamp((0.04 + 0.05 * 9.8 * age) / height, 0.005, 0.25);
       float on = saturate(1.0 - abs(s - (at - tail * 0.5)) / (tail * 0.5));
+      if (on * across > total)
+        from = depthHere;
       total = max(total, on * across);
     }
   }
@@ -2414,10 +2418,11 @@ float2 DripRings(float3 rel, float t)
 // drops further down (less the harder it runs), its pattern carried down
 // with the water; where it lands a splash, drops thrown up and out round it
 // for a third of a second each. Hidden behind what's nearer (sceneDepth: the
-// pixel's view depth). How bright, 0 - 1.
-float PipesAt(float2 pixel, float sceneDepth, float2 behind, float t)
+// pixel's view depth). How bright, 0 - 1; from: the brightest's view depth.
+float PipesAt(float2 pixel, float sceneDepth, float2 behind, float t, out float from)
 {
   float total = 0.0;
+  from = 1.0;
   // (none reaches a pixel outside the box round them all, as DripsAt)
   if (OffFrameBox(pixel, g_PipeBounds))
     return total;
@@ -2457,7 +2462,10 @@ float PipesAt(float2 pixel, float sceneDepth, float2 behind, float t)
         float pattern = Noise(float2((t - since) * 9.0 + info.w * 40.0, (float)k * 5.3));
         float broken = saturate(fallen / 1.5) * (0.75 - 0.35 * flow);
         float body = smoothstep(broken - 0.1, broken + 0.1, pattern);
-        total = max(total, body * across * (0.45 + 0.55 * saturate(flow * 2.0)));
+        float water = body * across * (0.45 + 0.55 * saturate(flow * 2.0));
+        if (water > total)
+          from = depthHere;
+        total = max(total, water);
       }
     }
     // The splash where it lands
@@ -2477,7 +2485,10 @@ float PipesAt(float2 pixel, float sceneDepth, float2 behind, float t)
         float angle = h2 * 6.2832;
         float2 at = b + float2(cos(angle) * away, -up - sin(angle) * away * 0.35) * perMetre;
         float on = saturate(1.5 - length(pixel - at) / dropPx);
-        total = max(total, on * saturate(flow * 3.0) * 0.8);
+        float drop = on * saturate(flow * 3.0) * 0.8;
+        if (drop > total)
+          from = info.y;
+        total = max(total, drop);
       }
     }
   }
@@ -2598,45 +2609,46 @@ float3 HazeTint(float3 average)
 // little blurred), averaged; w how much of them was sky (0 none: WetLook.cpp
 // keeps the light it had). The Timeline fog's passes drew the sky at
 // SkyFogDepth: taken back out (TimelineUnfogged, at most 1), a point counting
-// less where under a fifth of the sky came through, none under a twentieth,
-// none where a pass may have clipped the sky at 1 (its light + through over 1
-// in a channel where what it drew is within 4 steps of 1) or the blurred
-// sample's 16 px reach past the sky.
+// less where under a fifth of the sky came through, none under a twentieth or
+// where it could be more than 4 steps off (SkyFogLost).
 // One pixel of PsQuery's target (HazeSkyRow).
 static const float HazeSkyRow = 33.0;
 static const float SkyFogDepth = 1000000.0;   // (HeightFog.cpp's and VolumetricFog.cpp's SkyViewDepth)
 
-// The Timeline fog on and the sky's sample at uv (stored, after the passes) not
-// to be unfogged (see HazeSkyAt): the passes undone in turn, the last first
-bool SkyFogUnsure(float3 rel, float2 uv, float3 stored)
+// The most light the sky's mip 3 sample at uv can lack after the Timeline's
+// fog passes (through, light: TimelineFogOp there): over 64 of its 16 x 16 px
+// (4 a row, so nothing over a pixel wide lies between them), weighed as the
+// sampler does, what a clipped one may have lost; 1 for one that isn't sky
+float3 SkyFogLost(float3 rel, float2 uv, float through, float3 light)
 {
-  [branch] if (g_TimelineFogMisc.x < 0.5)
-    return false;
-  float3 drawn = stored;
-  float margin = 4.0 / 255.0;
+  float3 clipped = 1.0;
   if (g_TimelineFogMisc.w > 0.5)
   {
     float4 volumetric = VolumetricFogAt(g_VolumetricFog, g_Linear, uv, length(rel), g_VolumetricFogRange,
       g_VolumetricFogGrid);
-    if (any(volumetric.rgb + volumetric.a > 1.0 + 1.0 / 255.0 && drawn >= 1.0 - margin))
-      return true;
-    float through = max(volumetric.a, 0.02);
-    drawn = (drawn - volumetric.rgb) / through;
-    margin /= through;
+    clipped = min(volumetric.rgb + volumetric.a, 1.0);
   }
-  if (g_TimelineFogMisc.z > 0.5)
+  float3 past = max(light + through - clipped, 0.0);
+  uint width, height, levels;
+  g_Scene.GetDimensions(3, width, height, levels);
+  float2 size = max(float2(width, height), 1.0);
+  float2 texel = floor(uv * size - 0.5);
+  float2 second = uv * size - 0.5 - texel;
+  float3 lost = 0.0;
+  [loop] for (int pair = 0; pair < 8; ++pair)
   {
-    float3 light;
-    float through = HeightFogAt(rel, g_TimelineFogMisc.y, g_TimelineFog1, g_TimelineFog2, g_TimelineFogColor,
-      g_TimelineFogSun, g_TimelineFogSunColor, light);
-    if (any(light + through > 1.0 + 1.0 / 255.0 && drawn >= 1.0 - margin))
-      return true;
+    [unroll] for (int k = 0; k < 8; ++k)
+    {
+      int y = pair * 2 + k / 4;
+      float2 pixel = float2((k % 4) * 4 + (k < 4 ? 0 : 2) + (pair & 1), y);
+      float2 weight = pixel < 8.0 ? 1.0 - second : second;
+      float2 at = (texel + (pixel + 0.5) / 8.0) / size;
+      float3 drawn = g_Scene.Load(int3(int2(at / g_Frame.xy), 0)).rgb;
+      float3 lacks = drawn >= clipped - 0.75 / 255.0 ? past : 0.0;
+      lost += (IsSky(DepthAt(at)) ? lacks : 1.0) * weight.x * weight.y / 16.0;
+    }
   }
-  float2 d = 8.0 * g_Frame.xy;
-  return !IsSky(DepthAt(uv - d)) || !IsSky(DepthAt(uv + d)) || !IsSky(DepthAt(uv + float2(d.x, -d.y))) ||
-    !IsSky(DepthAt(uv + float2(-d.x, d.y))) || !IsSky(DepthAt(uv + float2(d.x, 0.0))) ||
-    !IsSky(DepthAt(uv - float2(d.x, 0.0))) || !IsSky(DepthAt(uv + float2(0.0, d.y))) ||
-    !IsSky(DepthAt(uv - float2(0.0, d.y)));
+  return lost;
 }
 
 float4 HazeSkyAt()
@@ -2654,7 +2666,15 @@ float4 HazeSkyAt()
       float3 rel = RelativeAtViewZ(uv, -SkyFogDepth);
       TimelineFogOp(rel, uv, through, light);
       float3 stored = g_Scene.SampleLevel(g_Linear, uv, 3.0).rgb;
-      float seen = SkyFogUnsure(rel, uv, stored) ? 0.0 : saturate((through - 0.05) / 0.15);
+      float seen = saturate((through - 0.05) / 0.15);
+      // (the middle of what it can be: half of what it may lack put back)
+      [branch] if (g_TimelineFogMisc.x > 0.5 && seen > 0.0)
+      {
+        float3 lost = SkyFogLost(rel, uv, through, light);
+        stored += 0.5 * lost;
+        if (any(lost > 8.0 / 255.0 * through))
+          seen = 0.0;
+      }
       float3 sky = TimelineUnfogged(stored, through, light);
       if (g_TimelineFogMisc.x > 0.5)
         sky = min(sky, 1.0);
@@ -2855,10 +2875,12 @@ float4 TraceReflection(float2 uv, float3 start, float3 direction, float viewDist
 // fall back. On the frame as seen from where the splash is: its height up
 // the frame, its spread over the ground across it and, as much as the
 // camera looks down, up and down it. Hidden behind what's nearer
-// (sceneDepth: the pixel's view depth). How much, 0 - 1.
-float SplashesAt(float2 pixel, float sceneDepth)
+// (sceneDepth: the pixel's view depth). How much, 0 - 1; from: the most's
+// view depth.
+float SplashesAt(float2 pixel, float sceneDepth, out float from)
 {
   float total = 0.0;
+  from = 1.0;
   // (none reaches a pixel outside the box round them all, as DripsAt)
   if (OffFrameBox(pixel, g_SplashBounds))
     return total;
@@ -2896,7 +2918,10 @@ float SplashesAt(float2 pixel, float sceneDepth)
       float height = up * s.w - 4.9 * s.w * s.w;
       float2 at = s.xy + float2(spread.x, -height - spread.y * g_OtherCounts.w) * perMetre;
       float drop = saturate(1.0 - length(pixel - at) / dropPx);
-      total = max(total, drop * (0.45 + 0.55 * (1.0 - s.w / life)));
+      float water = drop * (0.45 + 0.55 * (1.0 - s.w / life));
+      if (water > total)
+        from = s.z;
+      total = max(total, water);
     }
   }
   return total;
@@ -3265,10 +3290,23 @@ float4 SnowPsMain(SnowVertex v) : SV_TARGET
   return float4(v.color.rgb, a);
 }
 
+// The colour of the drainpipes' water and the splashes, seen at uv at a view
+// depth: lit by the frame with the Timeline's fog there taken out, then fogged
+// by it as what's there
+float3 FallingWaterColor(float2 uv, float viewDepth, float added)
+{
+  float through;
+  float3 fogLight;
+  TimelineFogOp(RelativeAtViewZ(uv, -viewDepth), uv, through, fogLight);
+  float3 light = TimelineUnfogged(g_Scene.SampleLevel(g_Linear, float2(0.5, 0.5), g_Frame.w).rgb, through, fogLight);
+  float3 around = TimelineUnfogged(g_Scene.SampleLevel(g_Linear, uv, max(0.0, g_Frame.z - 2.0)).rgb, through, fogLight);
+  return TimelineFoggedBy(max(around * 1.3, light * 1.6) + added, through, fogLight);
+}
+
 // The lightning bolts' light at a pixel (pixels on the frame): each a solid
 // core and a glow round it, looked at only inside its box; a bolt is hidden
-// where something nearer than its strike is
-float BoltAt(float2 pixel, bool sky, float horizontalDistance)
+// where something nearer than its strike is (dir: the pixel's ray)
+float BoltAt(float2 pixel, float2 uv, float3 dir, bool sky, float horizontalDistance)
 {
   if (g_Bolt.x <= 0.0)
     return 0;
@@ -3295,8 +3333,9 @@ float BoltAt(float2 pixel, bool sky, float horizontalDistance)
       core = max(core, bright * saturate(1.5 - d / w));
       glow += bright * exp(-d / (w * 6.0)) * 0.08;
     }
-    // Through the fog: a bolt is bright enough to light it up, so never all gone
-    total += (core + min(glow, 0.8)) * lerp(0.3, 1.0, g_BoltRange[k].w);
+    // Through the game's fog and the Timeline's: a bolt is bright enough to light it up, so never all gone
+    float through = TimelineFogAt(dir * (g_BoltRange[k].z / max(length(dir.xz), 0.05)), uv);
+    total += (core + min(glow, 0.8)) * lerp(0.3, 1.0, g_BoltRange[k].w * through);
   }
   return total;
 }
@@ -5899,23 +5938,27 @@ float4 PsMain(float4 position : SV_POSITION) : SV_TARGET
   // Drips off the roof edges (see DripsAt), in front of what's behind them
   if (WetDrawn && g_DripCount.x > 0.5 && !Skipped(SkipFalling))
   {
-    float drip = DripsAt(position.xy, sky ? 1e9 : ViewDepth(depth), behind, g_Camera.w);
+    float from;
+    float drip = DripsAt(position.xy, sky ? 1e9 : ViewDepth(depth), behind, g_Camera.w, from);
     if (drip > 0.001)
     {
-      float3 light = g_Scene.SampleLevel(g_Linear, float2(0.5, 0.5), g_Frame.w).rgb;
-      color = lerp(color, light * 1.6 + 0.05, drip * 0.55);
+      float fogThrough;
+      float3 fogLight;
+      TimelineFogOp(RelativeAtViewZ(uv, -from), uv, fogThrough, fogLight);
+      float3 light = TimelineUnfogged(g_Scene.SampleLevel(g_Linear, float2(0.5, 0.5), g_Frame.w).rgb, fogThrough,
+        fogLight);
+      color = lerp(color, TimelineFoggedBy(light * 1.6 + 0.05, fogThrough, fogLight), drip * 0.55);
       changed = true;
     }
   }
   // The drainpipes' water (see PipesAt), in front of what's behind it
   if (WetDrawn && g_PipeCount.x > 0.5 && !Skipped(SkipFalling))
   {
-    float water = PipesAt(position.xy, sky ? 1e9 : ViewDepth(depth), behind, g_Camera.w);
+    float from;
+    float water = PipesAt(position.xy, sky ? 1e9 : ViewDepth(depth), behind, g_Camera.w, from);
     if (water > 0.001)
     {
-      float3 light = g_Scene.SampleLevel(g_Linear, float2(0.5, 0.5), g_Frame.w).rgb;
-      float3 around = g_Scene.SampleLevel(g_Linear, uv, max(0.0, g_Frame.z - 2.0)).rgb;
-      color = lerp(color, max(around * 1.3, light * 1.6) + 0.04, water * 0.6);
+      color = lerp(color, FallingWaterColor(uv, from, 0.04), water * 0.6);
       changed = true;
     }
   }
@@ -5923,12 +5966,11 @@ float4 PsMain(float4 position : SV_POSITION) : SV_TARGET
   // behind it, lit as the drainpipes' water
   if (WetDrawn && g_OtherCounts.y > 0.5 && !Skipped(SkipFalling))
   {
-    float splash = SplashesAt(position.xy, sky ? 1e9 : ViewDepth(depth));
+    float from;
+    float splash = SplashesAt(position.xy, sky ? 1e9 : ViewDepth(depth), from);
     if (splash > 0.001)
     {
-      float3 light = g_Scene.SampleLevel(g_Linear, float2(0.5, 0.5), g_Frame.w).rgb;
-      float3 around = g_Scene.SampleLevel(g_Linear, uv, max(0.0, g_Frame.z - 2.0)).rgb;
-      color = lerp(color, max(around * 1.3, light * 1.6) + 0.05, splash * 0.65);
+      color = lerp(color, FallingWaterColor(uv, from, 0.05), splash * 0.65);
       changed = true;
     }
   }
@@ -5944,7 +5986,7 @@ float4 PsMain(float4 position : SV_POSITION) : SV_TARGET
   // The bolt
   float bolt = 0.0;
   [branch] if (!Skipped(SkipLightning))
-    bolt = BoltAt(position.xy, sky, length(dir.xz) * distance);
+    bolt = BoltAt(position.xy, uv, dir, sky, length(dir.xz) * distance);
   if (bolt > 0.001)
   {
     color += float3(0.85, 0.9, 1.0) * bolt;

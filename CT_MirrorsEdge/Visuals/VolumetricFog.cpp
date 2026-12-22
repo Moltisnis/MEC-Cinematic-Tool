@@ -12,6 +12,7 @@
 
 #include <DirectXMath.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <wrl/client.h>
@@ -46,6 +47,7 @@ namespace
   unsigned long long g_SetTick = 0;
 
   bool g_Made = false, g_Failed = false, g_Logged = false, g_LampsLogged = false;
+  std::atomic<bool> g_CanDraw{ true };
   ComPtr<ID3D11ComputeShader> g_LightCs, g_IntegrateCs;
   ComPtr<ID3D11VertexShader> g_Vs;
   ComPtr<ID3D11PixelShader> g_Ps;
@@ -57,6 +59,7 @@ namespace
   D3DStateBackup g_Backup;
   // The grid's cells and their sums (rebuilt when the frame's size changes)
   UINT g_GridX = 0, g_GridY = 0;
+  UINT g_FailedX = 0, g_FailedY = 0;   // the size its grid last couldn't be made at (not tried again till it changes)
   ComPtr<ID3D11UnorderedAccessView> g_CellsUav, g_SummedUav;
   ComPtr<ID3D11ShaderResourceView> g_CellsSrv, g_SummedSrv;
   void* g_ViewVtable = nullptr;   // a 3D texture's shader view's, ours: the game's views must have it too
@@ -141,6 +144,8 @@ namespace
     UINT x = (width + CellPixels - 1) / CellPixels, y = (height + CellPixels - 1) / CellPixels;
     if (x == g_GridX && y == g_GridY && g_CellsUav)
       return true;
+    if (x == g_FailedX && y == g_FailedY)
+      return false;
     g_CellsUav.Reset(); g_SummedUav.Reset(); g_CellsSrv.Reset(); g_SummedSrv.Reset();
     g_GridX = g_GridY = 0;
     D3D11_TEXTURE3D_DESC desc{};
@@ -162,9 +167,12 @@ namespace
     if (FAILED(hr))
     {
       g_CellsUav.Reset(); g_SummedUav.Reset(); g_CellsSrv.Reset(); g_SummedSrv.Reset();
+      g_FailedX = x;
+      g_FailedY = y;
       util::log::Error("Volumetric fog: its grid (%u x %u x %u) couldn't be made (HRESULT 0x%X)", x, y, Slices, hr);
       return false;
     }
+    g_FailedX = g_FailedY = 0;
     g_ViewVtable = *(void**)g_SummedSrv.Get();
     g_GridX = x;
     g_GridY = y;
@@ -257,8 +265,14 @@ void volfog::Set(heightfog::Params const* fog, Settings const* settings)
   }
 }
 
+bool volfog::CanDraw()
+{
+  return g_CanDraw;
+}
+
 void volfog::Shutdown()
 {
+  g_DrawnNow = false;
   game::SwitchVolume(false);
 }
 
@@ -277,29 +291,40 @@ void volfog::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11Devi
     return;
   heightfog::Params p;
   Settings s;
-  bool on = false;
+  bool on = false, held = false;
   {
     std::lock_guard<std::mutex> lock(g_Mutex);
-    on = g_On && GetTickCount64() - g_SetTick <= FreshMs;
+    unsigned long long age = GetTickCount64() - g_SetTick;
+    on = g_On && age <= FreshMs;
+    held = g_On && age <= SwitchHoldMs;
     p = g_Fog;
     s = g_Settings;
   }
-  // The game's light volume while the lamps light the fog (kept through its pause menu and loads: switching makes
-  // the game build its renderer's parts again)
-  game::SwitchVolume(on && !g_Failed && s.LampScattering > 0.f);
-  // (the depth is the height fog's: it's on whenever this is)
-  on = on && !g_Failed && !gamestate::Loading() && !gamestate::Paused();
-  greenplane::FrameDepth frame;
-  if (!on || !greenplane::TakeFrameDepth(pSwapChain, pDevice, pContext, frame))
-    return;
-  if (g_Failed || (!g_Made && !Make(pDevice)))
-    return;
-
   float start = (std::max)(0.f, Clamped(p.Start, 0.f, 1e7f));
   float farEnd = Clamped(s.ViewDistance, 0.f, 1e6f);
   if (p.Cutoff > 0.f)
     farEnd = (std::min)(farEnd, p.Cutoff);
-  if (!(farEnd > start + 0.01f))
+
+  // Whether it can draw: a range, a single-sampled frame, its shaders and its grid for the frame's size
+  bool drawable = held && !g_Failed && farEnd > start + 0.01f;
+  ComPtr<ID3D11Texture2D> pBack;
+  D3D11_TEXTURE2D_DESC back{};
+  if (drawable)
+  {
+    if (SUCCEEDED(pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)pBack.GetAddressOf())) && pBack)
+      pBack->GetDesc(&back);
+    drawable = pBack && back.SampleDesc.Count == 1 && back.Width && back.Height && (g_Made || Make(pDevice)) &&
+      MakeGrid(pDevice, back.Width, back.Height);
+    g_CanDraw = drawable;
+  }
+  // The game's light volume while the lamps light the fog it draws (kept through slow frames, its pause menu and
+  // loads: switching makes the game build its renderer's parts again)
+  game::SwitchVolume(drawable && s.LampScattering > 0.f);
+  // (the depth is the height fog's: it's on whenever this is)
+  if (!on || !drawable || gamestate::Loading() || gamestate::Paused())
+    return;
+  greenplane::FrameDepth frame;
+  if (!greenplane::TakeFrameDepth(pSwapChain, pDevice, pContext, frame))
     return;
 
   // Its rays: the screen's middle and its change across and up
@@ -315,13 +340,6 @@ void volfog::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11Devi
     !RayAt(inverse, t, 0.f, 1.f, ref, up))
     return;
 
-  ComPtr<ID3D11Texture2D> pBack;
-  if (FAILED(pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)pBack.GetAddressOf())) || !pBack)
-    return;
-  D3D11_TEXTURE2D_DESC back{};
-  pBack->GetDesc(&back);
-  if (back.SampleDesc.Count != 1 || !back.Width || !back.Height || !MakeGrid(pDevice, back.Width, back.Height))
-    return;
   ComPtr<ID3D11RenderTargetView> pTarget;
   D3D11_RENDER_TARGET_VIEW_DESC targetDesc{};
   targetDesc.Format = TargetFormat(back.Format);

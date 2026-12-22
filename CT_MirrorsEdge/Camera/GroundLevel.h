@@ -39,7 +39,8 @@ namespace ground
   void Update(bool hasFaith, float const* feet);
   // The Sky City station's collision the tools reshape while Solid street is on (its base block's west face moved to
   // open the station's lowest floor, the invisible wall at its walkway's doorway shrunk away, the hall's low ceiling
-  // over its east end lifted), back once it's off and Faith is out of what it opened. Each frame on the game's thread
+  // over its east end lifted, the 18 hulls of its upper walkways and outside pools lowered onto the drawn floor and
+  // water), back once it's off and Faith is out of what it opened. Each frame on the game's thread
   // before Update: Faith's feet whether it's on or not, or none. It only decides: the physics flush writes.
   void UpdateSkyCity(bool hasFaith, float const* feet);
   // Something the reshape changed is changed (with Solid street off: Faith is in what it opened): Update has to be

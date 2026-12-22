@@ -65,7 +65,8 @@ float4 PsMain(VsOut i) : SV_TARGET
   if (Distance(i.Position.z) > Distance(scene) + g_Depth.w)
     discard;
   float4 color = g_Image.Sample(g_Sampler, i.Uv);
-  color.rgb *= g_Look.y;
+  // Premultiplied: faded by Opacity as a whole
+  color.rgb *= g_Look.y * g_Look.x;
   color.a *= g_Look.x;
   if (color.a <= 0.002)
     discard;

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 #include <memory>
 #include <unordered_map>
@@ -48,12 +49,16 @@ namespace
   // Havok (hknp, 2013.3)
   const __int64 BuildConfigRva = 0x3F2E490;       // hknpConvexShape::BuildConfig's constructor (0x2C bytes)
   const __int64 BoxShapeRva = 0x3F2F140;          // a box from half extents (half, convex radius, config)
+  const __int64 ConvexShapeRva = 0x3F2E510;       // a shape round points ({ at, count, stride }, convex radius, config)
+  const int RoundSides = 24;                      // a round one's flat sides (its corners stand out, as the editor draws it)
   const __int64 BodyCinfoRva = 0x3F38A70;         // hknpBodyCinfo's constructor (0x60 bytes)
   const __int64 StringPtrResetRva = 0x3CD1F70;    // hkStringPtr's destructor (the cinfo's name at + 0x20)
   const __int64 CreateBodyRva = 0x3F41880;        // hknpWorld::createBody(world, &id, cinfo, flags): bit 0 don't add
   const __int64 CreateBodyAddCallRva = 0x3F41A38; // its call of addBodies when bit 0 is clear
   const __int64 AddBodiesRva = 0x3F41A80;         // hknpWorld::addBodies(world, ids, count, flags)
   const __int64 DestroyBodiesRva = 0x3F423E0;     // hknpWorld::destroyBodies(world, ids, count, 1)
+  const __int64 RemoveReferenceRva = 0x2FBD980;   // hkReferencedObject::removeReference(this): freed at 0
+  const __int64 BodiesHoldShapesRva = 0x2127880;  // a byte, 1: createBody adds a reference to its shape, destroyBodies gives it back
   const __int64 SetBodyTransformRva = 0x3F3A6B0;  // hknpWorld::setBodyTransform(world, id, rows, 1)
   // A body's physics record (vtable 0x141BAC160); a hit's material comes from its slot 89, 0x1434F0D00:
   // [[[record + 0xD0] + 0x18] + 0x2C][index], or 0 with no + 0xD0.
@@ -69,6 +74,7 @@ namespace
   const int HavokBodyCountOffset = 0x68;          // how many there are (its body manager, + 0x10: + 0x58; Hooks.cpp)
   const int BodySize = 0x90;
   const int BodyShapeOffset = 0x50;
+  const int BodyFlagsOffset = 0x58;               // low 2 bits: a live body (destroyBodies clears them; the slot keeps its shape and id)
   const int BodyFilterOffset = 0x5C;
   const int BodyIdOffset = 0x60;
   const int BodyMotionOffset = 0x68;              // 0: static
@@ -256,6 +262,11 @@ namespace
   const float PropHeight = 1.9f;                  // her height, for not making a prop round her
   const float ConvexRadius = 0.01f;               // the game's for its boxes (0x143516556)
   const int MaxMakePerFlush = 32;
+  const int MaxRoundsPerFlush = 8;                // new round or shaped shapes a flush (Havok builds each one's hull)
+  const unsigned IdleShapesKept = 16384;          // props shapes no body of the tools' has, kept to be used again
+  const int MaxGiveBacksPerFlush = 256;
+  const ULONGLONG GiveBackAfterMs = 250;          // idle that long first (the world steps after its bodies went)
+  const unsigned MaxHullsKept = 40000;            // round and shaped shapes made, when they can't be given back
   // Room for bodies always left to the game: with its buffer full, Havok's createBody writes the body past it and
   // the game crashes (Research_Havok_2026-10-25 section 4; the tools give each world room for 65536)
   const unsigned BodyReserve = 4096;
@@ -274,11 +285,13 @@ namespace
   typedef __int64(__fastcall* tPhysicsFlush)(__int64);
   typedef __int64(__fastcall* tBuildConfig)(void*);
   typedef __int64(__fastcall* tBoxShape)(float const*, float, void*);
+  typedef __int64(__fastcall* tConvexShape)(void const*, float, void*);
   typedef __int64(__fastcall* tBodyCinfo)(void*);
   typedef void(__fastcall* tStringPtrReset)(void*);
   typedef int*(__fastcall* tCreateBody)(__int64, int*, void*, unsigned char);
   typedef void(__fastcall* tAddBodies)(__int64, int const*, int, unsigned char);
   typedef void(__fastcall* tDestroyBodies)(__int64, int const*, int, int);
+  typedef void(__fastcall* tRemoveReference)(__int64);
   typedef void(__fastcall* tSetBodyTransform)(__int64, unsigned int, float const*, int);
 
   tKillInside oKillInside = nullptr;
@@ -673,7 +686,8 @@ namespace
 
   // ---- The props (Resources\GroundProps.bin, stored packed as GroundProps.ctpk: "CTGP", version 2, shape count, box count, the shapes (half sizes, 3
   // floats each), the boxes (u32 shape, 12 floats: right, up, forward (unit), centre), each box's surface (a byte: its
-  // low 4 bits SurfaceDecls', its high 4 its group)): every model the city's free-roam levels draw with no collision, at any height (street furniture,
+  // low 4 bits SurfaceDecls', its high 4 its group); version 3 then a byte a shape, 1 round round its first row): every model the
+  // city's free-roam levels draw with no collision, at any height (street furniture,
   // lamps, signs, parked cars and boats, statues, storefronts, plazas, walkways, roofs, backdrop buildings, the train
   // station under the lair), as boxes of their LOD0 triangles (small ones up to 2.5 m tall a box per 2 m band; the
   // rest columns that keep their tops to 0.1 m, a roof over a floor a slab, with thin columns for what the columns
@@ -684,6 +698,75 @@ namespace
   // as 0.3 m slabs and their walls thin columns, nothing filled under them. Left out: what
   // only blocks wider than 2 m could hold within its count (the mountains round the city, a far dome, the harbour
   // piers' underside, the Shard's unreachable surroundings) and such blocks turned over, on their side or scaled down
+  // The Collision Editor's hash of a whole GroundProps.bin (its Props::HashOf): GroundShapes.bin names the file it goes with
+  unsigned __int64 HashOf(BYTE const* p, size_t n)
+  {
+    unsigned __int64 h = 1469598103934665603ull;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+    {
+      unsigned __int64 v;
+      memcpy(&v, p + i, 8);
+      h = (h ^ v) * 1099511628211ull;
+      h ^= h >> 29;
+    }
+    for (; i < n; ++i)
+      h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+  }
+
+  // GroundShapes.bin: "CTGS", version 1, the hash of its GroundProps.bin, a count, then each shaped size: its number
+  // (ascending, a kind 0 size of that file), n points (4 .. MaxPoints), x y z each in its halves (-1 .. 1). All or none:
+  // sizes gets (size, where in points), points n then 3n floats a size. why: the reason it isn't taken
+  bool ReadShapes(BYTE const* p, size_t size, unsigned __int64 hash, unsigned shapeCount, unsigned char const* kinds,
+    unsigned maxPoints, std::vector<std::pair<unsigned, unsigned>>& sizes, std::vector<float>& points, char* why, size_t whyLen)
+  {
+    sizes.clear();
+    points.clear();
+    unsigned version = 0, count = 0;
+    unsigned __int64 its = 0;
+    if (size < 20 || memcmp(p, "CTGS", 4))
+      return sprintf_s(why, whyLen, "not the editor's shapes file"), false;
+    memcpy(&version, p + 4, 4);
+    memcpy(&its, p + 8, 8);
+    memcpy(&count, p + 16, 4);
+    if (version != 1)
+      return sprintf_s(why, whyLen, "version %u", version), false;
+    if (count == 0 && size == 20)
+      return true;
+    if (its != hash)
+      return sprintf_s(why, whyLen, "made for another props file"), false;
+    size_t at = 20;
+    unsigned last = 0;
+    for (unsigned i = 0; i < count; ++i)
+    {
+      unsigned s, n;
+      if (at + 8 > size)
+        return sprintf_s(why, whyLen, "cut short"), false;
+      memcpy(&s, p + at, 4);
+      memcpy(&n, p + at + 4, 4);
+      if ((i && s <= last) || s >= shapeCount || kinds[s] != 0)
+        return sprintf_s(why, whyLen, "size %u out of order or not a box's", s), false;
+      if (n < 4 || n > maxPoints || at + 8 + (size_t)n * 12 > size)
+        return sprintf_s(why, whyLen, "size %u has %u points", s, n), false;
+      sizes.emplace_back(s, (unsigned)points.size());
+      points.push_back((float)n);
+      for (unsigned k = 0; k < n * 3; ++k)
+      {
+        float f;
+        memcpy(&f, p + at + 8 + (size_t)k * 4, 4);
+        if (!(fabsf(f) <= 1.001f))
+          return sprintf_s(why, whyLen, "size %u has a point outside its box", s), false;
+        points.push_back(f);
+      }
+      at += 8 + (size_t)n * 12;
+      last = s;
+    }
+    if (at != size)
+      return sprintf_s(why, whyLen, "%zu bytes too many", size - at), false;
+    return true;
+  }
+
   struct Props
   {
     struct Box
@@ -695,8 +778,15 @@ namespace
       float Min[3], Max[3];       // its box in the world's axes
     };
     std::vector<float> Halves;    // 3 a shape
+    std::vector<unsigned char> Kinds;     // a shape's: 1 round round its first row (the file's version 3), 2 shaped, else 0
+    // A shaped size's points (GroundShapes.bin): PointsAt 1 + where in Points (0 none); there n, then x y z each in its halves
+    std::vector<unsigned> PointsAt;
+    std::unique_ptr<float[]> Points;
+    unsigned PointsUsed = 0, PointsRoom = 0;
     std::vector<Box> Boxes;
-    int Mirrored = 0, Skipped = 0;
+    int Mirrored = 0, Skipped = 0, Shaped = 0, Twins = 0;
+    unsigned BaseShapes = 0;      // the data's own and their mirrored twins
+    static const unsigned MaxPoints = 64;
     // A grid over x / z of the boxes' indexes, each box in every cell its box reaches; the boxes that reach more than
     // GridMaxSpan cells a side are in Wide instead (looked at each time)
     static constexpr float GridCell = 32.f;
@@ -785,8 +875,10 @@ namespace
       memcpy(&version, p + 4, 4);
       memcpy(&shapeCount, p + 8, 4);
       memcpy(&boxCount, p + 12, 4);
-      if (memcmp(p, "CTGP", 4) || version != 2 || shapeCount == 0 || shapeCount > (1u << 22) || boxCount >= (1u << 26) ||
-          16 + (unsigned __int64)shapeCount * 12 + (unsigned __int64)boxCount * 53 != size)
+      // (version 3: a byte a shape at the end, its kind)
+      if (memcmp(p, "CTGP", 4) || (version != 2 && version != 3) || shapeCount == 0 || shapeCount > (1u << 22) ||
+          boxCount >= (1u << 26) ||
+          16 + (unsigned __int64)shapeCount * (version == 3 ? 13 : 12) + (unsigned __int64)boxCount * 53 != size)
         return false;
       Halves.resize((size_t)shapeCount * 3);
       memcpy(Halves.data(), p + 16, (size_t)shapeCount * 12);
@@ -795,6 +887,83 @@ namespace
           return false;
       BYTE const* b = p + 16 + (size_t)shapeCount * 12;
       BYTE const* surfaces = b + (size_t)boxCount * 52;
+      Kinds.assign(shapeCount, 0);
+      if (version == 3)
+      {
+        BYTE const* kinds = p + 16 + (size_t)shapeCount * 12 + (size_t)boxCount * 53;
+        for (unsigned s = 0; s < shapeCount; ++s)
+        {
+          if (kinds[s] > 1)
+            return false;
+          Kinds[s] = kinds[s];
+        }
+      }
+      // The shaped pieces' points, and a mirrored twin for each shaped size a mirrored box has (its z turned round)
+      std::vector<std::pair<unsigned, unsigned>> shaped;
+      std::vector<float> filePoints;
+      {
+        util::UnpackedResource raw2;
+        char why[160] = "the file isn't there";
+        if (!util::GetPackedResource(IDR_GROUND_SHAPES, raw2) || !ReadShapes(raw2.Data, raw2.Size, HashOf(p, size), shapeCount,
+            Kinds.data(), MaxPoints, shaped, filePoints, why, sizeof(why)))
+        {
+          shaped.clear();
+          filePoints.clear();
+          util::log::Warning("Street level: the shaped pieces' data (Resources\\GroundShapes.ctpk) isn't used (%s): they're "
+            "made as their boxes", why);
+        }
+        else if (shaped.empty())      // (build.ps1's stand-in: the props data can't say if it has shaped sizes)
+          util::log::Warning("Street level: the shaped pieces' data (Resources\\GroundShapes.ctpk) is empty (the build's "
+            "stand-in for a missing file): any shaped pieces are made as their boxes");
+      }
+      std::vector<unsigned> twinOf;
+      if (!shaped.empty())
+      {
+        std::vector<unsigned char> isShaped(shapeCount, 0);
+        for (auto const& s : shaped)
+          isShaped[s.first] = 1;
+        twinOf.assign(shapeCount, 0);
+        BYTE const* q = b;
+        for (unsigned i = 0; i < boxCount; ++i, q += 52)
+        {
+          unsigned s;
+          float r[9];
+          memcpy(&s, q, 4);
+          memcpy(r, q + 4, 36);
+          if (s < shapeCount && isShaped[s] && !twinOf[s] &&
+              r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6]) < 0.f)
+            twinOf[s] = shapeCount + Twins++;
+        }
+      }
+      BaseShapes = shapeCount + Twins;
+      Halves.resize((size_t)BaseShapes * 3, 0.5f);
+      Kinds.resize(BaseShapes, 0);
+      PointsAt.assign(BaseShapes, 0);
+      size_t twinPoints = 0;
+      for (auto const& s : shaped)
+        if (!twinOf.empty() && twinOf[s.first])
+          twinPoints += 1 + (size_t)filePoints[s.second] * 3;
+      PointsRoom = (unsigned)(filePoints.size() + twinPoints);
+      Points.reset(new float[PointsRoom]);
+      memcpy(Points.get(), filePoints.data(), filePoints.size() * sizeof(float));
+      PointsUsed = (unsigned)filePoints.size();
+      for (auto const& s : shaped)
+      {
+        Kinds[s.first] = 2;
+        PointsAt[s.first] = 1 + s.second;
+        ++Shaped;
+        if (twinOf.empty() || !twinOf[s.first])
+          continue;
+        unsigned t = twinOf[s.first], n = (unsigned)filePoints[s.second];
+        memcpy(&Halves[(size_t)t * 3], &Halves[(size_t)s.first * 3], 3 * sizeof(float));
+        Kinds[t] = 2;
+        PointsAt[t] = 1 + PointsUsed;
+        float* w = Points.get() + PointsUsed;
+        memcpy(w, &filePoints[s.second], (1 + (size_t)n * 3) * sizeof(float));
+        for (unsigned k = 0; k < n; ++k)
+          w[1 + k * 3 + 2] = -w[1 + k * 3 + 2];
+        PointsUsed += 1 + n * 3;
+      }
       Boxes.reserve(boxCount);
       for (unsigned i = 0; i < boxCount; ++i, b += 52)
       {
@@ -831,6 +1000,8 @@ namespace
         {
           r[6] = -r[6]; r[7] = -r[7]; r[8] = -r[8];
           ++Mirrored;
+          if (!twinOf.empty() && twinOf[box.Shape])
+            box.Shape = twinOf[box.Shape];
         }
         float const* h = &Halves[(size_t)box.Shape * 3];
         for (int k = 0; k < 3; ++k)
@@ -847,6 +1018,15 @@ namespace
   };
   Props g_Props;
   bool g_PropsLoaded = false;
+  std::unique_ptr<std::atomic<unsigned char>[]> g_AsBox;      // a props size made as its box: its round or shaped one couldn't be
+
+  bool g_MakerOk = true;                          // the game's maker of round shapes is as the tools know it (Init)
+
+  // A props size's kind as it's made (0 once it has to be its box, or for every one without the game's maker)
+  unsigned char KindNow(unsigned s)
+  {
+    return !g_MakerOk || s >= g_Props.Kinds.size() || (g_AsBox && g_AsBox[s].load(std::memory_order_relaxed)) ? 0 : g_Props.Kinds[s];
+  }
 
   // ---- The shapes: the tiles' (a size for each level and tilt), then the props'
   // A tilted tile's top is narrower seen from above: its sides are lengthened by 1 / the tilt's cosine, in steps
@@ -880,6 +1060,22 @@ namespace
     }
     else
       memcpy(half, &g_Props.Halves[(size_t)(shape - TileShapeCount) * 3], 3 * sizeof(float));
+  }
+
+  unsigned char ShapeKind(unsigned shape)
+  {
+    return shape < TileShapeCount ? 0 : KindNow(shape - TileShapeCount);
+  }
+
+  // A shaped size's points (n, then x y z each in its halves), in Item.Shape's numbering; null: none
+  float const* ShapePoints(unsigned shape, unsigned& n)
+  {
+    n = 0;
+    if (shape < TileShapeCount || shape - TileShapeCount >= g_Props.PointsAt.size() || !g_Props.PointsAt[shape - TileShapeCount])
+      return nullptr;
+    float const* p = g_Props.Points.get() + g_Props.PointsAt[shape - TileShapeCount] - 1;
+    n = (unsigned)p[0];
+    return p + 1;
   }
 
   // ---- A tile, from its key. Bit 63: a tile (a prop's key is its box's index); bit 62: lowered (a level tile at her
@@ -1036,7 +1232,8 @@ namespace
         goto refused;
       __int64 b = *(__int64 const*)(havok + HavokBodiesOffset) + (__int64)body * BodySize;
       no = "no shape, or not this body";
-      if (*(__int64 const*)(b + BodyShapeOffset) < 0x10000 || *(int const*)(b + BodyIdOffset) != body)
+      if (*(__int64 const*)(b + BodyShapeOffset) < 0x10000 || *(int const*)(b + BodyIdOffset) != body ||
+          !(*(unsigned const*)(b + BodyFlagsOffset) & 3))
         goto refused;
       no = "not static (it moves)";
       if (*(int const*)(b + BodyMotionOffset) != 0)
@@ -1124,7 +1321,9 @@ namespace
     std::vector<Item> Items;                    // nearest first
     std::vector<unsigned __int64> SortedKeys;   // their keys, sorted
     std::vector<unsigned> SortedItems;          // the item of each of SortedKeys (its index in Items)
+    unsigned AsBoxEpoch = 0;                    // g_AsBoxEpoch when it was begun
   };
+  std::atomic<unsigned> g_AsBoxEpoch{ 0 };      // one more each time a size has to be made as its box (g_AsBox)
 
   // The sorts' work lists (RadixOrder, KeyOrder, NearestFirst), kept by their caller from call to call: cleared, not
   // freed and made again each frame (2026-11-13, "tools fixes only"). Update's thread has its own; PublishMade (the
@@ -1298,6 +1497,7 @@ namespace
   {
     int Id;
     __int64 Shape;
+    unsigned Size;              // its item's Shape (g_Shapes' index)
   };
   struct Bodies
   {
@@ -1330,7 +1530,92 @@ namespace
   std::atomic<long long> g_FlushPartTicks[FlushParts];
   std::atomic<unsigned> g_FlushesOfBodies{ 0 };
   std::atomic<bool> g_NoRoomLogged{ false };
-  std::vector<__int64> g_Shapes;        // made once each and kept (the tools' reference is never given back); -1: failed
+  std::atomic<bool> g_RoundAsBoxLogged{ false };
+  std::vector<__int64> g_Shapes;        // made once each, the tools' reference given back once idle (IdleShapes); -1: failed
+
+  // The props sizes' bodies of the tools', and those with none (idle) oldest first: the oldest given back once more than
+  // keep are idle, wait ms after they went idle (the game's world steps between). Tiles' sizes (under First) are kept.
+  // The flush's only (g_BodyLock)
+  struct IdleShapes
+  {
+    struct Entry
+    {
+      unsigned Size, Stamp;
+      ULONGLONG At;
+    };
+    std::vector<unsigned> Users, Since;           // Since: the stamp it went idle with (0: not idle)
+    std::deque<Entry> Order;                      // (stale once used again: its Since isn't its Stamp)
+    unsigned First = 0, Count = 0, Stamp = 0;
+    bool On = true;                               // (off: nothing is ever given back, nothing kept track of)
+
+    void Use(unsigned s)
+    {
+      if (!On || s < First || s >= Users.size())
+        return;
+      if (Users[s]++ == 0 && Since[s])
+      {
+        Since[s] = 0;
+        --Count;
+      }
+    }
+
+    void Unuse(unsigned s, unsigned keep, ULONGLONG now)
+    {
+      if (!On || s < First || s >= Users.size() || !Users[s] || --Users[s])
+        return;
+      Idle(s, keep, now);
+    }
+
+    // A shape just made: idle until a body has it
+    void Made(unsigned s, unsigned keep, ULONGLONG now)
+    {
+      if (On && s >= First && s < Users.size() && !Users[s] && !Since[s])
+        Idle(s, keep, now);
+    }
+
+    void Idle(unsigned s, unsigned keep, ULONGLONG now)
+    {
+      if (++Stamp == 0)
+        Stamp = 1;
+      Since[s] = Stamp;
+      ++Count;
+      Order.push_back({ s, Stamp, now });
+      if (Order.size() > 2 * (size_t)(std::max)(Count, keep) + 4096)
+      {
+        std::deque<Entry> live;
+        for (Entry const& e : Order)
+          if (Since[e.Size] == e.Stamp && !Users[e.Size])
+            live.push_back(e);
+        Order.swap(live);
+      }
+    }
+
+    // The next to give back, if any: no longer idle
+    bool Next(unsigned keep, ULONGLONG now, ULONGLONG wait, unsigned& s)
+    {
+      while (Count > keep && !Order.empty())
+      {
+        Entry e = Order.front();
+        if (Since[e.Size] != e.Stamp || Users[e.Size])
+        {
+          Order.pop_front();
+          continue;
+        }
+        if (now - e.At < wait)
+          return false;
+        Order.pop_front();
+        Since[e.Size] = 0;
+        --Count;
+        s = e.Size;
+        return true;
+      }
+      return false;
+    }
+  };
+  IdleShapes g_Idle;
+  bool g_CanGiveBack = false;           // GiveBackOk (Init)
+  unsigned g_HullsMade = 0;             // round and shaped shapes made (counted while they can't be given back)
+  bool g_HullsFullLogged = false;
 
   // An id as one of the tools' bodies with that surface, or not (0)
   void MarkOurs(int id, unsigned char surface)
@@ -1654,15 +1939,66 @@ namespace
 
   // ---- Havok, from the flush (a fault turns the tools' bodies off for good: g_Broken)
 
-  bool MakeShape(float const* halfSize, __int64& shape)
+  // The game's maker of a shape round points as the tools know it (its first bytes; Faith's pose shapes' call 0x14351CB32)
+  bool RoundMakerOk()
+  {
+    static const BYTE bytes[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x55, 0x56, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x20, 0xFF, 0xFF,
+      0xFF, 0x48, 0x81, 0xEC, 0xE0, 0x01, 0x00, 0x00 };
+    static const bool ok = !memcmp((void const*)(Base() + ConvexShapeRva), bytes, sizeof(bytes));
+    return ok;
+  }
+
+  // A round one's points: RoundSides corners round its first row at each end, out so its flat sides touch its other
+  // halves (as the editor draws it)
+  void RoundPoints(float const* halfSize, float (*points)[4])
+  {
+    float out = (std::min)(halfSize[1], halfSize[2]) / cosf(3.14159265f / RoundSides);
+    for (int k = 0; k < RoundSides * 2; ++k)
+    {
+      float t = 6.28318531f * (k / 2) / RoundSides;
+      points[k][0] = k & 1 ? halfSize[0] : -halfSize[0];
+      points[k][1] = cosf(t) * out;
+      points[k][2] = sinf(t) * out;
+      points[k][3] = 0.f;
+    }
+  }
+
+  // kind 1: round (RoundPoints), 2: shaped (unit: n points each in its halves, 4 .. MaxPoints), else a box. The caller
+  // checks RoundMakerOk for 1 and 2
+  bool MakeShape(float const* halfSize, unsigned char kind, float const* unit, unsigned n, __int64& shape)
   {
     __int64 base = Base();
     __try
     {
       alignas(16) unsigned char config[0x40] = {};
       ((tBuildConfig)(base + BuildConfigRva))(config);
-      alignas(16) float half[4] = { halfSize[0], halfSize[1], halfSize[2], 0.f };
-      shape = ((tBoxShape)(base + BoxShapeRva))(half, ConvexRadius, config);
+      if (kind == 1)
+      {
+        alignas(16) float points[RoundSides * 2][4];
+        RoundPoints(halfSize, points);
+        struct { void const* At; int Count, Stride; } strided = { points, RoundSides * 2, 16 };
+        shape = ((tConvexShape)(base + ConvexShapeRva))(&strided, ConvexRadius, config);
+      }
+      else if (kind == 2)
+      {
+        alignas(16) float points[Props::MaxPoints][4];
+        if (!unit || n < 4 || n > Props::MaxPoints)
+          return false;
+        for (unsigned k = 0; k < n; ++k)
+        {
+          points[k][0] = unit[k * 3] * halfSize[0];
+          points[k][1] = unit[k * 3 + 1] * halfSize[1];
+          points[k][2] = unit[k * 3 + 2] * halfSize[2];
+          points[k][3] = 0.f;
+        }
+        struct { void const* At; int Count, Stride; } strided = { points, (int)n, 16 };
+        shape = ((tConvexShape)(base + ConvexShapeRva))(&strided, ConvexRadius, config);
+      }
+      else
+      {
+        alignas(16) float half[4] = { halfSize[0], halfSize[1], halfSize[2], 0.f };
+        shape = ((tBoxShape)(base + BoxShapeRva))(half, ConvexRadius, config);
+      }
       if (shape < 0x10000)
         return false;
       // A hit's material index comes from the shape's user data (0: the record's first) unless its flags' bit 2
@@ -1687,7 +2023,8 @@ namespace
           (unsigned)m.Id >= (*(unsigned const*)(havok + HavokCapacityOffset) & 0x3FFFFFFF))
         return false;
       __int64 b = *(__int64 const*)(havok + HavokBodiesOffset) + (__int64)m.Id * BodySize;
-      return *(__int64 const*)(b + BodyShapeOffset) == m.Shape && *(int const*)(b + BodyIdOffset) == m.Id;
+      return *(__int64 const*)(b + BodyShapeOffset) == m.Shape && *(int const*)(b + BodyIdOffset) == m.Id &&
+        (*(unsigned const*)(b + BodyFlagsOffset) & 3);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -1807,6 +2144,57 @@ namespace
     return false;
   }
 
+  // The game's removeReference as the tools know it, and its bodies holding their shapes (else a shape given back could
+  // go while a body has it)
+  bool GiveBackOk()
+  {
+    static const BYTE bytes[] = { 0x66, 0x83, 0x79, 0x0A, 0x00, 0x74, 0x27, 0x0F, 0x0D, 0x49, 0x08, 0x8B, 0x41, 0x08, 0x8D,
+      0x50, 0xFF, 0x31, 0xC2, 0x44, 0x0F, 0xB7, 0xC2, 0x41, 0x31, 0xC0, 0xF0, 0x44, 0x0F, 0xB1, 0x41, 0x08, 0x75, 0xE9, 0x66,
+      0x45, 0x85, 0xC0, 0x75, 0x06, 0x48, 0x8B, 0x01, 0xFF, 0x60, 0x18, 0xC3 };
+    __int64 base = Base();
+    return !memcmp((void const*)(base + RemoveReferenceRva), bytes, sizeof(bytes)) &&
+      *(BYTE const*)(base + BodiesHoldShapesRva) == 1;
+  }
+
+  // The tools' reference to a shape given back (on a flush's thread: Havok's memory is there); false: it faulted
+  bool GiveBack(__int64 shape)
+  {
+    __try
+    {
+      ((tRemoveReference)(Base() + RemoveReferenceRva))(shape);
+      return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return false;
+    }
+  }
+
+  // The oldest idle shapes over IdleShapesKept given back (made again when wanted)
+  void GiveBackIdle()
+  {
+    ULONGLONG now = GetTickCount64();
+    unsigned s;
+    for (int n = 0; g_CanGiveBack && !g_Broken.load() && n < MaxGiveBacksPerFlush &&
+        g_Idle.Next(IdleShapesKept, now, GiveBackAfterMs, s); ++n)
+    {
+      __int64& shape = g_Shapes[s];
+      if (shape >= 0x10000 && !GiveBack(shape))
+      {
+        g_Broken = true;
+        util::log::Warning("Street level: giving a shape back faulted: Solid street stays off");
+      }
+      shape = 0;
+    }
+  }
+
+  // A body out of the set: its shape idle once it was the last on it
+  void LetGo(Made const& m)
+  {
+    MarkOurs(m.Id, 0);
+    g_Idle.Unuse(m.Size, IdleShapesKept, GetTickCount64());
+  }
+
   // All of the set destroyed (its ids no longer marked) and the set emptied
   void DestroyAll(Bodies& set)
   {
@@ -1815,8 +2203,8 @@ namespace
     for (auto const& kv : set.ByKey)
       ids.push_back(kv.second.Id);
     DestroyBodies(set.Havok, ids.data(), (int)ids.size());
-    for (int id : ids)
-      MarkOurs(id, 0);
+    for (auto const& kv : set.ByKey)
+      LetGo(kv.second);
     set = Bodies();
   }
 
@@ -1827,6 +2215,8 @@ namespace
     std::shared_ptr<Plan const> plan = TakePlan();
     bool solid = StreetOn();
     AcquireSRWLockExclusive(&g_BodyLock);
+    if (g_Bodies.ByKey.empty() || g_Bodies.World == world)
+      GiveBackIdle();
     Bodies& set = g_Bodies;
     ULONGLONG now = GetTickCount64();
     char note[256] = "";
@@ -1845,7 +2235,7 @@ namespace
       for (auto it = set.ByKey.begin(); it != set.ByKey.end();)
         if (!BodyStillOurs(world, set.Havok, it->second))
         {
-          MarkOurs(it->second.Id, 0);
+          LetGo(it->second);
           it = set.ByKey.erase(it);
           ++gone;
         }
@@ -1886,8 +2276,9 @@ namespace
         // Faulted or not, they aren't the tools' any more (after a fault nothing more is made)
         for (size_t i = 0; i < ids.size(); ++i)
         {
-          MarkOurs(ids[i], 0);
-          set.ByKey.erase(keys[i]);
+          auto f = set.ByKey.find(keys[i]);
+          LetGo(f->second);
+          set.ByKey.erase(f);
         }
         changed = true;
         if (!done)
@@ -1905,7 +2296,7 @@ namespace
       sprintf_s(note, "the world of the tools' %d bodies isn't flushed any more (gone with its level); let go",
         (int)set.ByKey.size());
       for (auto const& kv : set.ByKey)
-        MarkOurs(kv.second.Id, 0);
+        LetGo(kv.second);
       set = Bodies();
       changed = true;
       sortedAll = false;
@@ -1928,7 +2319,7 @@ namespace
       }
       if (set.World == world && set.Havok == plan->From.Havok && DonorStillThere(set.From))
       {
-        int made = 0, failed = 0;
+        int made = 0, failed = 0, rounds = 0;
         // The items whose keys aren't the set's (the plan's sorted keys against the set's), else all; the others
         // would be passed over as made
         size_t count = plan->Items.size();
@@ -1965,20 +2356,57 @@ namespace
           {
             float half[3];
             ShapeHalf(item.Shape, half);
-            if (!MakeShape(half, shape))
+            unsigned char kind = ShapeKind(item.Shape);
+            // A size made as its box since this plan was begun: planned by its round or shaped side, the next plan
+            if (!kind && item.Shape >= TileShapeCount && g_Props.Kinds[item.Shape - TileShapeCount] &&
+                plan->AsBoxEpoch != g_AsBoxEpoch.load())
+              continue;
+            unsigned n = 0;
+            float const* unit = kind == 2 ? ShapePoints(item.Shape, n) : nullptr;
+            if (kind && !g_CanGiveBack && g_HullsMade >= MaxHullsKept)
             {
-              shape = -1;
-              util::log::Warning("Street level: the box shape %u (%.2f x %.2f x %.2f m) couldn't be made%s", item.Shape,
-                half[0] * 2.f, half[1] * 2.f, half[2] * 2.f, g_Broken.load() ? " (it faulted: Solid street stays off)" :
-                "");
+              // (as many as memory should keep: the others as their boxes, from the next plan on)
+              g_AsBox[item.Shape - TileShapeCount].store(1, std::memory_order_relaxed);
+              g_AsBoxEpoch.fetch_add(1);
+              if (!g_HullsFullLogged)
+              {
+                g_HullsFullLogged = true;
+                util::log::Warning("Street level: %u round and shaped pieces made and the game's shapes can't be given "
+                  "back: new ones are made as their boxes (logged once)", MaxHullsKept);
+              }
               continue;
             }
+            if (kind && ++rounds > MaxRoundsPerFlush)
+              continue;                           // (the next flush)
+            if (!MakeShape(half, kind, unit, n, shape))
+            {
+              if (kind && !g_Broken.load())
+              {
+                g_AsBox[item.Shape - TileShapeCount].store(1, std::memory_order_relaxed);
+                g_AsBoxEpoch.fetch_add(1);
+                if (!g_RoundAsBoxLogged.exchange(true))
+                  util::log::Warning("Street level: a %s piece couldn't be made (%.2f x %.2f x %.2f m): it and any other "
+                    "like it are made as their boxes (logged once)", kind == 1 ? "round" : "shaped", half[0] * 2.f,
+                    half[1] * 2.f, half[2] * 2.f);
+                shape = 0;
+                continue;
+              }
+              shape = -1;
+              util::log::Warning("Street level: the %s shape %u (%.2f x %.2f x %.2f m) couldn't be made%s",
+                kind == 1 ? "round" : kind == 2 ? "shaped" : "box", item.Shape, half[0] * 2.f, half[1] * 2.f, half[2] * 2.f,
+                g_Broken.load() ? " (it faulted: Solid street stays off)" : "");
+              continue;
+            }
+            if (kind)
+              ++g_HullsMade;
+            g_Idle.Made(item.Shape, IdleShapesKept, now);
           }
           int id = -1;
           bool noRoom = false;
           if (CreateBody(set, item, shape, id, noRoom))
           {
-            set.ByKey[item.Key] = { id, shape };
+            set.ByKey[item.Key] = { id, shape, item.Shape };
+            g_Idle.Use(item.Shape);
             ++made;
             g_BodiesMade.fetch_add(1, std::memory_order_relaxed);
             changed = true;
@@ -2009,9 +2437,9 @@ namespace
         parts[PartMake] = Ticks() - lap;
       }
     }
-    if (g_Broken.load() && !set.ByKey.empty())
+    if (g_Broken.load() && !set.ByKey.empty() && set.World == world)
     {
-      // After a fault: all of them go (if destroying faults too, they're let go)
+      // After a fault: all of them go, in their world's flush (if destroying faults too, they're let go)
       DestroyAll(set);
       changed = true;
     }
@@ -2495,8 +2923,95 @@ namespace
     d = sqrtf(dx * dx + dz * dz);
   }
 
+  // A shaped piece's faces in its own axes (metres): x y z of a face's outward normal, then how far out it is (inside:
+  // n . q <= d), from its points: every three points whose plane has all the others on one side, a face once for the
+  // points on it (faces at a slight angle are told apart, however big the piece). Under 4 faces (flat): false
+  bool HullPlanes(float const* unit, unsigned n, float const* half, std::vector<float>& out)
+  {
+    out.clear();
+    if (!unit || n < 4 || n > Props::MaxPoints)
+      return false;
+    // (in double: a thin face's plane stays within on however it lies)
+    double q[Props::MaxPoints][3], size = 1e-3;
+    for (unsigned k = 0; k < n; ++k)
+      for (int a = 0; a < 3; ++a)
+      {
+        q[k][a] = (double)(unit[k * 3 + a] * half[a]);
+        size = (std::max)(size, fabs(q[k][a]));
+      }
+    const double on = 1e-5 * size;
+    std::vector<unsigned __int64> masks;
+    for (unsigned i = 0; i < n; ++i)
+      for (unsigned j = i + 1; j < n; ++j)
+        for (unsigned k = j + 1; k < n; ++k)
+        {
+          double e1[3] = { q[j][0] - q[i][0], q[j][1] - q[i][1], q[j][2] - q[i][2] };
+          double e2[3] = { q[k][0] - q[i][0], q[k][1] - q[i][1], q[k][2] - q[i][2] };
+          double m[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+          double len = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+          if (!(len > 1e-5 * sqrt((e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]) * (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]))))
+            continue;
+          m[0] /= len; m[1] /= len; m[2] /= len;
+          double d = m[0] * q[i][0] + m[1] * q[i][1] + m[2] * q[i][2];
+          bool over = false, under = false;
+          unsigned __int64 mask = 0;
+          for (unsigned p = 0; p < n && !(over && under); ++p)
+          {
+            double s = m[0] * q[p][0] + m[1] * q[p][1] + m[2] * q[p][2] - d;
+            over = over || s > on;
+            under = under || s < -on;
+            if (fabs(s) <= on)
+              mask |= 1ull << p;
+          }
+          if ((over && under) || std::find(masks.begin(), masks.end(), mask) != masks.end())
+            continue;
+          if (over)
+          {
+            m[0] = -m[0]; m[1] = -m[1]; m[2] = -m[2]; d = -d;
+          }
+          masks.push_back(mask);
+          out.insert(out.end(), { (float)m[0], (float)m[1], (float)m[2], (float)d });
+        }
+    if (out.size() < 16)
+    {
+      out.clear();
+      return false;
+    }
+    return true;
+  }
+
+  // A props size's faces (HullPlanes), kept for the sizes looked at lately; null: not shaped (or flat). Update's thread only
+  std::unordered_map<unsigned, std::vector<float>> g_Planes;
+  const size_t PlanesKept = 50000;
+
+  std::vector<float> const* PlanesOf(unsigned s)
+  {
+    if (KindNow(s) != 2)
+      return nullptr;
+    auto f = g_Planes.find(s);
+    if (f == g_Planes.end())
+    {
+      if (g_Planes.size() >= PlanesKept)
+        g_Planes.clear();
+      unsigned n;
+      float const* unit = ShapePoints(TileShapeCount + s, n);
+      f = g_Planes.emplace(s, std::vector<float>()).first;
+      HullPlanes(unit, n, &g_Props.Halves[(size_t)s * 3], f->second);
+    }
+    return f->second.empty() ? nullptr : &f->second;
+  }
+
+  // The world's x y z in a box's own axes
+  void InBox(Props::Box const& b, float x, float y, float z, float* q)
+  {
+    float dx = x - b.Rows[9], dy = y - b.Rows[10], dz = z - b.Rows[11];
+    for (int a = 0; a < 3; ++a)
+      q[a] = dx * b.Rows[a * 3] + dy * b.Rows[a * 3 + 1] + dz * b.Rows[a * 3 + 2];
+  }
+
   // Whether her body (feet + MakeTolerance to her head, NearDistance round) is clear of the turned box i along one of
-  // the box's axes, or her feet are over its sloped top (SlopeNy: up to 45 degrees; a ramp she's on)
+  // the box's axes, or her feet are over its sloped top (SlopeNy: up to 45 degrees; a ramp she's on). A shaped one: or
+  // the same along one of its faces
   bool ClearOfHer(unsigned i, float fx, float fy, float fz)
   {
     Props::Box const& b = g_Props.Boxes[i];
@@ -2509,6 +3024,24 @@ namespace
       if (at + (std::min)(y0 * r[1], y1 * r[1]) > reach || at + (std::max)(y0 * r[1], y1 * r[1]) < -reach)
         return true;
       if (fabsf(r[1]) >= SlopeNy && (at + y0 * r[1]) * (r[1] < 0.f ? -1.f : 1.f) >= half[a])
+        return true;
+    }
+    std::vector<float> const* planes = PlanesOf(b.Shape);
+    if (!planes)
+      return false;
+    float q0[3], q1[3];
+    InBox(b, fx, fy + MakeTolerance, fz, q0);
+    InBox(b, fx, fy + PropHeight, fz, q1);
+    for (size_t f = 0; f < planes->size(); f += 4)
+    {
+      float const* m = &(*planes)[f];
+      float w[3];
+      for (int k = 0; k < 3; ++k)
+        w[k] = m[0] * b.Rows[k] + m[1] * b.Rows[3 + k] + m[2] * b.Rows[6 + k];
+      float s0 = m[0] * q0[0] + m[1] * q0[1] + m[2] * q0[2] - m[3], s1 = m[0] * q1[0] + m[1] * q1[1] + m[2] * q1[2] - m[3];
+      if ((std::min)(s0, s1) > NearDistance * sqrtf(w[0] * w[0] + w[2] * w[2]))
+        return true;
+      if (w[1] >= SlopeNy && s0 >= 0.f)
         return true;
     }
     return false;
@@ -2749,8 +3282,8 @@ namespace
   // for bit, takes that plan instead of planning anew, which would give the same: her feet and her fall, what the flush
   // has made (the same list: one handed over is never changed, and this one is held so its memory can't become
   // another's), the level tiles at her feet asked for (g_PlannedLowered), the prop groups on, the body whose ids the
-  // plan carries, and the props' cache as the planning left it (only a group change drops it between plans). The road
-  // and prop data don't change once loaded, and the planning reads no time. A plan that wrote to CT.log isn't taken
+  // plan carries, and the props' cache as the planning left it (only a group change drops it between
+  // plans; nothing else changes the road and prop data). The planning reads no time. A plan that wrote to CT.log isn't taken
   // again (planning anew would write the line again), and one is made anew at least every PlanMemoMs (a safety net).
   // Update's thread only
   struct PlanMemo
@@ -4178,6 +4711,7 @@ namespace
     MemberState g_Members[MemberCount] = {};
     bool g_ImageOk[ShapeCount] = {};                 // its two images as CheckImages wants them
     ULONGLONG g_LastCheck = 0, g_LastSearch = 0;
+    ULONGLONG g_FeetAt = 0;                          // the last check that had her feet
     bool g_NotFoundLogged = false, g_WasSolid = false;
 
     // Handed between Update (the camera hook) and Flush (the physics flush of the bodies' world, before the game's part:
@@ -4238,11 +4772,24 @@ namespace
               p[2] > b.Max[2])
             continue;
           float const* half = &props.Halves[(size_t)b.Shape * 3];
-          float dx = p[0] - b.Rows[9], dy = p[1] - b.Rows[10], dz = p[2] - b.Rows[11];
-          bool inside = true;
-          for (int a = 0; a < 3 && inside; ++a)
-            inside = fabsf(dx * b.Rows[a * 3] + dy * b.Rows[a * 3 + 1] + dz * b.Rows[a * 3 + 2]) <= half[a] + 1e-3f;
-          in[k] = inside;
+          float dx = p[0] - b.Rows[9], dy = p[1] - b.Rows[10], dz = p[2] - b.Rows[11], q[3];
+          for (int a = 0; a < 3; ++a)
+            q[a] = dx * b.Rows[a * 3] + dy * b.Rows[a * 3 + 1] + dz * b.Rows[a * 3 + 2];
+          float across = (std::min)(half[1], half[2]) + 1e-3f;
+          unsigned char kind = b.Shape < props.Kinds.size() ? props.Kinds[b.Shape] : 0;
+          if (kind == 1)
+            in[k] = fabsf(q[0]) <= half[0] + 1e-3f && q[1] * q[1] + q[2] * q[2] <= across * across;    // (its round)
+          else
+            in[k] = fabsf(q[0]) <= half[0] + 1e-3f && fabsf(q[1]) <= half[1] + 1e-3f && fabsf(q[2]) <= half[2] + 1e-3f;
+          std::vector<float> planes;
+          if (in[k] && kind == 2)
+          {
+            unsigned pa = b.Shape < props.PointsAt.size() ? props.PointsAt[b.Shape] : 0;
+            float const* at = pa ? props.Points.get() + pa - 1 : nullptr;
+            in[k] = at && HullPlanes(at + 1, (unsigned)at[0], half, planes);
+            for (size_t f = 0; f < planes.size() && in[k]; f += 4)
+              in[k] = planes[f] * q[0] + planes[f + 1] * q[1] + planes[f + 2] * q[2] <= planes[f + 3] + 1e-3f;
+          }
         }
       }
       return (in[0] && in[1] && in[2] ? 1 : 0) | (in[3] && in[4] && in[5] ? 2 : 0) | (in[6] && in[7] && in[8] ? 4 : 0);
@@ -4483,14 +5030,15 @@ namespace
       }
     }
 
-    // A body still the one with that id with that root as its shape (its slot's id and shape: a slot reused by another
-    // body has another shape): its caches renewed. Game memory: only inside __try.
+    // A live body still the one with that id with that root as its shape (its slot's id and shape: a slot reused by
+    // another body has another shape; a dead one's keeps both): its caches renewed. Game memory: only inside __try.
     bool Renew(__int64 havok, unsigned int id, __int64 root)
     {
       if (id >= (*(unsigned int const*)(havok + HavokCapacityOffset) & 0x3FFFFFFF))
         return false;
       __int64 body = *(__int64 const*)(havok + HavokBodiesOffset) + (__int64)id * BodySize;
-      if (*(unsigned int const*)(body + BodyIdOffset) != id || *(__int64 const*)(body + BodyShapeOffset) != root)
+      if (*(unsigned int const*)(body + BodyIdOffset) != id || *(__int64 const*)(body + BodyShapeOffset) != root ||
+        !(*(unsigned const*)(body + BodyFlagsOffset) & 3))
         return false;
       ((tBodyChanged)(Base() + gates::BodyChangedRva))(havok, id);
       return true;
@@ -4865,7 +5413,7 @@ namespace
               "collision (left as they are)", s.Name, a.Other[k]);
           }
           bool waiting = (r.Wanted[k] && asFile && !r.ToNew[k]) || (!r.Wanted[k] && asTools && !r.ToOld[k]);
-          if (waiting && !ss.WaitLogged)
+          if (waiting && !ss.WaitLogged && feet)
           {
             ss.WaitLogged = true;
             if (r.Wanted[k])
@@ -4873,8 +5421,8 @@ namespace
                 "opens, at %.1f %.1f %.1f)", s.Name, feet ? feet[0] : 0.f, feet ? feet[1] : 0.f, feet ? feet[2] : 0.f);
             else
               util::log::Write("Street level: %s comes back once Faith is out of the space it opened (she's at %.1f %.1f "
-                "%.1f); Street level stays on till then", s.Name, feet ? feet[0] : 0.f, feet ? feet[1] : 0.f,
-                feet ? feet[2] : 0.f);
+                "%.1f)%s", s.Name, feet ? feet[0] : 0.f, feet ? feet[1] : 0.f, feet ? feet[2] : 0.f,
+                g_Broken.load() ? "" : "; Street level stays on till then");
           }
           else if (!waiting)
             ss.WaitLogged = false;
@@ -4930,10 +5478,13 @@ namespace
       if (!toggled && now - g_LastCheck < CheckMs)
         return;
       g_LastCheck = now;
+      if (feet)
+        g_FeetAt = now;
       float distance = 1e30f;
       if (feet)
         distance = sqrtf((feet[0] - Middle[0]) * (feet[0] - Middle[0]) + (feet[2] - Middle[1]) * (feet[2] - Middle[1]));
       bool nearMade = g_PlanAllMade.load() && g_PlanAllMadeSince && now - g_PlanAllMadeSince >= ChangeAfterMs;
+      bool gone = !feet && now - g_FeetAt >= FaithGoneMs;
 
       // (the check under g_Lock: an answer can't come between taking the answers and asking again)
       AcquireSRWLockExclusive(&g_Lock);
@@ -5031,8 +5582,9 @@ namespace
         if (!readableNow)
           continue;
         // Changed with her there, out of the space it opens or the boxes round her made; back with her out of it, on or
-        // over a top of it, or not there; or at once if Street level's bodies are off for good (a fault: g_Broken), as
-        // nothing can stand in for it then
+        // over a top of it, or not there for FaithGoneMs (a missed check isn't her gone); or at once if Street level's
+        // bodies are off for good (a fault: g_Broken), as nothing can stand in for it then, but for a lowered hull
+        // (DataBit 4): it holds her itself, and raised it would come up into her
         for (int k = 0; k < ShapeCount; ++k)
         {
           if (!r.Asked[k])
@@ -5041,7 +5593,8 @@ namespace
           if (feet)
             Where(Shapes[k], feet, in, onTop);
           r.ToNew[k] = r.Wanted[k] && feet && (!in || nearMade);
-          r.ToOld[k] = !r.Wanted[k] && (g_Broken.load() || !feet || !in || onTop);
+          r.ToOld[k] = !r.Wanted[k] && ((g_Broken.load() && Shapes[k].DataBit != 4) || gone ||
+            (feet && (!in || onTop)));
         }
         r.Ps = ms.Ps;
         r.HasFeet = feet != nullptr;
@@ -5087,6 +5640,20 @@ void ground::Init()
   }
   else
   {
+    g_MakerOk = RoundMakerOk();
+    if (!g_MakerOk)
+    {
+      int had = 0;
+      for (unsigned char& k : g_Props.Kinds)
+        if (k)
+        {
+          k = 0;
+          ++had;
+        }
+      if (had)
+        util::log::Warning("Street level: round and shaped pieces are made as their boxes: the game's maker of round "
+          "shapes (0x%llX) isn't as the tools know it", 0x140000000ull + ConvexShapeRva);
+    }
     g_SkyDataHas = skycity::DataHas(g_Props);
     util::log::Write("Street level: the props data %s the stand-ins for Sky City's base block (and the station hall's low "
       "ceiling over its east end) and %s the Sky City station's north wedge's: %s", (g_SkyDataHas & 1) ? "has" : "hasn't",
@@ -5097,6 +5664,15 @@ void ground::Init()
   }
   skycity::CheckImages();
   g_Shapes.assign(TileShapeCount + g_Props.Halves.size() / 3, 0);
+  g_Idle.First = TileShapeCount;
+  g_Idle.Users.assign(g_Shapes.size(), 0);
+  g_Idle.Since.assign(g_Shapes.size(), 0);
+  g_CanGiveBack = GiveBackOk();
+  g_Idle.On = g_CanGiveBack;
+  if (!g_CanGiveBack)
+    util::log::Warning("Street level: the game's removeReference (0x%llX) isn't as the tools know it: the props' shapes are "
+      "kept once made", 0x140000000ull + RemoveReferenceRva);
+  g_AsBox.reset(new std::atomic<unsigned char>[g_Props.Kinds.size() + 1]());
   __int64 base = Base();
   bool hooked = util::hooks::CreateGameHook("KillVolumeInside", base + KillInsideRva, hKillInside, (LPVOID*)&oKillInside);
   hooked = util::hooks::CreateGameHook("FallCheckRun", base + FallRunRva, hFallRun, (LPVOID*)&oFallRun) && hooked;
@@ -5106,9 +5682,10 @@ void ground::Init()
   g_Available = hooked;
   if (hooked)
     util::log::Write("Street level: ready (%u road triangles, %d x %d cells of %.0f m, %d dense ones with a grid of %.0f m; "
-      "%u prop boxes of %u sizes, %d mirrored, %d left out; a grid of %d x %d cells of %.0f m, %u wide boxes)",
+      "%u prop boxes of %u sizes (%d shaped, %d mirrored twins), %d mirrored, %d left out; a grid of %d x %d cells of "
+      "%.0f m, %u wide boxes)",
       (unsigned)(g_Roads.Triangles.size() / 3), g_Roads.CellsX, g_Roads.CellsZ, Roads::Cell, g_Roads.SubGrids,
-      Roads::SubCell, (unsigned)g_Props.Boxes.size(), (unsigned)(g_Props.Halves.size() / 3), g_Props.Mirrored,
+      Roads::SubCell, (unsigned)g_Props.Boxes.size(), g_Props.BaseShapes, g_Props.Shaped, g_Props.Twins, g_Props.Mirrored,
       g_Props.Skipped, g_Props.GridNX, g_Props.GridNZ, g_Props.CellStep, (unsigned)g_Props.Wide.size());
   else
     util::log::Warning("Street level: not all its hooks are in, GAME > Faith in the streets is off");
@@ -5289,6 +5866,7 @@ void ground::Update(bool hasFaith, float const* feet)
     int letGoLogged = g_LetGoLogged, loweredLogged = g_LoweredLogged;
     auto fresh = std::make_shared<Plan>();
     fresh->From = g_Donor;
+    fresh->AsBoxEpoch = g_AsBoxEpoch.load();
     fresh->Items.reserve(memo.Last ? memo.Last->Items.size() : 0);   // (room for as many as the last: grown once)
     PlanTiles(feet, fall, made, fresh->Items, notes);
     planLap(PartTiles);

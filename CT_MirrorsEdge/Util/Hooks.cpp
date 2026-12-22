@@ -22,6 +22,7 @@
 #include <climits>
 #include <cmath>
 #include <d3d11.h>
+#include <dxgi1_2.h>
 #include <DirectXMath.h>
 #include <intrin.h>
 #include <mutex>
@@ -76,10 +77,43 @@ namespace
   std::atomic<unsigned int> g_PresentCallsFromJump{ 0 };
   std::atomic<unsigned int> g_PresentCallsFromGame{ 0 };
 
+  // Other programs' hooks can end up calling each other in a circle that never reaches dxgi (GridNode and MECMP loaded
+  // late, 2026-12-15: the stack ran out). Past this many rounds in one present, Present1 shows the frame instead.
+  const int MaxPresentRounds = 4;
+  thread_local int t_PresentRounds = 0;
+  thread_local bool t_PastCircle = false;
+
+  HRESULT PresentPastCircle(IDXGISwapChain* pSwapchain, UINT SyncInterval, UINT Flags)
+  {
+    if (t_PastCircle)   // Present1 led back here too
+      return S_OK;
+
+    static std::atomic<bool> s_told{ false };
+    if (!s_told.exchange(true))
+      util::log::Warning("Present: other programs' hooks call each other in a circle; the frames are shown with Present1");
+
+    IDXGISwapChain1* pSwapchain1 = nullptr;
+    if (FAILED(pSwapchain->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&pSwapchain1))))
+      return S_OK;
+    DXGI_PRESENT_PARAMETERS parameters = {};
+    t_PastCircle = true;
+    HRESULT result = pSwapchain1->Present1(SyncInterval, Flags, &parameters);
+    t_PastCircle = false;
+    pSwapchain1->Release();
+    return result;
+  }
+
   HRESULT PresentThroughTools(tIDXGISwapChain_Present original, IDXGISwapChain* pSwapchain, UINT SyncInterval, UINT Flags)
   {
     if (t_InPresent)
-      return original(pSwapchain, SyncInterval, Flags);
+    {
+      if (t_PresentRounds >= MaxPresentRounds)
+        return PresentPastCircle(pSwapchain, SyncInterval, Flags);
+      t_PresentRounds++;
+      HRESULT result = original(pSwapchain, SyncInterval, Flags);
+      t_PresentRounds--;
+      return result;
+    }
 
     t_InPresent = true;
     if (!g_shutdown)
@@ -2044,7 +2078,7 @@ namespace
   std::vector<__int64> g_Spawners;      // under g_SpawnersMutex
   // ---- The spawner fence (2026-11-23; the Pose window's mission world, route W: Spawn_All_2026-11-22\decompile_design
   // section 3.1 (b), with the skeptic's A3). A mission's world the Pose window brings in makes its own spawners (Drone
-  // Works' 6, all Enabled with room [read in data]): left as they are, the replay's stand-ins, KSEC in the streets and
+  // Works' 6, all Enabled with room [read in data]): left as they are, the replay's stand-ins and
   // the Pose window's plain Spawn would use them too. So each spawner made while a fence is open (OpenSpawnerFence, at
   // the world's ask) is fenced under its key; CloseSpawnerFence (once the world is in and its spawners are made) keeps
   // only those whose data template is one of the world's and whose place (below) lies within its streaming sphere's
@@ -5098,8 +5132,8 @@ namespace
   // (0x142A424B0, a pointer to the int); index 3: Template3 (data + 0x1A8), 2: Template2 (+ 0x1A0); else Template
   // (+ 0x198) through its getter (0x1446BF4E0) and the cell reader (the pointer itself): a property connection may give
   // another one (the citizen spawners take their zone's look). The getters only read (lookups, writing the caller's
-  // cell). Only for the Pose window (its listing and asks), on the server's thread; the replay and KSEC streets go by
-  // the data's Template as before.
+  // cell). Only for the Pose window (its listing and asks), on the server's thread; the replay goes by the data's
+  // Template as before.
   const __int64 SpawnerSpawnRva = 0x3387960, EffectiveReadRva = 0x3387B4B, EffectiveReadRva2 = 0x3387BA6;
   const __int64 SpawnContextRva = 0x3149080, TemplateGetterRva = 0x46BF4E0, IndexGetterRva = 0x46BF3C0;
   const int SpawnerSpawnSlot = 40;
@@ -5157,7 +5191,7 @@ namespace
     __int64 Entity;
     bool Enabled;
     bool Room;       // it can make one more now (see SpawnerRoom)
-    int Template;    // its data's (the replay's and KSEC streets' match)
+    int Template;    // its data's (the replay's match)
     int Effective;   // the one it really makes (the Pose window's), -1 not read: its data's then
     int Fence;       // the spawner fence's key it's in (0 none: see "The spawner fence")
     int AutoCancel;  // AutoCancel_... (the replay's: what a Spawn would do to its own spawning, see AutoCancelNow)
@@ -5194,7 +5228,7 @@ namespace
     ULONGLONG WantedAt;
     __int64 Entity;                  // the stand-in (StandIn_Ready)
     float Place[3];
-    int Owner;                       // StandInOwner_Replay (AskStandIn), _Streets, _Pose (AskStandInFor)
+    int Owner;                       // StandInOwner_Replay (AskStandIn), _Pose (AskStandInFor)
     __int64 OnlySpawner;             // non-zero: only this spawner is asked, once (AskStandInFor)
     bool Taken;                      // the game's own character, taken by the Pose window (TakeGameCharacter): never
                                      // taken out by the tools (RemoveStandIn gives it back, kept no more)
@@ -5252,7 +5286,6 @@ namespace
   int g_NextStandIn = 1;
   bool g_RemoveStandIns = false;
   unsigned g_WatchOwners = 0;        // WatchSpawnersFor's: a bit per owner
-  unsigned g_RealTemplateOwners = 0; // KSEC in the streets: WantRealTemplates' (a bit per owner)
   std::vector<std::pair<int, int>> g_EffectivePairs, g_EffectivePairsNew;   // data -> effective templates seen (logged once)
   bool g_NotesForPose = false;   // the notes were built for the Pose window (its template read wanted; under g_StandInMutex)
   StandInEnd g_Ends[MaxEnds] = {};
@@ -5309,11 +5342,10 @@ namespace
     g_NextEnd = (g_NextEnd + 1) % MaxEnds;
   }
 
-  // The log's start for a stand-in's lines: the replay's, KSEC streets' and the Pose window's own
+  // The log's start for a stand-in's lines: the replay's and the Pose window's own
   char const* StandInWho(int owner)
   {
-    return owner == util::hooks::StandInOwner_Pose ? "Pose: spawn, stand-in" : owner == util::hooks::StandInOwner_Streets ?
-      "KSEC streets: stand-in" : "Replay: stand-in";
+    return owner == util::hooks::StandInOwner_Pose ? "Pose: spawn, stand-in" : "Replay: stand-in";
   }
 
   char const* ShortTemplateName(char const* name)
@@ -5499,8 +5531,8 @@ namespace
   // Below 0 is no limit (CanSpawn's js, 0x14338050F), and then OnAllKilled can't fire at all [inferred: its kills not
   // below 0, no restore of a negative count traced]. ReplayAsk_Unsure: its MaxCount has a property connection (set or
   // not yet: what it gives later isn't known) or can't be read (so none is asked while the limits' code isn't as known).
-  // The total is never written back (the game saves and restores it). KSEC in the streets and the Pose window ask a
-  // given spawner and don't come here.
+  // The total is never written back (the game saves and restores it). The Pose window asks a given spawner and
+  // doesn't come here.
   // 2026-11-29, round 2 and its fix-up: one with no lifetime limit is left to the game too when a Spawn would start its
   // own spawning (see AutoCancelNow, "What came of the replay's Spawn"). ReplayAsk_Cancelled: its auto-spawn is
   // cancelled (its IsAutoSpawnCancelled set, whatever its AutoSpawn): a Spawn let through clears that bit, and then it
@@ -5605,21 +5637,6 @@ namespace
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
       return -1;
-    }
-  }
-
-  // KSEC in the streets: whether the spawner's data has a Template2 or Template3 (+ 0x1A0 / + 0x1A8: its spawn may make
-  // another than its data's Template by its SpawnTemplateIndex)
-  bool HasOtherTemplates(__int64 spawner)
-  {
-    __try
-    {
-      __int64 data = *(__int64 const*)(spawner + 0x30);
-      return data > 0x10000 && (*(__int64 const*)(data + 0x1A0) || *(__int64 const*)(data + 0x1A8));
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-      return false;
     }
   }
 
@@ -6154,8 +6171,8 @@ namespace
   // of the replay's Spawn"): SpawnSkip_PoolFull, its group's AI pool full and its handler asking the pool, or that not
   // read (its gate would first try to take one of the pool's AIs out for it); SpawnSkip_PoolUnread, the pool's room
   // couldn't be read, the same; SpawnSkip_No else (its handler not asking the pool: PoolRoom INT_MAX), and when the
-  // pool's code isn't as known (sent as before, the pool not read); SpawnSkip_Quitting, the Pose window's and KSEC in the
-  // streets' while the game quits (pose_spawn::Quitting: none tried again)
+  // pool's code isn't as known (sent as before, the pool not read); SpawnSkip_Quitting, the Pose window's while the game
+  // quits (pose_spawn::Quitting: none tried again)
   enum { SpawnSkip_No = 0, SpawnSkip_PoolFull, SpawnSkip_PoolUnread, SpawnSkip_PoseBits, SpawnSkip_PoseWorld,
     SpawnSkip_Quitting };
   int SpawnSkipNow(SpawnBefore const& before)
@@ -6758,9 +6775,7 @@ static void StandInSpawnerGone(__int64 spawner)
     return w.Spawner == spawner; }), g_FloodWatches.end());
   for (StandIn& s : g_StandIns)
   {
-    // (KSEC in the streets' wait on)
-    if (s.Owner == util::hooks::StandInOwner_Streets || s.Spawner != spawner ||
-        (s.State != StandIn_Asked && s.State != StandIn_Cancelled))
+    if (s.Spawner != spawner || (s.State != StandIn_Asked && s.State != StandIn_Cancelled))
       continue;
     if (s.State == StandIn_Cancelled)
     {
@@ -7218,9 +7233,8 @@ static void UpdateStandIns(ULONGLONG now)
     size_t First;     // its characters in spawnedAll, Count of them
     unsigned char FenceMask;   // (every fence it's in: FenceBit)
   };
-  // The template each spawner really makes: only for the Pose window (while it watches or asks); real: for KSEC in the
-  // streets, the spawners with a Template2 or Template3 only (KSEC in the streets)
-  bool effective = false, real = false, forReplay = false;
+  // The template each spawner really makes: only for the Pose window (while it watches or asks)
+  bool effective = false, forReplay = false;
   {
     std::lock_guard<std::mutex> lock(g_StandInMutex);
     effective = (g_WatchOwners & (1u << util::hooks::StandInOwner_Pose)) != 0;
@@ -7228,11 +7242,9 @@ static void UpdateStandIns(ULONGLONG now)
     for (StandIn const& s : g_StandIns)
       effective = effective || (s.Owner == util::hooks::StandInOwner_Pose && (s.State == StandIn_Wanted ||
         s.State == StandIn_Asked || s.State == StandIn_Cancelled));
-    // KSEC in the streets: its types by what the spawners with a Template2 / Template3 really make
-    real = (g_RealTemplateOwners & g_WatchOwners & (1u << util::hooks::StandInOwner_Streets)) != 0;
     // The replay's free-roam test (see "The free-roam test"): while a playback with its stand-ins on watches (its notes
     // then answer StandInPossible), and while one of its stand-ins is wanted or asked (one given up after SpawnWaitMs
-    // chooses again in this update); not while it only records, nor for KSEC in the streets or the Pose window
+    // chooses again in this update); not while it only records, nor for the Pose window
     forReplay = (g_WatchOwners & (1u << util::hooks::StandInOwner_Replay)) != 0 &&
       g_ReplayPlaying.load(std::memory_order_relaxed) && g_ReplayStandIns.load(std::memory_order_relaxed);
     for (StandIn const& s : g_StandIns)
@@ -7241,7 +7253,6 @@ static void UpdateStandIns(ULONGLONG now)
   }
   bool forPose = effective;   // (the Pose window's notes even when its read isn't as known: its data templates then)
   effective = effective && EffectiveCodeKnown();
-  real = real && !effective && EffectiveCodeKnown();
   // (the missions' worlds, read again once a second with no tools lock held: replay_assetlog takes its own; the
   // SubWorldDatas and the spawners looked at are made afresh then)
   char const* freeRoamWhy = forReplay ? ReadFreeRoamWorlds(now) : nullptr;
@@ -7259,7 +7270,7 @@ static void UpdateStandIns(ULONGLONG now)
     r.Entity = spawner;
     r.Enabled = info.Enabled != 0;
     strncpy_s(r.Template, info.Template, _TRUNCATE);
-    if (effective || (real && HasOtherTemplates(spawner)))   // (KSEC in the streets: real)
+    if (effective)
     {
       __int64 t = EffectiveTemplate(spawner, &r.Index);
       if (t == -1)
@@ -7275,7 +7286,7 @@ static void UpdateStandIns(ULONGLONG now)
     // (the replay's, 2026-11-29, round 2 and its fix-up: what a Spawn would do to its own spawning; for one on with
     // room only, the only ones its choice and StandInPossible look at; no tools lock held. The free-roam layer, round
     // 3: only while the replay's free-roam test runs, forReplay; its choice and StandInPossible look at it only for one
-    // the test found in free roam, and KSEC in the streets and the Pose window never do)
+    // the test found in free roam, and the Pose window never does)
     if (forReplay && r.Enabled && r.Room)
       r.AutoCancel = AutoCancelNow(spawner);
     for (auto const& f : fenced)
@@ -7491,7 +7502,7 @@ static void UpdateStandIns(ULONGLONG now)
       }
     if (g_RemoveStandIns)
     {
-      // The replay's (2026-11-22: only theirs; KSEC streets' and the Pose window's stay): the made ones go now, the ones
+      // The replay's (2026-11-22: only theirs; the Pose window's stay): the made ones go now, the ones
       // on their way once made
       std::vector<StandIn> left;
       for (StandIn& s : g_StandIns)
@@ -7547,7 +7558,7 @@ static void UpdateStandIns(ULONGLONG now)
               ready.push_back({ s.Id, s.Entity, s.Owner });
             // (the Pose window's: the template its spawner really makes, when that was read)
             int madeTemplate = note.Template;
-            if (s.Owner == util::hooks::StandInOwner_Pose || s.Owner == util::hooks::StandInOwner_Streets)   // (KSEC in the streets too)
+            if (s.Owner == util::hooks::StandInOwner_Pose)
               for (SpawnerNote const& sn : g_SpawnerNotes)
                 if (sn.Entity == s.Spawner && sn.Effective >= 0)
                   madeTemplate = sn.Effective;
@@ -7634,8 +7645,7 @@ static void UpdateStandIns(ULONGLONG now)
         {
           // (a Pose ask of a given spawner: matched by the template it really makes, read in this update (its data's
           // when that isn't read), as SpawnersOfTemplate chose it)
-          bool chosen = (s.Owner == util::hooks::StandInOwner_Pose || s.Owner == util::hooks::StandInOwner_Streets) &&
-            s.OnlySpawner;   // (KSEC in the streets too: its asks are of a given spawner, chosen by what it really makes)
+          bool chosen = s.Owner == util::hooks::StandInOwner_Pose && s.OnlySpawner;
           // (a fenced spawner only when asked of it by name: see "The spawner fence")
           if (!n.Enabled || !n.Room || n.Template < 0 || IsNoStandInTemplate(g_TemplateNames[n.Template].Name) ||
               (s.OnlySpawner && n.Entity != s.OnlySpawner) || (n.Fence && !s.OnlySpawner))
@@ -7669,8 +7679,8 @@ static void UpdateStandIns(ULONGLONG now)
               ++notLooked;
             continue;
           }
-          // The replay's only from a spawner with no lifetime limit (2026-11-29: see ReplayAskRefusal; KSEC in the
-          // streets and the Pose window ask a given spawner, as before)
+          // The replay's only from a spawner with no lifetime limit (2026-11-29: see ReplayAskRefusal; the Pose window
+          // asks a given spawner, as before)
           int refusal = s.Owner == util::hooks::StandInOwner_Replay ? ReplayAskRefusal(n) : ReplayAsk_Yes;
           if (refusal != ReplayAsk_Yes)
           {
@@ -7866,7 +7876,7 @@ static void UpdateStandIns(ULONGLONG now)
     }
     for (auto const& n : names)
       util::log::Write("Spawners whose data names %s make %s (the game's own read: their index or a "
-        "property connection)", n.first.c_str(), n.second.c_str());   // (the Pose window's or KSEC in the streets' read)
+        "property connection)", n.first.c_str(), n.second.c_str());   // (the Pose window's read)
   }
   for (auto const& r : ready)
     if (r.Owner == util::hooks::StandInOwner_Pose && !KeepPose(r.Entity))
@@ -7899,7 +7909,7 @@ static void UpdateStandIns(ULONGLONG now)
     // (2026-11-29, round 2 fix-up, the replay's: not sent while its group's AI pool reads full, or can't be read, and
     // its handler asks the pool (round 3: SpawnPoolAsked, in ReadSpawnBefore): the pool's gate would take one of its AIs
     // out for it, see "What came of the replay's Spawn"; another spawner may be tried at once, as for one turned down.
-    // KSEC in the streets and the Pose window send as before)
+    // The Pose window sends as before)
     int skip = send.Owner == util::hooks::StandInOwner_Replay && live ? SpawnSkipNow(before) : SpawnSkip_No;
     // (the Pose window's: read again just before it)
     char poseWhy[600] = "";
@@ -8055,20 +8065,10 @@ bool util::hooks::StandInsKnown()
   return g_StandInCode && oSpawnerCtor && oDestroyRequest;
 }
 
-// The replay's (and, till it asks as its own, KSEC streets')
+// The replay's
 void util::hooks::WatchSpawners(bool on)
 {
   WatchSpawnersFor(StandInOwner_Replay, on);
-}
-
-// KSEC in the streets: the real templates read for that owner's sake (see the server update's 'real')
-void util::hooks::WantRealTemplates(int owner, bool on)
-{
-  if (owner < 0 || owner > 31)
-    return;
-  std::lock_guard<std::mutex> lock(g_StandInMutex);
-  unsigned bit = 1u << owner;
-  g_RealTemplateOwners = on ? (g_RealTemplateOwners | bit) : (g_RealTemplateOwners & ~bit);
 }
 
 // While any owner watches (2026-11-22: the replay's WatchSpawners(false) no longer clears the notes for the others)
@@ -8681,7 +8681,7 @@ int util::hooks::SpawnTemplatesMatch(char const* a, char const* b)
   return a && b && a[0] && b[0] ? TemplateMatch(a, b) : 0;
 }
 
-// The replay's (and, till it asks as its own, KSEC streets')
+// The replay's
 int util::hooks::AskStandIn(char const* templateName)
 {
   return AskStandInFor(templateName, StandInOwner_Replay);
@@ -8998,8 +8998,8 @@ void util::hooks::RemoveStandIn(int id)
   UpdateStandInWork();
 }
 
-// The playback stopped: the replay's stand-ins go at the server's next update (2026-11-22: only the replay's; KSEC
-// streets' and the Pose window's stay)
+// The playback stopped: the replay's stand-ins go at the server's next update (2026-11-22: only the replay's; the
+// Pose window's stay)
 void util::hooks::RemoveStandIns()
 {
   std::lock_guard<std::mutex> lock(g_StandInMutex);
@@ -10102,7 +10102,7 @@ static bool TypeInfoNamed(__int64 typeInfo, char const* name)
 // open (a chain that reached only the level's own LevelData would read free roam: the summary line counts those
 // apart, and a recording in a mission whose summary never names a mission's world hasn't proved the test). Each
 // spawner is looked at once a second at most (g_SpawnerWheres, made afresh with each read of the worlds). Reads only,
-// on the server's thread; KSEC in the streets and the Pose window ask as before.
+// on the server's thread; the Pose window asks as before.
 namespace
 {
   const int MaxHoldersWalked = 16;                  // containers walked up (ContainerHolds' 16)

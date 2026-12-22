@@ -1310,7 +1310,8 @@ namespace timeline
       }
       if (uid == 0)
       {
-        Say("The Timeline holds 64 lights at most.");
+        Say(tl_lights::FogIndex(seen.Lights) >= 0 ? "The Timeline holds 63 lights at most besides its height fog." :
+          "The Timeline holds 64 lights at most.");
         return;
       }
       tl_lights::Light l;
@@ -7530,7 +7531,8 @@ namespace timeline
       bool lightsFull = (int)v.Lights.Lights.size() >= tl_lights::MaxLights;
       bool canLight = v.CameraOn && !v.Playing && !lightsFull;
       char const* lightWhy = v.Playing ? " (stop the track first)" : !v.CameraOn ? " (turn the camera on first)" :
-        lightsFull ? " (64 at most)" : "";
+        !lightsFull ? "" : tl_lights::FogIndex(v.Lights.Lights) >= 0 ? " (63 at most besides the height fog)" :
+        " (64 at most)";
       for (int type = tl_lights::Sphere; type <= tl_lights::Spot; ++type)
       {
         std::string item = std::string(type == tl_lights::Spot ? "Spot light" : "Sphere light") + lightWhy +

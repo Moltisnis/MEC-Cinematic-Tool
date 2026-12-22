@@ -8,11 +8,11 @@
 // StandInOwner_Pose), put where the free camera looks with the game's own teleport, facing the camera, and left in the
 // AI as its spawner makes it (the monster closets' squads start in stasis: they don't walk off or fight; others may
 // not). While it has no enemy, its animation manager is set relaxed if it's ready (the game's own "enemy lost" step, the
-// brain's slot 59; up to 5 times, 5 s apart), as KSEC streets does for its KSEC (a ready one stands stiff, with no
-// idle moves [inferred from the names]). The Pose window then takes its pose (PoseEditor.cpp).
+// brain's slot 59; up to 5 times, 5 s apart), as a ready one stands stiff, with no idle moves [inferred from the
+// names]. The Pose window then takes its pose (PoseEditor.cpp).
 //
 // Everything here that touches the game runs on the server's thread (faith_outfit's Server::update hook), the game's
-// code checked byte for byte first (copies of the KSEC session's checks). The menu's side only asks and reads.
+// code checked byte for byte first. The menu's side only asks and reads.
 namespace pose_spawn
 {
   // The code it relies on, checked (Main::Initialize, after pose_editor::Init)
@@ -237,7 +237,7 @@ namespace util
 {
   namespace hooks
   {
-    // A spawner a plain Pose spawn or KSEC in the streets may ask (Rules_Yes) or why not (SpawnerRulesVerdict's order)
+    // A spawner a plain Pose spawn may ask (Rules_Yes) or why not (SpawnerRulesVerdict's order)
     enum { Rules_Yes, Rules_Limit, Rules_Unsure, Rules_Cancelled, Rules_AutoOn, Rules_OnWay, Rules_NotRead, Rules_Mission,
       Rules_Story, Rules_PlaceUnknown, Rules_NotLive, Rules_Count };
     struct SpawnerRules

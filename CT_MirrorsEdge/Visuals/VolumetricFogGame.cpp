@@ -31,6 +31,7 @@ namespace
   const unsigned SettleFrames = 30;
 
   bool g_Switched = false;
+  __int64 g_SwitchedSettings = 0;   // the settings object switched (put back only in that one)
   BYTE g_Before[3] = {};
   __int64 g_Seen[10] = {};
   unsigned g_SeenFrames = 0;
@@ -88,6 +89,23 @@ namespace
     }
   }
 
+  // The settings alone, checked by their vtable, no world renderer needed (0: none, not the known game)
+  __int64 SettingsNow()
+  {
+    if (!KnownGame())
+      return 0;
+    __int64 base = GameBase();
+    __try
+    {
+      __int64 s = *(__int64 const*)(base + SettingsRva);
+      return s && *(__int64 const*)s == base + SettingsVtableRva ? s : 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return 0;
+    }
+  }
+
   bool Finite(float v, float most)
   {
     return std::isfinite(v) && std::fabs(v) <= most;
@@ -118,16 +136,13 @@ namespace
   }
 
   // The light volume as it is now, each view checked as a view like ours (false: none, not on yet or being made again)
-  bool ReadVolume(__int64 wr, void const* viewVtable, volfog::game::Light& out)
+  bool ReadVolumeNow(__int64 wr, void const* viewVtable, volfog::game::Light& out, __int64& vo)
   {
     __try
     {
-      __int64 vo = *(__int64 const*)(wr + VolumetricOffset);
+      vo = *(__int64 const*)(wr + VolumetricOffset);
       if (!vo)
-      {
-        g_SeenFrames = 0;
         return false;
-      }
       out.Resolution = *(unsigned const*)(vo + ResolutionOffset);
       if (out.Resolution < 4 || out.Resolution > 512)
         return false;
@@ -154,22 +169,36 @@ namespace
           out.Views[c * 3 + colour] = (ID3D11ShaderResourceView*)view;
         }
       }
-      bool same = g_Seen[0] == vo;
-      for (int i = 0; i < 9; ++i)
-        same = same && g_Seen[i + 1] == (__int64)out.Views[i];
-      if (!same)
-      {
-        g_Seen[0] = vo;
-        for (int i = 0; i < 9; ++i)
-          g_Seen[i + 1] = (__int64)out.Views[i];
-        g_SeenFrames = 0;
-      }
-      return ++g_SeenFrames > SettleFrames;
+      return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
       return false;
     }
+  }
+
+  // Read whole, and the same object and views for SettleFrames frames (any frame it isn't starts the count again)
+  bool ReadVolume(__int64 wr, void const* viewVtable, volfog::game::Light& out)
+  {
+    __int64 vo = 0;
+    if (!ReadVolumeNow(wr, viewVtable, out, vo))
+    {
+      g_SeenFrames = 0;
+      return false;
+    }
+    bool same = g_Seen[0] == vo;
+    for (int i = 0; i < 9; ++i)
+      same = same && g_Seen[i + 1] == (__int64)out.Views[i];
+    if (!same)
+    {
+      g_Seen[0] = vo;
+      for (int i = 0; i < 9; ++i)
+        g_Seen[i + 1] = (__int64)out.Views[i];
+      g_SeenFrames = 0;
+    }
+    if (g_SeenFrames <= SettleFrames)
+      ++g_SeenFrames;
+    return g_SeenFrames > SettleFrames;
   }
 
   // Each a 3D view of a resolution-cubed texture; then held
@@ -201,18 +230,27 @@ void volfog::game::SwitchVolume(bool want)
 {
   if (!want && !g_Switched)
     return;
-  __int64 wr, settings;
-  if (!WorldRenderer(wr, settings))
+  __int64 wr = 0, settings = 0;
+  if (want ? !WorldRenderer(wr, settings) : !(settings = SettingsNow()))
     return;
+  if (!want && settings != g_SwitchedSettings)
+  {
+    // (another object than the one switched, never written to: nothing to put back in it)
+    g_Switched = false;
+    g_SeenFrames = 0;
+    util::log::Write("Volumetric fog: the game's settings were made again, nothing to put back");
+    return;
+  }
   volatile BYTE* s = (volatile BYTE*)settings;
   if (want)
   {
-    if (!g_Switched)
+    if (!g_Switched || settings != g_SwitchedSettings)
     {
       g_Before[0] = s[VolumetricShadowmapOffset];
       g_Before[1] = s[VolumetricRenderingOffset];
       g_Before[2] = s[EmitterLightingOffset];
       g_Switched = true;
+      g_SwitchedSettings = settings;
       g_SeenFrames = 0;
       util::log::Write("Volumetric fog: the game's light volume switched on (its shadow maps off; before: %u %u %u)",
         g_Before[0], g_Before[1], g_Before[2]);
@@ -243,7 +281,10 @@ bool volfog::game::Read(Light& out, void const* viewVtable)
   out = Light{};
   __int64 wr, settings;
   if (!WorldRenderer(wr, settings) || !ReadExposureAndSun(wr, out.Exposure, out.Sun))
+  {
+    g_SeenFrames = 0;
     return false;
+  }
   out.Volume = viewVtable && ReadVolume(wr, viewVtable, out) && Hold(out);
   if (!out.Volume)
     for (auto& view : out.Views)

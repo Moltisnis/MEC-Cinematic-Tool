@@ -56,26 +56,65 @@ if (-not (Test-Path $minhookLib)) {
   Set-Content $minhookPatchMarker 'libMinHook built with MAX_MEMORY_RANGE 0x70000000'
 }
 
+# Whether a packed file holds other bytes than its raw file (its header keeps the raw data's SHA-256 at 24)
+function Test-PackStale([string]$raw, [string]$packed) {
+  if (-not (Test-Path $packed)) { return $true }
+  $head = New-Object byte[] 56
+  $fs = [IO.File]::OpenRead($packed)
+  try { $got = $fs.Read($head, 0, 56) } finally { $fs.Close() }
+  if ($got -ne 56) { return $true }
+  return ([BitConverter]::ToString($head, 24, 32) -replace '-', '') -ne (Get-FileHash -Algorithm SHA256 $raw).Hash
+}
+
 # 1b. Street level's props data. Resources\GroundProps.bin (made offline from the game's data) is too big for git,
 #     so the DLL embeds Resources\GroundProps.ctpk, which is committed: it's packed again here whenever
-#     GroundProps.bin is newer. A clone without GroundProps.bin builds from the committed GroundProps.ctpk.
+#     GroundProps.bin's bytes aren't what it holds. A clone without GroundProps.bin builds from the committed GroundProps.ctpk.
 $propsBin = Join-Path $root 'CT_MirrorsEdge\Resources\GroundProps.bin'
 $propsPacked = Join-Path $root 'CT_MirrorsEdge\Resources\GroundProps.ctpk'
-if ((Test-Path $propsBin) -and (-not (Test-Path $propsPacked) -or
-    (Get-Item $propsBin).LastWriteTimeUtc -gt (Get-Item $propsPacked).LastWriteTimeUtc)) {
+if ((Test-Path $propsBin) -and (Test-PackStale $propsBin $propsPacked)) {
   # (not Windows' python.exe stand-in in WindowsApps, which only points to the Store)
   $python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue |
     Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1
-  if (-not $python) { throw 'Resources\GroundProps.bin is newer than GroundProps.ctpk: Python 3 is needed to pack it (tools\pack_resource.py)' }
+  if (-not $python) { throw 'Resources\GroundProps.bin changed since GroundProps.ctpk: Python 3 is needed to pack it (tools\pack_resource.py)' }
   Write-Host 'Packing Resources\GroundProps.bin into GroundProps.ctpk (LZMS, a minute or two)'
   & $python.Source -I (Join-Path $root 'tools\pack_resource.py') pack $propsBin $propsPacked | Out-Host
   if ($LASTEXITCODE -ne 0) { throw 'Packing GroundProps.bin failed, see above' }
 }
 if (-not (Test-Path $propsPacked)) { throw 'Resources\GroundProps.ctpk is missing' }
 
-# 2. The tools
+# 1c. Its shaped pieces' points (Resources\GroundShapes.bin, written by the Collision Editor with GroundProps.bin), the
+#     same way. With neither file, an empty one (no shaped pieces) is packed, with a warning.
+$shapesBin = Join-Path $root 'CT_MirrorsEdge\Resources\GroundShapes.bin'
+$shapesPacked = Join-Path $root 'CT_MirrorsEdge\Resources\GroundShapes.ctpk'
+$shapesFrom = $null
+$shapesEmpty = $null
+if ((Test-Path $shapesBin) -and (Test-PackStale $shapesBin $shapesPacked)) {
+  $shapesFrom = $shapesBin
+} elseif (-not (Test-Path $shapesPacked)) {
+  Write-Warning ('Resources\GroundShapes.ctpk and GroundShapes.bin are both missing: packing an EMPTY GroundShapes.ctpk, so ' +
+    'the DLL makes every shaped piece a plain box. If the props data has shaped pieces, restore GroundShapes.ctpk (keep it in git ' +
+    'beside GroundProps.ctpk) and build again.')
+  $shapesEmpty = Join-Path (Split-Path -Parent $shapesPacked) 'GroundShapes_empty.bin'
+  [IO.File]::WriteAllBytes($shapesEmpty, [byte[]]((0x43, 0x54, 0x47, 0x53, 1, 0, 0, 0) + (@(0) * 12)))
+  $shapesFrom = $shapesEmpty
+}
+if ($shapesFrom) {
+  try {
+    $python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue |
+      Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1
+    if (-not $python) { throw 'Resources\GroundShapes.ctpk needs packing: Python 3 is needed (tools\pack_resource.py)' }
+    Write-Host "Packing $shapesFrom into GroundShapes.ctpk"
+    & $python.Source -I (Join-Path $root 'tools\pack_resource.py') pack $shapesFrom $shapesPacked | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Packing GroundShapes.ctpk failed, see above' }
+  } finally {
+    if ($shapesEmpty) { Remove-Item -LiteralPath $shapesEmpty -ErrorAction SilentlyContinue }
+  }
+}
+if (-not (Test-Path $shapesPacked)) { throw 'Resources\GroundShapes.ctpk is missing' }
+
+# 2. The tools (GroundLevel.cpp needs the 64-bit compiler: the 32-bit one runs out of memory)
 & $msbuild (Join-Path $root 'CT_MirrorsEdge\Cinematic Tools.vcxproj') /nologo /v:minimal `
-  /p:Configuration=$Configuration /p:Platform=x64 `
+  /p:Configuration=$Configuration /p:Platform=x64 /p:PreferredToolArchitecture=x64 `
   "/p:MinHookDir=$minhookDir" "/p:MinHookLib=$(Split-Path -Leaf $minhookLib)" | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'CT_MirrorsEdge build failed, see the MSBuild output above' }
 

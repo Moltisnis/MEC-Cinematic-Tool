@@ -36,6 +36,7 @@ namespace
   heightfog::Params g_Params;
   bool g_On = false;
   unsigned long long g_SetTick = 0;
+  unsigned g_PresentsSinceSet = 0;   // Applies since the last Set with a fog (counted to FreshPresents)
 
   bool g_Made = false, g_Failed = false, g_Logged = false;
   heightfog::Drawn g_Drawn;
@@ -140,6 +141,7 @@ void heightfog::Set(Params const* params)
   {
     g_Params = *params;
     g_SetTick = GetTickCount64();
+    g_PresentsSinceSet = 0;
   }
 }
 
@@ -159,7 +161,9 @@ void heightfog::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11D
   bool on = false;
   {
     std::lock_guard<std::mutex> lock(g_Mutex);
-    on = g_On && GetTickCount64() - g_SetTick <= FreshMs;
+    on = g_On && (g_PresentsSinceSet < FreshPresents || GetTickCount64() - g_SetTick <= FreshMs);
+    if (g_PresentsSinceSet < FreshPresents)
+      ++g_PresentsSinceSet;
     p = g_Params;
   }
   // (none over the game's loading screen, its pause menu or map, as the wet look; none after its shaders failed)

@@ -19,9 +19,11 @@ namespace heightfog
     float SunExponent = 4.f, SunStart = 100.f;
     float SunColor[3] = { 0.f, 0.f, 0.f };
   };
-  // The camera hook, every frame: the fog now (null: none). Drawn only while set again within FreshMs
+  // The camera hook, every frame: the fog now (null: none). Drawn while set again within FreshMs or within
+  // FreshPresents Presents (a frame slower than FreshMs keeps it)
   void Set(Params const* params);
   const unsigned FreshMs = 250;
+  const unsigned FreshPresents = 3;
   // Render thread, from the Present hook, on the game's swapchain only
   void Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11DeviceContext* pContext);
   // What the last Apply drew, in its pass's terms (HeightFogThrough.hlsli); after Apply, this frame's. For the wet

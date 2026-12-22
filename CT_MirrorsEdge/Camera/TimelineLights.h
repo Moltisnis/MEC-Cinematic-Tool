@@ -53,7 +53,7 @@ namespace tl_lights
     float FogDensity = 0.02f;
     float FogFalloff = 0.2f;
     float FogHeight = 0.f;                     // world height where the density is FogDensity
-    float FogColor[3] = { 0.447f, 0.638f, 1.f };   // inscattering color, as seen
+    float FogColor[3] = { 0.699f, 0.82f, 1.f };    // inscattering color, as seen (Unreal's 0.447 0.638 1 sRGB-encoded)
     float FogOpacity = 1.f;                    // max opacity
     float FogStart = 0.f;
     float FogCutoff = 0.f;                     // past this distance from the camera no fog (0: none)
@@ -62,7 +62,7 @@ namespace tl_lights
     float Fog2Height = 0.f;
     float SunExponent = 4.f;                   // directional inscattering: the glow round the game's sun
     float SunStart = 100.f;
-    float SunColor[3] = { 0.25f, 0.25f, 0.125f };
+    float SunColor[3] = { 0.537f, 0.537f, 0.389f };   // (Unreal's 0.25 0.25 0.125 sRGB-encoded)
     // Its volumetric fog near the camera (Unreal's Volumetric Fog settings and defaults; volfog::Settings)
     bool Volumetric = false;
     float VolDistribution = 0.2f;              // scattering distribution: above 0 brighter toward a light

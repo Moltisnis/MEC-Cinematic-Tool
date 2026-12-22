@@ -8,7 +8,7 @@ namespace volfog
   namespace game
   {
     // The game's light volume on (VolumetricShadowmapEnable off first, then VolumetricRenderingEnable and
-    // EmitterVolumetricLightingEnable on), or back as the game had them (in the other order)
+    // EmitterVolumetricLightingEnable on), or back as the game had them (in the other order; needs only the settings)
     void SwitchVolume(bool want);
 
     struct Light

@@ -4820,8 +4820,8 @@ void TrackPlayer::DriveLights(double time)
     volNow.LampScattering = s.VolLamp;
   }
   volfog::Set(volOn ? &fogNow : nullptr, volOn ? &volNow : nullptr);
-  // (with it, the height fog from its View distance on)
-  if (volOn)
+  // (with it drawing, the height fog from its View distance on; its own start while that part can't draw)
+  if (volOn && volfog::CanDraw())
     fogNow.Start = (std::max)(fogNow.Start, volNow.ViewDistance);
   heightfog::Set(fogOn ? &fogNow : nullptr);
   LightManager* manager = g_mainHandle->GetLightManager();

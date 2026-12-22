@@ -266,9 +266,9 @@ namespace
     HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IXAudio2* engine = nullptr;
     IXAudio2MasteringVoice* master = nullptr;
-    HMODULE dll = LoadLibraryW(L"xaudio2_9.dll");
+    HMODULE dll = LoadLibraryExW(L"xaudio2_9.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!dll)
-      dll = LoadLibraryW(L"xaudio2_8.dll");
+      dll = LoadLibraryExW(L"xaudio2_8.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     tXAudio2Create create = dll ? (tXAudio2Create)GetProcAddress(dll, "XAudio2Create") : nullptr;
     HRESULT hr = create ? create(&engine, 0, XAUDIO2_DEFAULT_PROCESSOR) : E_FAIL;
     if (SUCCEEDED(hr))

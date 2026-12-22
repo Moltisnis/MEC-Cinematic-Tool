@@ -101,6 +101,13 @@ namespace
     float Pushed = 0.f;    // the menu's "Out / in" drag so far (not saved)
   };
 
+  // What a new image shows: a file in the folder
+  struct Source
+  {
+    std::string File;
+    bool Empty() const { return File.empty(); }
+  };
+
   // Under g_Mutex: the menu, the overlay and Present on the render thread,
   // the config on the main thread, the end of each loading thread
   std::mutex g_Mutex;
@@ -118,16 +125,16 @@ namespace
   // (target 0) or the image with that id moved
   bool g_FrontPending = false;
   int g_FrontTarget = 0;
-  std::string g_FrontFile;
+  Source g_FrontSource;
   // Placing by click: armed (-1 not, else the target as above), then the
   // click's place (a fraction of the screen's width and height) waiting for
   // Present
   int g_Armed = -1;
-  std::string g_ArmedFile;
+  Source g_ArmedSource;
   bool g_ClickPending = false;
   float g_ClickU = 0.f, g_ClickV = 0.f;
   int g_ClickTarget = 0;
-  std::string g_ClickFile;
+  Source g_ClickSource;
   // The dots (render thread): one at each picture's middle while the menu
   // is open (always: there's no tick for them), dragged with the mouse as
   // the lights' are (LightManager)
@@ -152,7 +159,7 @@ namespace
     bool Copied = false;
     int Waited = 0;
     int Target = 0;
-    std::string File;
+    Source What;
     float Transform[16]{}, Projection[16]{};
     float ScaleX = 1.f, ScaleY = 1.f;
     UINT Width = 0, Height = 0;
@@ -500,6 +507,34 @@ namespace
       (float)pPicture->Height / (float)pPicture->Width : 0.f;
   }
 
+  // Under g_Mutex: what it shows (null while there's nothing yet)
+  ID3D11ShaderResourceView* ViewOf(WorldImage const& image)
+  {
+    Picture const* pPicture = FindPicture(image.File);
+    return pPicture ? pPicture->View.Get() : nullptr;
+  }
+
+  // Under g_Mutex: height over width; 0 while there's nothing yet
+  float AspectOf(WorldImage const& image)
+  {
+    return Aspect(FindPicture(image.File));
+  }
+
+  // For the menu: the file, without ImGui's "##" id marks
+  std::string NameOf(WorldImage const& image)
+  {
+    std::string name = image.File;
+    for (size_t at = name.find("##"); at != std::string::npos; at = name.find("##", at))
+      name.insert(at + 1, " ");
+    return name;
+  }
+
+  // For CT.log: the file
+  std::string LogName(WorldImage const& image)
+  {
+    return "\"" + image.File + "\"";
+  }
+
   XMVECTOR Row(float const* t, int row)
   {
     return XMVectorSet(t[row * 4], t[row * 4 + 1], t[row * 4 + 2], 0.f);
@@ -618,16 +653,16 @@ namespace
 
   // Under g_Mutex: what's being placed: a new picture of the file (target
   // 0, created set), or the image with that id (null if it's gone)
-  WorldImage* Target(int target, std::string const& file, bool& created)
+  WorldImage* Target(int target, Source const& source, bool& created)
   {
     created = false;
     if (target)
       return FindImage(target);
-    if (file.empty())
+    if (source.Empty())
       return nullptr;
     WorldImage image;
     image.Id = g_NextId++;
-    image.File = file;
+    image.File = source.File;
     g_Images.push_back(image);
     created = true;
     return &g_Images.back();
@@ -638,7 +673,7 @@ namespace
   {
     g_FrontPending = false;
     bool created;
-    WorldImage* pImage = Target(g_FrontTarget, g_FrontFile, created);
+    WorldImage* pImage = Target(g_FrontTarget, g_FrontSource, created);
     if (!pImage)
       return;
     XMVECTOR look = -XMVector3Normalize(Row(t, 2));
@@ -649,7 +684,7 @@ namespace
     char text[160];
     sprintf_s(text, "Put %.1f m in front of the camera.", g_Distance);
     g_Status = text;
-    util::log::Write("Images: \"%s\" put %.1f m in front of the camera at %.2f %.2f %.2f", pImage->File.c_str(), g_Distance,
+    util::log::Write("Images: %s put %.1f m in front of the camera at %.2f %.2f %.2f", LogName(*pImage).c_str(), g_Distance,
       pImage->Position[0], pImage->Position[1], pImage->Position[2]);
     g_mainHandle->OnConfigChanged();
   }
@@ -701,7 +736,7 @@ namespace
     g_Pick.Copied = true;
     g_Pick.Waited = 0;
     g_Pick.Target = g_ClickTarget;
-    g_Pick.File = g_ClickFile;
+    g_Pick.What = g_ClickSource;
     memcpy(g_Pick.Transform, frame.Transform, sizeof(g_Pick.Transform));
     memcpy(g_Pick.Projection, frame.Projection, sizeof(g_Pick.Projection));
     g_Pick.ScaleX = frame.Scale[0];
@@ -758,7 +793,7 @@ namespace
     };
 
     bool created;
-    WorldImage* pImage = Target(g_Pick.Target, g_Pick.File, created);
+    WorldImage* pImage = Target(g_Pick.Target, g_Pick.What, created);
     if (!pImage)
       return;
     XMVECTOR camera = Row(t, 3);
@@ -823,7 +858,7 @@ namespace
       sprintf_s(text, "Put on what was clicked, %.1f m away.", distance);
       g_Status = text;
     }
-    util::log::Write("Images: \"%s\" put by click at %.2f %.2f %.2f, turned %.1f, tilted %.1f", pImage->File.c_str(),
+    util::log::Write("Images: %s put by click at %.2f %.2f %.2f, turned %.1f, tilted %.1f", LogName(*pImage).c_str(),
       pImage->Position[0], pImage->Position[1], pImage->Position[2], pImage->Yaw, pImage->Pitch);
     g_mainHandle->OnConfigChanged();
   }
@@ -1000,7 +1035,7 @@ namespace
     WorldImage const* pImage = FindImage(g_DragId);
     if (pImage && g_DragMoved)
     {
-      util::log::Write("Images: \"%s\" dragged to %.2f %.2f %.2f", pImage->File.c_str(), pImage->Position[0],
+      util::log::Write("Images: %s dragged to %.2f %.2f %.2f", LogName(*pImage).c_str(), pImage->Position[0],
         pImage->Position[1], pImage->Position[2]);
       g_mainHandle->OnConfigChanged();
     }
@@ -1052,6 +1087,170 @@ namespace
   }
 }
 
+namespace
+{
+  // Diagnostic (one run tells whether pictures draw with each camera, 0 the
+  // game's own, 1 the free camera): their pixels that passed the depth test,
+  // counted by an occlusion query round their draws, with the depth copy
+  // under the nearest picture's middle on the screen; read back a few frames
+  // later, told once per camera when some passed and once when none did in
+  // NoPixelsFrames frames in a row
+  const int CheckSlots = 4;
+  const int NoPixelsFrames = 300;
+  struct DrawCheck
+  {
+    ComPtr<ID3D11Query> Query;
+    ComPtr<ID3D11Texture2D> Texel;
+    D3D11_TEXTURE2D_DESC TexelDesc{};
+    bool Pending = false, Counted = false, OnScreen = false, TexelTaken = false;
+    UINT64 Pixels = 0;
+    int Camera = 0;
+    int Source = 0;
+    int CopiedAt = -1;
+    UINT DepthWidth = 0, DepthHeight = 0;
+    float Distance = 0.f;       // the nearest middle's, along the view
+    float Projection[16] = {};
+  };
+  DrawCheck g_Checks[CheckSlots];
+  bool g_CheckDrawn[2] = {}, g_CheckNone[2] = {};
+  int g_CheckEmpty[2] = {};
+  bool g_CheckFailed = false;
+
+  char const* CameraName(int camera)
+  {
+    return camera ? "with the free camera on" : "with the free camera off (first person)";
+  }
+
+  // Render thread: the checks whose results are there read and told
+  void ReadChecks(ID3D11DeviceContext* pContext)
+  {
+    for (DrawCheck& c : g_Checks)
+    {
+      if (!c.Pending)
+        continue;
+      if (!c.Counted)
+      {
+        HRESULT hr = pContext->GetData(c.Query.Get(), &c.Pixels, sizeof(c.Pixels), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE)
+          continue;
+        c.Counted = SUCCEEDED(hr);
+      }
+      float scene = -1.f;
+      if (c.Counted && c.OnScreen && c.TexelTaken)
+      {
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        HRESULT hr = pContext->Map(c.Texel.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+          continue;
+        if (SUCCEEDED(hr))
+        {
+          float depth = DepthTexel((BYTE const*)mapped.pData, c.TexelDesc.Format);
+          pContext->Unmap(c.Texel.Get(), 0);
+          if (depth >= 0.f)
+            scene = DepthDistance(depth, c.Projection);
+        }
+      }
+      bool counted = c.Counted;
+      c.Pending = c.Counted = false;
+      if (!counted || !c.OnScreen)
+        continue;
+      int camera = c.Camera;
+      char const* depthFrom = greenplane::SourceText(c.Source);
+      if (c.Pixels > 0)
+      {
+        g_CheckEmpty[camera] = 0;
+        if (!g_CheckDrawn[camera])
+        {
+          g_CheckDrawn[camera] = true;
+          util::log::Write("Images: pictures drawn %s: %llu pixels passed the depth test; the depth %s, %u x %u, copied %s",
+            CameraName(camera), c.Pixels, depthFrom, c.DepthWidth, c.DepthHeight, greenplane::CopiedAtText(c.CopiedAt));
+        }
+      }
+      else if (!g_CheckNone[camera] && ++g_CheckEmpty[camera] >= NoPixelsFrames)
+      {
+        g_CheckNone[camera] = true;
+        util::log::Write("Images: NO pixel of a picture passed the depth test %s in %d frames with a picture's middle on the screen; "
+          "the depth %s, %u x %u, copied %s; the nearest middle %.2f m away, the game's depth there %.2f m (nearer: hidden by it)",
+          CameraName(camera), NoPixelsFrames, depthFrom, c.DepthWidth, c.DepthHeight, greenplane::CopiedAtText(c.CopiedAt),
+          c.Distance, scene);
+      }
+    }
+  }
+
+  // Render thread: a check begun round this frame's draws (nullptr: none wanted, or none free)
+  DrawCheck* BeginCheck(ID3D11Device* pDevice, ID3D11DeviceContext* pContext, int camera)
+  {
+    if (g_CheckFailed || !util::DiagnosticsOn() || (g_CheckDrawn[camera] && g_CheckNone[camera]))
+      return nullptr;
+    for (DrawCheck& c : g_Checks)
+    {
+      if (c.Pending)
+        continue;
+      if (!c.Query)
+      {
+        D3D11_QUERY_DESC desc{ D3D11_QUERY_OCCLUSION, 0 };
+        if (FAILED(pDevice->CreateQuery(&desc, c.Query.GetAddressOf())))
+        {
+          g_CheckFailed = true;
+          util::log::Warning("Images (diagnostic): no occlusion query could be made: whether pictures draw isn't checked");
+          return nullptr;
+        }
+      }
+      c.Camera = camera;
+      c.Counted = c.OnScreen = c.TexelTaken = false;
+      c.Pixels = 0;
+      pContext->Begin(c.Query.Get());
+      return &c;
+    }
+    return nullptr;
+  }
+
+  // Render thread: the check ended after the draws, with the depth copy's
+  // texel under the nearest middle on the screen (x, y: the frame's pixel)
+  void EndCheck(DrawCheck& c, ID3D11Device* pDevice, ID3D11DeviceContext* pContext, greenplane::FrameDepth const& frame,
+    bool onScreen, float distance, float x, float y)
+  {
+    pContext->End(c.Query.Get());
+    c.Pending = true;
+    c.OnScreen = onScreen;
+    c.Source = frame.Source;
+    c.CopiedAt = frame.CopiedAt;
+    c.DepthWidth = frame.DepthWidth;
+    c.DepthHeight = frame.DepthHeight;
+    c.Distance = distance;
+    memcpy(c.Projection, frame.Projection, sizeof(c.Projection));
+    if (!onScreen || !frame.View)
+      return;
+    ComPtr<ID3D11Resource> resource;
+    frame.View->GetResource(resource.GetAddressOf());
+    ComPtr<ID3D11Texture2D> copy;
+    if (!resource || FAILED(resource.As(&copy)) || !copy)
+      return;
+    D3D11_TEXTURE2D_DESC d{};
+    copy->GetDesc(&d);
+    if (!d.Width || !d.Height)
+      return;
+    if (!c.Texel || c.TexelDesc.Format != d.Format)
+    {
+      c.Texel.Reset();
+      D3D11_TEXTURE2D_DESC s{};
+      s.Width = s.Height = s.MipLevels = s.ArraySize = 1;
+      s.Format = d.Format;
+      s.SampleDesc.Count = 1;
+      s.Usage = D3D11_USAGE_STAGING;
+      s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (FAILED(pDevice->CreateTexture2D(&s, nullptr, c.Texel.GetAddressOf())))
+        return;
+      c.TexelDesc = s;
+    }
+    UINT tx = (std::min)((UINT)(std::max)(x * frame.Scale[0], 0.f), d.Width - 1);
+    UINT ty = (std::min)((UINT)(std::max)(y * frame.Scale[1], 0.f), d.Height - 1);
+    D3D11_BOX box{ tx, ty, 0, tx + 1, ty + 1, 1 };
+    pContext->CopySubresourceRegion(c.Texel.Get(), 0, 0, 0, 0, copy.Get(), 0, &box);
+    c.TexelTaken = true;
+  }
+}
+
 void worldimages::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D11DeviceContext* pContext)
 {
   if (!pSwapChain || !pDevice || !pContext)
@@ -1068,10 +1267,7 @@ void worldimages::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D1
   // The game's depth and camera only while there's something to draw or place
   bool shown = false;
   for (WorldImage const& image : g_Images)
-  {
-    Picture const* pPicture = FindPicture(image.File);
-    shown |= image.Shown && pPicture && pPicture->View;
-  }
+    shown |= image.Shown && ViewOf(image);
   bool placing = g_FrontPending || g_ClickPending || g_Pick.Copied;
   // and while the menu draws the dots (hidden pictures have dots too)
   bool dots = !g_Images.empty() && GetTickCount64() - g_OverlayTick < DotsWantView;
@@ -1113,18 +1309,20 @@ void worldimages::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D1
   struct Draw
   {
     WorldImage const* pImage;
-    Picture const* pPicture;
+    ID3D11ShaderResourceView* View;
+    float Aspect;
     float Distance;
   };
   std::vector<Draw> draws;
   XMVECTOR camera = Row(t, 3);
   for (WorldImage const& image : g_Images)
   {
-    Picture const* pPicture = FindPicture(image.File);
-    if (!image.Shown || !pPicture || !pPicture->View || image.Opacity <= 0.f)
+    ID3D11ShaderResourceView* pView = image.Shown ? ViewOf(image) : nullptr;
+    float aspect = AspectOf(image);
+    if (!pView || aspect <= 0.f || image.Opacity <= 0.f)
       continue;
     XMVECTOR middle = XMVectorSet(image.Position[0], image.Position[1], image.Position[2], 0.f);
-    draws.push_back({ &image, pPicture, XMVectorGetX(XMVector3Length(middle - camera)) });
+    draws.push_back({ &image, pView, aspect, XMVectorGetX(XMVector3Length(middle - camera)) });
   }
   if (draws.empty())
     return;
@@ -1165,15 +1363,35 @@ void worldimages::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D1
   pContext->PSSetConstantBuffers(0, 1, g_Constants.GetAddressOf());
   pContext->PSSetSamplers(0, 1, g_Sampler.GetAddressOf());
 
+  // (diagnostic: whether any of their pixels pass, see DrawCheck)
+  ReadChecks(pContext);
+  CameraManager* pCameras = g_mainHandle ? g_mainHandle->GetCameraManager() : nullptr;
+  DrawCheck* pCheck = BeginCheck(pDevice, pContext, pCameras && pCameras->IsCameraEnabled() ? 1 : 0);
+  bool onScreen = false;
+  float nearest = 0.f, nearestX = 0.f, nearestY = 0.f;
+
   for (Draw const& draw : draws)
   {
     WorldImage const& image = *draw.pImage;
     XMVECTOR corners[4], front;
-    Corners(image, Aspect(draw.pPicture), g_RightHanded, t, corners, front);
+    Corners(image, draw.Aspect, g_RightHanded, t, corners, front);
     // Seen from behind: drawn only if it's wanted from both sides
     XMVECTOR middle = XMVectorSet(image.Position[0], image.Position[1], image.Position[2], 0.f);
     if (!image.BothSides && !image.FaceCamera && XMVectorGetX(XMVector3Dot(front, camera - middle)) < 0.f)
       continue;
+    if (pCheck)
+    {
+      XMVECTOR clip = XMVector4Transform(XMVectorSetW(middle, 1.f), viewProjection);
+      float w = XMVectorGetW(clip);
+      float along = -XMVectorGetX(XMVector3Dot(middle - camera, Row(t, 2)));
+      if (w > 1e-4f && fabsf(XMVectorGetX(clip)) <= w && fabsf(XMVectorGetY(clip)) <= w && (!onScreen || along < nearest))
+      {
+        onScreen = true;
+        nearest = along;
+        nearestX = (XMVectorGetX(clip) / w * 0.5f + 0.5f) * (float)back.Width;
+        nearestY = (0.5f - XMVectorGetY(clip) / w * 0.5f) * (float)back.Height;
+      }
+    }
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (FAILED(pContext->Map(g_Constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
       continue;
@@ -1188,10 +1406,12 @@ void worldimages::Apply(IDXGISwapChain* pSwapChain, ID3D11Device* pDevice, ID3D1
     c->Depth = XMFLOAT4(frame.Scale[0], frame.Scale[1], 0.f, DepthSlack + DepthSlackPerMetre * draw.Distance);
     c->Projection = XMFLOAT4(projection[10], projection[11], projection[14], projection[15]);
     pContext->Unmap(g_Constants.Get(), 0);
-    ID3D11ShaderResourceView* views[2] = { frame.View, draw.pPicture->View.Get() };
+    ID3D11ShaderResourceView* views[2] = { frame.View, draw.View };
     pContext->PSSetShaderResources(0, 2, views);
     pContext->Draw(6, 0);
   }
+  if (pCheck)
+    EndCheck(*pCheck, pDevice, pContext, frame, onScreen, nearest, nearestX, nearestY);
 
   // The picture's slot isn't in the backup: emptied
   ID3D11ShaderResourceView* none[2] = { nullptr, nullptr };
@@ -1215,7 +1435,7 @@ void worldimages::DrawOverlay()
     for (int id : g_OpenIds)
     {
       WorldImage const* pImage = FindImage(id);
-      float aspect = pImage ? Aspect(FindPicture(pImage->File)) : 0.f;
+      float aspect = pImage ? AspectOf(*pImage) : 0.f;
       if (!pImage || aspect <= 0.f)
         continue;
       XMVECTOR corners[4], front;
@@ -1257,7 +1477,7 @@ void worldimages::DrawOverlay()
       g_ClickU = at.x / io.DisplaySize.x;
       g_ClickV = at.y / io.DisplaySize.y;
       g_ClickTarget = g_Armed;
-      g_ClickFile = g_ArmedFile;
+      g_ClickSource = g_ArmedSource;
       g_Armed = -1;
       g_Status = "Placing...";
       io.MouseClicked[0] = false;
@@ -1484,19 +1704,21 @@ void worldimages::DrawUI()
     }
   }
 
-  bool hasFile = g_SelectedFile >= 0 && g_SelectedFile < (int)g_Files.size();
-  std::string file = hasFile ? g_Files[g_SelectedFile] : "";
+  Source source;   // what the buttons below add
+  if (g_SelectedFile >= 0 && g_SelectedFile < (int)g_Files.size())
+    source.File = g_Files[g_SelectedFile];
+  bool hasSource = !source.Empty();
   ImGui::PushItemWidth(fontSize * 12.f);
   changed |= ImGui::SliderFloat("Distance##Images", &g_Distance, 0.5f, 500.f, "%.1f m", 3.f);
   ImGui::PopItemWidth();
   ImGui::HelpMarker("How far in front of the camera \"Put it in front of the camera\" puts a picture, and how far "
     "away a click on the sky puts it.");
   if (g_Distance < 0.5f) g_Distance = 0.5f;
-  if (ImGui::Button("Put it in front of the camera##Images") && hasFile)
+  if (ImGui::Button("Put it in front of the camera##Images") && hasSource)
   {
     g_FrontPending = true;
     g_FrontTarget = 0;
-    g_FrontFile = file;
+    g_FrontSource = source;
   }
   ImGui::ItemTooltip("Adds the picture picked above, Distance in front of the camera, facing it.");
   ImGui::SameLine();
@@ -1505,16 +1727,16 @@ void worldimages::DrawUI()
   {
     if (armedNew)
       g_Armed = -1;
-    else if (hasFile)
+    else if (hasSource)
     {
       g_Armed = 0;
-      g_ArmedFile = file;
+      g_ArmedSource = source;
     }
   }
   ImGui::HelpMarker("Then click anywhere on the picture outside the menu: the picture picked above goes there, flat "
     "on what you clicked (a wall, the ground), 2 cm out from it. On the sky it's put Distance away, facing the "
     "camera. With the Panini projection or the lens distortion on, the click lands a little off.");
-  if (!hasFile)
+  if (!hasSource)
     ImGui::TextDisabled("Pick a picture in the list first.");
   if (g_FrontPending || g_ClickPending || g_Pick.Copied)
     ImGui::TextDisabled("Waiting for the game's camera and depth (a level has to be loaded)...");
@@ -1539,7 +1761,7 @@ void worldimages::DrawUI()
     WorldImage& image = g_Images[i];
     Picture const* pPicture = FindPicture(image.File);
     ImGui::PushID(image.Id);
-    std::string label = std::to_string(i + 1) + ". " + image.File + (image.Shown ? "" : "    [hidden]") + "###Image";
+    std::string label = std::to_string(i + 1) + ". " + NameOf(image) + (image.Shown ? "" : "    [hidden]") + "###Image";
     // Its dot was clicked: opened
     if (g_OpenSelected && image.Id == g_Selected)
       ImGui::SetNextTreeNodeOpen(true);
@@ -1601,7 +1823,7 @@ void worldimages::DrawUI()
       }
       changed |= turned;
       changed |= ImGui::SliderFloat("Width", &image.Width, MinWidth, MaxWidth, "%.2f m", 4.f);
-      float aspect = Aspect(pPicture);
+      float aspect = AspectOf(image);
       if (aspect > 0.f)
         ImGui::TextDisabled("Height: %.2f m (the picture's own shape)", image.Width * aspect);
       changed |= ImGui::SliderFloat("Opacity", &image.Opacity, 0.f, 1.f, "%.2f");
